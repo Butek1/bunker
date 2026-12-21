@@ -1,0 +1,329 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// ServerEntry — сохранённый сервер (Mumble + MediaMTX) для панели серверов.
+type ServerEntry struct {
+	ID         string `json:"ID"`
+	Name       string `json:"Name"`
+	MumbleAddr string `json:"MumbleAddr"`
+	MediaMTXIP string `json:"MediaMTXIP"`
+}
+
+// Config хранит все пользовательские настройки MiniDiscord.
+// Файл config.json лежит рядом с исполняемым файлом программы.
+type Config struct {
+	MumbleAddr    string `json:"MumbleAddr"`
+	MediaMTXIP    string `json:"MediaMTXIP"`
+	Nickname      string `json:"Nickname"`
+	SelectedMic   string `json:"SelectedMic"`
+	AutoOnline    bool   `json:"AutoOnline"`
+	StreamFPS     int    `json:"StreamFPS"`
+	StreamBitrate int    `json:"StreamBitrate"`
+	StreamEncoder string `json:"StreamEncoder"`
+
+	// Серверы (панель серверов слева) и активный сервер.
+	Servers        []ServerEntry `json:"Servers"`
+	ActiveServerID string        `json:"ActiveServerID"`
+
+	// Входящий звук (вывод).
+	SelectedOutputDevice string `json:"SelectedOutputDevice"`
+	MasterOutputVolume   int    `json:"MasterOutputVolume"` // 0..200 %, по умолчанию 100
+	OutputBufferMs       int    `json:"OutputBufferMs"`     // 10..150 мс, по умолчанию 50
+
+	// Собственный микрофон / наушники.
+	SelfMuted    bool `json:"SelfMuted"`
+	SelfDeafened bool `json:"SelfDeafened"`
+
+	// Пользовательский статус: "online" (В сети), "afk" (Отошёл), "dnd" (Не беспокоить).
+	UserStatus string `json:"UserStatus"`
+
+	// Передача звука (VAD, режим «Амплитуда»).
+	VoiceMode    string  `json:"VoiceMode"`    // "vad" (активация по голосу) или "always" (непрерывно)
+	VADSilenceDB float64 `json:"VADSilenceDB"` // порог закрытия (уровень тишины), -60.0..0.0 dB
+	VADSpeechDB  float64 `json:"VADSpeechDB"`  // порог открытия (уровень речи), -60.0..0.0 dB
+	VADHoldSec   float64 `json:"VADHoldSec"`   // удержание голоса, 0.0..2.0 с
+
+	UserVolumes map[string]int  `json:"UserVolumes"`
+	UserMuted   map[string]bool `json:"UserMuted"`
+	WinWidth    int             `json:"WinWidth"`
+	WinHeight   int             `json:"WinHeight"`
+}
+
+// DefaultConfig возвращает настройки по умолчанию.
+func DefaultConfig() *Config {
+	return &Config{
+		MumbleAddr:    "127.0.0.1:64738",
+		MediaMTXIP:    "127.0.0.1",
+		Nickname:      "user1",
+		SelectedMic:   "",
+		AutoOnline:    false,
+		StreamFPS:     30,
+		StreamBitrate: 4500,
+		StreamEncoder: "x264",
+
+		SelectedOutputDevice: "",
+		MasterOutputVolume:   100,
+		OutputBufferMs:       50,
+		SelfMuted:            false,
+		SelfDeafened:         false,
+		UserStatus:           UserStatusOnline,
+
+		VoiceMode:    VoiceModeVAD,
+		VADSilenceDB: -45.0,
+		VADSpeechDB:  -35.0,
+		VADHoldSec:   0.20,
+
+		UserVolumes: map[string]int{},
+		UserMuted:   map[string]bool{},
+		WinWidth:    1180,
+		WinHeight:   780,
+	}
+}
+
+// Пользовательские статусы («В сети», «Отошёл», «Не беспокоить»).
+const (
+	UserStatusOnline = "online"
+	UserStatusAFK    = "afk"
+	UserStatusDND    = "dnd"
+)
+
+// normalizeUserStatus приводит значение статуса к одному из допустимых:
+// "online", "afk", "dnd". Неизвестные значения становятся "online".
+func normalizeUserStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case UserStatusAFK:
+		return UserStatusAFK
+	case UserStatusDND:
+		return UserStatusDND
+	default:
+		return UserStatusOnline
+	}
+}
+
+// userStatusText возвращает подпись статуса для интерфейса.
+func userStatusText(status string) string {
+	switch normalizeUserStatus(status) {
+	case UserStatusAFK:
+		return "Отошёл"
+	case UserStatusDND:
+		return "Не беспокоить"
+	default:
+		return "В сети"
+	}
+}
+
+// configPath возвращает путь к config.json рядом с exe.
+func configPath() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "config.json")
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return filepath.Join(wd, "config.json")
+	}
+	return "config.json"
+}
+
+// normalizeConfig исправляет пустые/некорректные значения после загрузки.
+func normalizeConfig(c *Config) {
+	def := DefaultConfig()
+
+	if strings.TrimSpace(c.MumbleAddr) == "" {
+		c.MumbleAddr = def.MumbleAddr
+	}
+	if strings.TrimSpace(c.MediaMTXIP) == "" {
+		c.MediaMTXIP = def.MediaMTXIP
+	}
+	if strings.TrimSpace(c.Nickname) == "" {
+		c.Nickname = def.Nickname
+	}
+
+	if c.StreamFPS == 0 {
+		c.StreamFPS = def.StreamFPS
+	}
+	if c.StreamFPS < 5 {
+		c.StreamFPS = 5
+	}
+	if c.StreamFPS > 60 {
+		c.StreamFPS = 60
+	}
+
+	if c.StreamBitrate == 0 {
+		c.StreamBitrate = def.StreamBitrate
+	}
+	if c.StreamBitrate < 500 {
+		c.StreamBitrate = 500
+	}
+	if c.StreamBitrate > 10000 {
+		c.StreamBitrate = 10000
+	}
+
+	if !isSupportedEncoder(c.StreamEncoder) {
+		c.StreamEncoder = def.StreamEncoder
+	}
+
+	// Серверы: при первом запуске (или миграции старого config.json)
+	// создаём запись из текущих MumbleAddr/MediaMTXIP.
+	if len(c.Servers) == 0 {
+		c.Servers = []ServerEntry{{
+			ID:         "default",
+			Name:       "Mumble",
+			MumbleAddr: c.MumbleAddr,
+			MediaMTXIP: c.MediaMTXIP,
+		}}
+	}
+	usedIDs := make(map[string]bool, len(c.Servers))
+	for i := range c.Servers {
+		s := &c.Servers[i]
+		s.ID = strings.TrimSpace(s.ID)
+		if s.ID == "" || usedIDs[s.ID] {
+			base := "srv-" + strconv.Itoa(i+1)
+			id := base
+			for n := 2; usedIDs[id]; n++ {
+				id = base + "-" + strconv.Itoa(n)
+			}
+			s.ID = id
+		}
+		usedIDs[s.ID] = true
+		s.Name = strings.TrimSpace(s.Name)
+		if s.Name == "" {
+			s.Name = "Сервер " + strconv.Itoa(i+1)
+		}
+		s.MumbleAddr = strings.TrimSpace(s.MumbleAddr)
+		if s.MumbleAddr == "" {
+			s.MumbleAddr = def.MumbleAddr
+		}
+		s.MediaMTXIP = strings.TrimSpace(s.MediaMTXIP)
+		if s.MediaMTXIP == "" {
+			s.MediaMTXIP = def.MediaMTXIP
+		}
+	}
+	c.ActiveServerID = strings.TrimSpace(c.ActiveServerID)
+	activeIdx := -1
+	for i := range c.Servers {
+		if c.Servers[i].ID == c.ActiveServerID {
+			activeIdx = i
+			break
+		}
+	}
+	if activeIdx < 0 {
+		activeIdx = 0
+		c.ActiveServerID = c.Servers[0].ID
+	}
+	// Верхнеуровневые поля всегда отражают активный сервер.
+	c.MumbleAddr = c.Servers[activeIdx].MumbleAddr
+	c.MediaMTXIP = c.Servers[activeIdx].MediaMTXIP
+
+	if c.MasterOutputVolume < 0 {
+		c.MasterOutputVolume = 0
+	}
+	if c.MasterOutputVolume > 200 {
+		c.MasterOutputVolume = 200
+	}
+	if c.OutputBufferMs == 0 {
+		c.OutputBufferMs = def.OutputBufferMs
+	}
+	if c.OutputBufferMs < 10 {
+		c.OutputBufferMs = 10
+	}
+	if c.OutputBufferMs > 150 {
+		c.OutputBufferMs = 150
+	}
+
+	c.UserStatus = normalizeUserStatus(c.UserStatus)
+
+	switch c.VoiceMode {
+	case VoiceModeVAD, VoiceModeAlways:
+	default:
+		c.VoiceMode = def.VoiceMode
+	}
+	c.VADSilenceDB = clampFloat(c.VADSilenceDB, micDBFloor, micDBCeil)
+	c.VADSpeechDB = clampFloat(c.VADSpeechDB, micDBFloor, micDBCeil)
+	c.VADHoldSec = clampFloat(c.VADHoldSec, 0, 2)
+
+	if c.UserVolumes == nil {
+		c.UserVolumes = map[string]int{}
+	}
+	for nick, vol := range c.UserVolumes {
+		if vol < 0 {
+			vol = 0
+		}
+		if vol > 200 {
+			vol = 200
+		}
+		if vol == 100 {
+			delete(c.UserVolumes, nick)
+		} else {
+			c.UserVolumes[nick] = vol
+		}
+	}
+
+	if c.UserMuted == nil {
+		c.UserMuted = map[string]bool{}
+	}
+	for nick, muted := range c.UserMuted {
+		if !muted {
+			delete(c.UserMuted, nick)
+		}
+	}
+
+	if c.WinWidth < 800 {
+		c.WinWidth = def.WinWidth
+	}
+	if c.WinHeight < 560 {
+		c.WinHeight = def.WinHeight
+	}
+}
+
+// LoadConfig читает config.json рядом с exe. При ошибке возвращает настройки по умолчанию.
+func LoadConfig() *Config {
+	c := DefaultConfig()
+	data, err := os.ReadFile(configPath())
+	if err != nil {
+		return c
+	}
+	loaded := *c
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return DefaultConfig()
+	}
+	if loaded.UserVolumes == nil {
+		loaded.UserVolumes = map[string]int{}
+	}
+	if loaded.UserMuted == nil {
+		loaded.UserMuted = map[string]bool{}
+	}
+	if loaded.Servers == nil {
+		loaded.Servers = []ServerEntry{}
+	}
+	normalizeConfig(&loaded)
+	return &loaded
+}
+
+// SaveConfig сохраняет настройки в config.json рядом с exe.
+func SaveConfig(c *Config) error {
+	if c == nil {
+		return nil
+	}
+	normalizeConfig(c)
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	path := configPath()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err == nil {
+		if err := os.Rename(tmp, path); err == nil {
+			return nil
+		}
+		_ = os.Remove(tmp)
+	}
+	// Резервный вариант — прямая запись (например, если rename не удался).
+	return os.WriteFile(path, data, 0o644)
+}

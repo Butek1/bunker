@@ -1,0 +1,545 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/widget"
+)
+
+// ---------- Единое окно «Настройки» ----------
+
+// openSettings открывает окно настроек на указанном разделе
+// ("mic", "output", "stream"; пусто — раздел по умолчанию «Микрофон»).
+func (a *App) openSettings(section string) {
+	if a.closing.Load() {
+		return
+	}
+	if a.settingsWin == nil {
+		a.buildSettingsWindow()
+	}
+	a.reloadMicrophones()
+	a.reloadOutputDevices()
+	a.selectSettingsSection(section)
+	if !a.settingsOpen {
+		a.settingsOpen = true
+		a.startSettingsTicker()
+	}
+	a.settingsWin.Show()
+	a.settingsWin.RequestFocus()
+}
+
+func (a *App) buildSettingsWindow() {
+	w := a.fyneApp.NewWindow("Настройки")
+	w.Resize(fyne.NewSize(920, 640))
+	a.settingsWin = w
+
+	a.settingsPages = map[string]fyne.CanvasObject{
+		"mic":    a.buildMicSettingsPage(),
+		"output": a.buildOutputSettingsPage(),
+		"stream": a.buildStreamSettingsPage(),
+	}
+	a.settingsSection = "mic"
+	a.settingsRight = container.NewStack(a.settingsPages["mic"])
+
+	nav := a.buildSettingsNav()
+	navPanel := container.New(fixedWidthLayout{250},
+		coloredPanel(discordChannelsBg, container.NewPadded(nav)))
+
+	a.settingsScroll = container.NewVScroll(a.settingsRight)
+	rightPanel := coloredPanel(discordMainBg, container.NewPadded(a.settingsScroll))
+
+	w.SetContent(container.NewBorder(nil, nil, navPanel, nil, rightPanel))
+	w.SetCloseIntercept(func() { a.closeSettings() })
+	w.CenterOnScreen()
+}
+
+func (a *App) buildSettingsNav() fyne.CanvasObject {
+	nav := container.NewVBox(
+		sectionTitle("Настройки"),
+		hLine(discordServersBg),
+	)
+	a.settingsNavBtns = map[string]*widget.Button{}
+	sections := []struct {
+		id    string
+		title string
+	}{
+		{"mic", "Исходящий звук (Микрофон)"},
+		{"output", "Входящий звук (Вывод)"},
+		{"stream", "Стрим экрана"},
+	}
+	for _, s := range sections {
+		id := s.id
+		btn := widget.NewButton(s.title, func() { a.selectSettingsSection(id) })
+		btn.Alignment = widget.ButtonAlignLeading
+		btn.Importance = widget.LowImportance
+		a.settingsNavBtns[id] = btn
+		nav.Add(btn)
+	}
+	return nav
+}
+
+// selectSettingsSection переключает правую часть окна настроек.
+func (a *App) selectSettingsSection(id string) {
+	if id == "" {
+		id = "mic"
+	}
+	page, ok := a.settingsPages[id]
+	if !ok {
+		id = "mic"
+		page = a.settingsPages["mic"]
+	}
+	if page == nil || a.settingsRight == nil {
+		return
+	}
+	a.settingsSection = id
+	a.settingsRight.Objects = []fyne.CanvasObject{page}
+	a.settingsRight.Refresh()
+	if a.settingsScroll != nil {
+		a.settingsScroll.Refresh()
+		a.settingsScroll.ScrollToTop()
+	}
+	for k, btn := range a.settingsNavBtns {
+		if k == id {
+			btn.Importance = widget.MediumImportance
+		} else {
+			btn.Importance = widget.LowImportance
+		}
+		btn.Refresh()
+	}
+}
+
+// startSettingsTicker запускает живое обновление VU-метра (35 мс).
+func (a *App) startSettingsTicker() {
+	done := make(chan struct{})
+	a.settingsDone = done
+	go func() {
+		ticker := time.NewTicker(35 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if a.closing.Load() {
+					return
+				}
+				current, peak := a.audio.MicLevels()
+				sending := a.audio.IsTransmitting()
+				fyne.Do(func() {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					if a.closing.Load() || !a.settingsOpen || a.vuMeter == nil {
+						return
+					}
+					a.vuMeter.SetLevels(current, peak)
+					a.vuMeter.SetTransmitting(sending)
+				})
+			}
+		}
+	}()
+}
+
+func (a *App) stopSettingsTicker() {
+	if a.settingsDone != nil {
+		close(a.settingsDone)
+		a.settingsDone = nil
+	}
+	a.settingsOpen = false
+}
+
+// closeSettings закрывает окно настроек: прослушка себя всегда выключается.
+func (a *App) closeSettings() {
+	a.stopSettingsTicker()
+	if a.audio != nil {
+		a.audio.SetSelfListen(false)
+	}
+	if a.listenCheck != nil && a.listenCheck.Checked {
+		a.listenCheck.SetChecked(false)
+	}
+	if a.settingsWin != nil {
+		a.settingsWin.Hide()
+	}
+}
+
+// ---------- Раздел «Исходящий звук (Микрофон)» ----------
+
+func voiceModeLabel(mode string) string {
+	if mode == VoiceModeAlways {
+		return "Непрерывная передача"
+	}
+	return "Активация по голосу"
+}
+
+func voiceModeFromLabel(label string) string {
+	if label == "Непрерывная передача" {
+		return VoiceModeAlways
+	}
+	return VoiceModeVAD
+}
+
+func (a *App) buildMicSettingsPage() fyne.CanvasObject {
+	a.micSelect = widget.NewSelect(nil, func(name string) {
+		if a.updatingUI || name == "" || name == a.cfg.SelectedMic {
+			return
+		}
+		a.cfg.SelectedMic = name
+		a.saveConfig()
+		a.applyMicrophone(name)
+	})
+	a.micSelect.PlaceHolder = "Микрофон по умолчанию"
+	a.micRefreshBtn = widget.NewButton("⟳", func() { a.reloadMicrophones() })
+	a.micRefreshBtn.Importance = widget.LowImportance
+	deviceRow := container.NewBorder(nil, nil, nil, a.micRefreshBtn, a.micSelect)
+
+	a.modeSelect = widget.NewSelect(
+		[]string{voiceModeLabel(VoiceModeVAD), voiceModeLabel(VoiceModeAlways)}, nil)
+	a.modeSelect.SetSelected(voiceModeLabel(a.cfg.VoiceMode))
+
+	// Локальная прослушка своего микрофона (sidetone) для настройки VAD.
+	// Всегда выключается при закрытии окна настроек.
+	a.listenCheck = widget.NewCheck("🎧 Прослушать себя (тест отсечки шума)", func(checked bool) {
+		a.audio.SetSelfListen(checked)
+	})
+
+	a.vuMeter = NewVUMeter()
+	silenceDB := clampFloat(a.cfg.VADSilenceDB, micDBFloor, micDBCeil)
+	speechDB := clampFloat(a.cfg.VADSpeechDB, micDBFloor, micDBCeil)
+	a.vuMeter.SetThresholds(silenceDB, speechDB)
+	cur, peak := a.audio.MicLevels()
+	a.vuMeter.SetLevels(cur, peak)
+	a.vuMeter.SetTransmitting(a.audio.IsTransmitting())
+
+	a.silenceLabel = widget.NewLabel("")
+	a.speechLabel = widget.NewLabel("")
+	a.holdLabel = widget.NewLabel("")
+
+	a.silenceSlider = widget.NewSlider(micDBFloor, micDBCeil)
+	a.silenceSlider.Step = 1
+	a.silenceSlider.SetValue(silenceDB)
+	a.speechSlider = widget.NewSlider(micDBFloor, micDBCeil)
+	a.speechSlider.Step = 1
+	a.speechSlider.SetValue(speechDB)
+	a.holdSlider = widget.NewSlider(0, 2)
+	a.holdSlider.Step = 0.05
+	a.holdSlider.SetValue(clampFloat(a.cfg.VADHoldSec, 0, 2))
+
+	a.updateVoiceLabels()
+	a.modeSelect.OnChanged = func(string) {
+		if a.modeSelect.Selected == "" {
+			return
+		}
+		a.applyVoiceControls()
+		a.saveConfig()
+	}
+	onSlider := func(float64) {
+		a.updateVoiceLabels()
+		a.applyVoiceControls()
+		a.saveConfig()
+	}
+	a.silenceSlider.OnChanged = onSlider
+	a.speechSlider.OnChanged = onSlider
+	a.holdSlider.OnChanged = onSlider
+
+	content := container.NewVBox(
+		sectionTitle("Исходящий звук (Микрофон)"),
+		mutedLabel("Захват звука с микрофона, режим передачи и пороги активации по голосу."),
+		widget.NewLabel("Устройство захвата"),
+		deviceRow,
+		widget.NewLabel("Режим передачи"),
+		a.modeSelect,
+		a.listenCheck,
+		a.vuMeter,
+		a.silenceLabel,
+		a.silenceSlider,
+		a.speechLabel,
+		a.speechSlider,
+		a.holdLabel,
+		a.holdSlider,
+		mutedLabel("Изменения применяются сразу."),
+	)
+	return content
+}
+
+func (a *App) updateVoiceLabels() {
+	if a.silenceLabel == nil || a.silenceSlider == nil || a.speechSlider == nil || a.holdSlider == nil {
+		return
+	}
+	a.holdLabel.SetText(fmt.Sprintf("Удержание голоса (0.00 - 2.00 с): %.2f с", a.holdSlider.Value))
+	a.silenceLabel.SetText(fmt.Sprintf("Уровень тишины (закрытие): %.0f dB", a.silenceSlider.Value))
+	a.speechLabel.SetText(fmt.Sprintf("Уровень речи (открытие): %.0f dB", a.speechSlider.Value))
+}
+
+func (a *App) applyVoiceControls() {
+	if a.modeSelect == nil || a.silenceSlider == nil || a.speechSlider == nil || a.holdSlider == nil {
+		return
+	}
+	mode := voiceModeFromLabel(a.modeSelect.Selected)
+	sil := clampFloat(math.Round(a.silenceSlider.Value), micDBFloor, micDBCeil)
+	sp := clampFloat(math.Round(a.speechSlider.Value), micDBFloor, micDBCeil)
+	hold := math.Round(a.holdSlider.Value*100) / 100
+
+	a.cfg.VoiceMode = mode
+	a.cfg.VADSilenceDB = sil
+	a.cfg.VADSpeechDB = sp
+	a.cfg.VADHoldSec = hold
+	a.audio.SetVoiceSettings(mode, sil, sp, hold)
+	if a.vuMeter != nil {
+		a.vuMeter.SetThresholds(sil, sp)
+	}
+}
+
+func (a *App) reloadMicrophones() {
+	if a.micSelect == nil {
+		return
+	}
+	names, err := a.audio.ListCaptureDevices()
+	a.updatingUI = true
+	defer func() { a.updatingUI = false }()
+
+	if err != nil {
+		a.micSelect.SetOptions(nil)
+		a.micSelect.ClearSelected()
+		return
+	}
+	a.micSelect.SetOptions(names)
+
+	sel := a.cfg.SelectedMic
+	if sel != "" {
+		for _, n := range names {
+			if n == sel {
+				a.micSelect.SetSelected(sel)
+				return
+			}
+		}
+	}
+	// Пусто = микрофон по умолчанию.
+	a.micSelect.ClearSelected()
+}
+
+// ---------- Раздел «Входящий звук (Вывод)» ----------
+
+func (a *App) buildOutputSettingsPage() fyne.CanvasObject {
+	a.outSelect = widget.NewSelect([]string{defaultOutputDeviceLabel}, nil)
+	a.outRefreshBtn = widget.NewButton("⟳", func() { a.reloadOutputDevices() })
+	a.outRefreshBtn.Importance = widget.LowImportance
+	outRow := container.NewBorder(nil, nil, nil, a.outRefreshBtn, a.outSelect)
+
+	vol := clampInt(a.cfg.MasterOutputVolume, 0, 200)
+	a.masterSlider = widget.NewSlider(0, 200)
+	a.masterSlider.Step = 1
+	a.masterSlider.SetValue(float64(vol))
+	a.masterLabel = widget.NewLabel(fmt.Sprintf("Громкость: %d%%", vol))
+	a.masterSlider.OnChanged = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		val := clampInt(int(math.Round(v)), 0, 200)
+		a.cfg.MasterOutputVolume = val
+		a.audio.SetMasterOutputVolume(val)
+		a.masterLabel.SetText(fmt.Sprintf("Громкость: %d%%", val))
+	}
+	a.masterSlider.OnChangeEnded = func(float64) { a.saveConfig() }
+
+	bufMs := clampInt(a.cfg.OutputBufferMs, 10, 150)
+	a.bufferSlider = widget.NewSlider(10, 150)
+	a.bufferSlider.Step = 1
+	a.bufferSlider.SetValue(float64(bufMs))
+	a.bufferLabel = widget.NewLabel(fmt.Sprintf("Задержка вывода (буфер): %d мс", bufMs))
+	a.bufferSlider.OnChanged = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		ms := clampInt(int(math.Round(v)), 10, 150)
+		a.cfg.OutputBufferMs = ms
+		a.bufferLabel.SetText(fmt.Sprintf("Задержка вывода (буфер): %d мс", ms))
+	}
+	a.bufferSlider.OnChangeEnded = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		a.saveConfig()
+		ms := clampInt(int(math.Round(v)), 10, 150)
+		a.applyOutputBuffer(ms)
+	}
+
+	a.outSelect.OnChanged = func(label string) {
+		if a.updatingUI || label == "" {
+			return
+		}
+		name := ""
+		if label != defaultOutputDeviceLabel {
+			name = label
+		}
+		if name == a.cfg.SelectedOutputDevice {
+			return
+		}
+		a.cfg.SelectedOutputDevice = name
+		a.saveConfig()
+		a.applyOutputDevice(name)
+	}
+
+	content := container.NewVBox(
+		sectionTitle("Входящий звук (Вывод)"),
+		mutedLabel("Устройство воспроизведения, общая громкость и задержка вывода."),
+		widget.NewLabel("Устройство вывода"),
+		outRow,
+		a.masterLabel,
+		a.masterSlider,
+		a.bufferLabel,
+		a.bufferSlider,
+		mutedLabel("Изменения применяются сразу: смена устройства и буфера перезапускает вывод."),
+	)
+	return content
+}
+
+func (a *App) reloadOutputDevices() {
+	if a.outSelect == nil {
+		return
+	}
+	names, err := a.audio.ListPlaybackDevices()
+	a.updatingUI = true
+	defer func() { a.updatingUI = false }()
+	if err != nil {
+		a.outSelect.SetOptions([]string{defaultOutputDeviceLabel})
+		a.outSelect.SetSelected(defaultOutputDeviceLabel)
+		return
+	}
+	opts := append([]string{defaultOutputDeviceLabel}, names...)
+	a.outSelect.SetOptions(opts)
+
+	sel := a.cfg.SelectedOutputDevice
+	found := false
+	if sel != "" {
+		for _, n := range names {
+			if n == sel {
+				found = true
+				break
+			}
+		}
+	}
+	if sel == "" || !found {
+		a.outSelect.SetSelected(defaultOutputDeviceLabel)
+		return
+	}
+	a.outSelect.SetSelected(sel)
+}
+
+func (a *App) applyOutputDevice(name string) {
+	if a.audio.InitError() != nil {
+		return
+	}
+	go func() {
+		if err := a.audio.SetPlaybackDevice(name); err != nil {
+			a.showAudioError(err)
+		}
+	}()
+}
+
+func (a *App) applyOutputBuffer(ms int) {
+	if a.audio.InitError() != nil {
+		return
+	}
+	go func() {
+		if err := a.audio.SetOutputBufferMs(ms); err != nil {
+			a.showAudioError(err)
+		}
+	}()
+}
+
+func (a *App) showAudioError(err error) {
+	if err == nil || a.closing.Load() {
+		return
+	}
+	fyne.Do(func() {
+		if a.closing.Load() {
+			return
+		}
+		dialog.ShowError(err, a.uiParent())
+	})
+}
+
+// ---------- Раздел «Стрим экрана» ----------
+
+func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
+	enc := a.cfg.StreamEncoder
+	if !isSupportedEncoder(enc) {
+		enc = "x264"
+	}
+	a.streamEncSelect = widget.NewSelect(streamEncoders, nil)
+	a.streamEncSelect.SetSelected(enc)
+
+	fps := clampInt(a.cfg.StreamFPS, 5, 60)
+	a.streamFPSSlider = widget.NewSlider(5, 60)
+	a.streamFPSSlider.Step = 1
+	a.streamFPSSlider.SetValue(float64(fps))
+	a.streamFPSLabel = widget.NewLabel(fmt.Sprintf("FPS: %d", fps))
+
+	br := clampInt(a.cfg.StreamBitrate, 500, 10000)
+	a.streamBitSlider = widget.NewSlider(500, 10000)
+	a.streamBitSlider.Step = 100
+	a.streamBitSlider.SetValue(float64(br))
+	a.streamBitLabel = widget.NewLabel(fmt.Sprintf("Битрейт: %d кбит/с", br))
+
+	a.streamEncSelect.OnChanged = func(s string) {
+		if s == "" {
+			return
+		}
+		a.cfg.StreamEncoder = s
+		a.saveConfig()
+	}
+	a.streamFPSSlider.OnChanged = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		f := clampInt(int(math.Round(v)), 5, 60)
+		a.cfg.StreamFPS = f
+		a.streamFPSLabel.SetText(fmt.Sprintf("FPS: %d", f))
+	}
+	a.streamFPSSlider.OnChangeEnded = func(float64) { a.saveConfig() }
+	a.streamBitSlider.OnChanged = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		b := clampInt(int(math.Round(v/100.0))*100, 500, 10000)
+		a.cfg.StreamBitrate = b
+		a.streamBitLabel.SetText(fmt.Sprintf("Битрейт: %d кбит/с", b))
+	}
+	a.streamBitSlider.OnChangeEnded = func(float64) { a.saveConfig() }
+
+	preset := func(fps, bitrate int) {
+		a.cfg.StreamFPS = fps
+		a.cfg.StreamBitrate = bitrate
+		a.streamFPSSlider.SetValue(float64(fps))
+		a.streamBitSlider.SetValue(float64(bitrate))
+		a.streamFPSLabel.SetText(fmt.Sprintf("FPS: %d", fps))
+		a.streamBitLabel.SetText(fmt.Sprintf("Битрейт: %d кбит/с", bitrate))
+		a.saveConfig()
+	}
+
+	content := container.NewVBox(
+		sectionTitle("Стрим экрана"),
+		mutedLabel("Кодировщик, частота кадров и битрейт трансляции."),
+		widget.NewLabel("Кодировщик"),
+		a.streamEncSelect,
+		a.streamFPSLabel,
+		a.streamFPSSlider,
+		a.streamBitLabel,
+		a.streamBitSlider,
+		widget.NewLabel("Пресеты:"),
+		container.NewGridWithColumns(3,
+			widget.NewButton("Рабочий стол", func() { preset(15, 2000) }),
+			widget.NewButton("Баланс", func() { preset(30, 4500) }),
+			widget.NewButton("Игры", func() { preset(60, 7500) }),
+		),
+		mutedLabel("Изменения применяются при следующем запуске стрима."),
+	)
+	return content
+}

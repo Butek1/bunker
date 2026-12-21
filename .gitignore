@@ -1,0 +1,6 @@
+﻿*.exe
+config.json
+client_cert.pem
+client_key.pem
+Mumble/
+mediamtx_v1.22.0/

@@ -1,0 +1,564 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/widget"
+)
+
+// ---------- Дерево ----------
+
+func userNodeID(session uint32) string {
+	return userNodePref + strconv.FormatUint(uint64(session), 10)
+}
+
+func channelNodeID(id uint32) string {
+	return chanNodePref + strconv.FormatUint(uint64(id), 10)
+}
+
+func parseNodeID(uid, prefix string) (uint32, bool) {
+	if !strings.HasPrefix(uid, prefix) {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(strings.TrimPrefix(uid, prefix), 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+func rosterUserNodeIDs(users []RosterUser) []string {
+	ids := make([]string, 0, len(users))
+	for _, u := range users {
+		ids = append(ids, userNodeID(u.Session))
+	}
+	return ids
+}
+
+func (a *App) treeChildren(uid string) []string {
+	r := a.roster
+	if r == nil {
+		return nil
+	}
+	switch {
+	case uid == "":
+		ids := make([]string, 0, 1+len(r.Channels))
+		ids = append(ids, freeNodeID)
+		for _, ch := range r.Channels {
+			ids = append(ids, channelNodeID(ch.ID))
+		}
+		return ids
+	case uid == freeNodeID:
+		return rosterUserNodeIDs(r.RootUsers)
+	case strings.HasPrefix(uid, chanNodePref):
+		id, ok := parseNodeID(uid, chanNodePref)
+		if !ok {
+			return nil
+		}
+		for _, ch := range r.Channels {
+			if ch.ID == id {
+				return rosterUserNodeIDs(ch.Users)
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (a *App) treeIsBranch(uid string) bool {
+	if uid == "" {
+		return true
+	}
+	return len(a.treeChildren(uid)) > 0
+}
+
+func (a *App) nodeText(uid string) string {
+	r := a.roster
+	if r == nil {
+		return ""
+	}
+	switch {
+	case uid == freeNodeID:
+		if len(r.RootUsers) > 0 {
+			return fmt.Sprintf("В сети (свободны) (%d)", len(r.RootUsers))
+		}
+		return "В сети (свободны)"
+	case strings.HasPrefix(uid, chanNodePref):
+		id, ok := parseNodeID(uid, chanNodePref)
+		if !ok {
+			return ""
+		}
+		for _, ch := range r.Channels {
+			if ch.ID == id {
+				if len(ch.Users) > 0 {
+					return fmt.Sprintf("%s (%d)", ch.Name, len(ch.Users))
+				}
+				return ch.Name
+			}
+		}
+		return ""
+	case strings.HasPrefix(uid, userNodePref):
+		sess, ok := parseNodeID(uid, userNodePref)
+		if !ok {
+			return ""
+		}
+		if u, ok := r.Users[sess]; ok {
+			return a.userLabel(u)
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+// userLabel формирует подпись пользователя: [🟡|⛔] ник (Вы) [Мут] [150%] 🖥 [Стрим].
+func (a *App) userLabel(u RosterUser) string {
+	name := u.Name
+	switch normalizeUserStatus(u.Status) {
+	case UserStatusAFK:
+		name = "🟡 " + name
+	case UserStatusDND:
+		name = "⛔ " + name
+	}
+	parts := []string{name}
+	if u.IsSelf {
+		parts = append(parts, "(Вы)")
+	}
+	if !u.IsSelf {
+		if a.audio.IsUserMuted(u.Name) {
+			parts = append(parts, "[Мут]")
+		}
+		if v := a.audio.UserVolume(u.Name); v != 100 {
+			parts = append(parts, fmt.Sprintf("[%d%%]", v))
+		}
+	}
+	if u.Streaming {
+		parts = append(parts, "🖥 [Стрим]")
+	}
+	return strings.Join(parts, " ")
+}
+
+func (a *App) findChannel(id uint32) (RosterChannel, bool) {
+	if a.roster == nil {
+		return RosterChannel{}, false
+	}
+	for _, ch := range a.roster.Channels {
+		if ch.ID == id {
+			return ch, true
+		}
+	}
+	return RosterChannel{}, false
+}
+
+func (a *App) selfInChannel() bool {
+	if a.roster == nil {
+		return false
+	}
+	u, ok := a.roster.Users[a.roster.SelfSession]
+	return ok && u.ChannelID != 0
+}
+
+// applyRoster применяет новый снимок дерева (вызывается в UI-потоке).
+func (a *App) applyRoster(r *Roster) {
+	if r == nil {
+		r = emptyRoster()
+	}
+	a.roster = r
+
+	a.tree.Refresh()
+
+	// Новые ветки раскрываем по умолчанию; закрытые пользователем ветки не трогаем.
+	for _, ch := range r.Channels {
+		id := channelNodeID(ch.ID)
+		if !a.closedBranches[id] && !a.tree.IsBranchOpen(id) {
+			a.tree.OpenBranch(id)
+		}
+	}
+	if !a.closedBranches[freeNodeID] && !a.tree.IsBranchOpen(freeNodeID) {
+		a.tree.OpenBranch(freeNodeID)
+	}
+
+	a.refreshSelection()
+	a.resolvePendingJoinNote()
+	a.updateStatus()
+	a.updateRoomButtons()
+	a.updateSelfPanel()
+}
+
+// resolvePendingJoinNote заменяет сообщение «Переход в комнату …» на итоговое,
+// когда сервер действительно перевёл нас в комнату.
+func (a *App) resolvePendingJoinNote() {
+	if a.pendingJoinNote == "" {
+		return
+	}
+	if a.statusNote != a.pendingJoinNote {
+		// Сообщение уже заменено другим (например, «Комната … создана»).
+		a.pendingJoinNote = ""
+		return
+	}
+	if a.roster == nil {
+		return
+	}
+	u, ok := a.roster.Users[a.roster.SelfSession]
+	if !ok || u.ChannelID == 0 {
+		return
+	}
+	room := ""
+	if ch, exists := a.findChannel(u.ChannelID); exists {
+		room = ch.Name
+	}
+	a.pendingJoinNote = ""
+	if room != "" {
+		a.statusNote = fmt.Sprintf("Вы в комнате «%s»", room)
+	} else {
+		a.statusNote = ""
+	}
+	a.statusNoteErr = false
+}
+
+// ---------- Выбор узла и панель действий ----------
+
+func (a *App) refreshSelection() {
+	if a.selectedID != "" {
+		a.applySelection(a.selectedID)
+	} else {
+		a.showEmptySelection()
+	}
+	a.updateRoomButtons()
+}
+
+// dropSelection снимает выделение с дерева и очищает панель действий.
+func (a *App) dropSelection() {
+	a.selectedID = ""
+	a.tree.UnselectAll() // OnUnselected не сработает: selectedID уже пуст
+	a.showEmptySelection()
+}
+
+func (a *App) showEmptySelection() {
+	a.selectedUser = nil
+	a.selectedIsRoom = false
+	a.selectedRoom = ""
+	if a.selTitle != nil {
+		name := a.activeServer().Name
+		if name == "" {
+			name = "MiniDiscord"
+		}
+		a.selTitle.SetText(name)
+		a.selSubtitle.SetText("Выберите комнату или участника в списке слева (правый клик — меню)")
+	}
+	if a.selHint != nil {
+		a.selHint.SetText("Выберите комнату или участника в дереве слева, чтобы увидеть действия.")
+		a.selHint.Show()
+		a.roomPanel.Hide()
+		a.userPanel.Hide()
+	}
+}
+
+// applySelection обновляет панель действий для выбранного узла дерева.
+func (a *App) applySelection(uid string) {
+	a.selectedID = uid
+	a.selectedUser = nil
+	a.selectedIsRoom = false
+	a.selectedRoom = ""
+
+	switch {
+	case strings.HasPrefix(uid, userNodePref):
+		sess, ok := parseNodeID(uid, userNodePref)
+		if !ok || a.roster == nil {
+			a.dropSelection()
+			return
+		}
+		u, exists := a.roster.Users[sess]
+		if !exists {
+			a.dropSelection()
+			return
+		}
+		if u.IsSelf {
+			a.selTitle.SetText("Вы: " + u.Name)
+			a.selSubtitle.SetText("Управление микрофоном и наушниками — в панели профиля внизу слева")
+			a.selHint.SetText("Это вы. Кнопки 🎤, 🎧 и ⚙ находятся в панели профиля внизу слева.")
+			a.selHint.Show()
+			a.userPanel.Hide()
+			a.roomPanel.Hide()
+			a.updateRoomButtons()
+			return
+		}
+		uc := u
+		a.selectedUser = &uc
+		a.selTitle.SetText("Участник: " + uc.Name)
+		a.selSubtitle.SetText("Персональная громкость, мьют и просмотр трансляции")
+		a.selHint.Hide()
+		a.roomPanel.Hide()
+		a.userPanel.Show()
+		a.updateUserControls()
+		a.updateRoomButtons()
+
+	case uid == freeNodeID:
+		a.selectedIsRoom = true
+		a.selectedRoom = ""
+		a.selTitle.SetText("В сети (свободны)")
+		a.selSubtitle.SetText("Корневой канал — здесь находятся участники вне комнат")
+		a.selHint.Hide()
+		a.userPanel.Hide()
+		a.roomPanel.Show()
+		a.roomDesc.SetText("Войти в корневой канал нельзя — выберите комнату или создайте новую кнопкой «+».")
+		a.updateRoomButtons()
+
+	case strings.HasPrefix(uid, chanNodePref):
+		id, ok := parseNodeID(uid, chanNodePref)
+		if !ok {
+			a.dropSelection()
+			return
+		}
+		ch, exists := a.findChannel(id)
+		if !exists {
+			a.dropSelection()
+			return
+		}
+		a.selectedIsRoom = true
+		a.selectedRoom = ch.Name
+		a.selTitle.SetText("Комната: " + ch.Name)
+		a.selSubtitle.SetText(fmt.Sprintf("Участников в комнате: %d", len(ch.Users)))
+		a.selHint.Hide()
+		a.userPanel.Hide()
+		a.roomPanel.Show()
+		a.roomDesc.SetText(fmt.Sprintf("Комната «%s» — %d чел.", ch.Name, len(ch.Users)))
+		a.updateRoomButtons()
+
+	default:
+		a.showEmptySelection()
+	}
+}
+
+// ---------- Действия с пользователями ----------
+
+func (a *App) onVolumeChanged(v float64) {
+	if a.updatingUI {
+		return
+	}
+	u := a.selectedUser
+	if u == nil {
+		return
+	}
+	vol := clampInt(int(math.Round(v)), 0, 200)
+	a.audio.SetUserVolume(u.Name, vol)
+	a.volLabel.SetText(fmt.Sprintf("Громкость: %d%%", vol))
+	a.storeUserVolume(u.Name, vol)
+	// Подпись в дереве меняется в реальном времени ([150%]).
+	a.tree.RefreshItem(userNodeID(u.Session))
+}
+
+func (a *App) onVolumeChangeEnded(v float64) {
+	if a.updatingUI {
+		return
+	}
+	a.saveConfig()
+}
+
+func (a *App) storeUserVolume(nick string, vol int) {
+	if a.cfg.UserVolumes == nil {
+		a.cfg.UserVolumes = map[string]int{}
+	}
+	vol = clampInt(vol, 0, 200)
+	if vol == 100 {
+		delete(a.cfg.UserVolumes, nick)
+	} else {
+		a.cfg.UserVolumes[nick] = vol
+	}
+}
+
+func (a *App) setUserVolume(nick string, session uint32, vol int) {
+	vol = clampInt(vol, 0, 200)
+	a.audio.SetUserVolume(nick, vol)
+	a.storeUserVolume(nick, vol)
+	a.saveConfig()
+	a.tree.RefreshItem(userNodeID(session))
+	if u := a.selectedUser; u != nil && u.Session == session {
+		a.updateUserControls()
+	}
+}
+
+func (a *App) toggleMuteSelected() {
+	u := a.selectedUser
+	if u == nil {
+		return
+	}
+	a.setUserMuted(u.Name, u.Session, !a.audio.IsUserMuted(u.Name))
+}
+
+func (a *App) setUserMuted(nick string, session uint32, muted bool) {
+	a.audio.SetUserMuted(nick, muted)
+	if a.cfg.UserMuted == nil {
+		a.cfg.UserMuted = map[string]bool{}
+	}
+	if muted {
+		a.cfg.UserMuted[nick] = true
+	} else {
+		delete(a.cfg.UserMuted, nick)
+	}
+	a.saveConfig()
+	a.tree.RefreshItem(userNodeID(session))
+	if u := a.selectedUser; u != nil && u.Session == session {
+		a.updateUserControls()
+	}
+}
+
+func (a *App) watchStream(nick string) {
+	ip := a.currentMediaIP()
+	if err := a.streamer.WatchStream(nick, ip); err != nil {
+		dialog.ShowError(err, a.win)
+	}
+}
+
+// showContextMenu открывает контекстное меню по правому клику на узле дерева.
+func (a *App) showContextMenu(uid string, pos fyne.Position) {
+	// Правый клик также выбирает узел, чтобы панель показывала его действия.
+	a.tree.Select(uid)
+	a.applySelection(uid)
+
+	var items []*fyne.MenuItem
+
+	switch {
+	case strings.HasPrefix(uid, userNodePref):
+		u := a.selectedUser
+		if u == nil {
+			// Это либо сам пользователь, либо узел уже исчез.
+			if sess, ok := parseNodeID(uid, userNodePref); ok && a.roster != nil {
+				if ru, exists := a.roster.Users[sess]; exists && ru.IsSelf {
+					items = append(items, &fyne.MenuItem{Label: "Это вы", Disabled: true})
+				}
+			}
+			if len(items) == 0 {
+				return
+			}
+			break
+		}
+		nick, sess := u.Name, u.Session
+		muted := a.audio.IsUserMuted(nick)
+		muteLabel := "Заглушить"
+		if muted {
+			muteLabel = "Включить звук"
+		}
+		items = append(items, fyne.NewMenuItem(muteLabel, func() {
+			a.setUserMuted(nick, sess, !muted)
+		}))
+		watchItem := fyne.NewMenuItem("Смотреть стрим экрана", func() {
+			a.watchStream(nick)
+		})
+		watchItem.Disabled = !u.Streaming
+		items = append(items, watchItem)
+		if vol := a.audio.UserVolume(nick); vol != 100 {
+			items = append(items, fyne.NewMenuItem("Сбросить громкость (100%)", func() {
+				a.setUserVolume(nick, sess, 100)
+			}))
+		}
+
+	case uid == freeNodeID || strings.HasPrefix(uid, chanNodePref):
+		roomName := a.selectedRoom
+		joinItem := fyne.NewMenuItem("Войти в комнату", func() {
+			if roomName != "" {
+				a.joinRoom(roomName)
+			}
+		})
+		if uid == freeNodeID || !a.connected {
+			joinItem.Disabled = true
+		}
+		leaveItem := fyne.NewMenuItem("Выйти из комнаты", func() {
+			a.leaveRoom()
+		})
+		if !a.connected || !a.selfInChannel() {
+			leaveItem.Disabled = true
+		}
+		items = append(items,
+			joinItem,
+			leaveItem,
+			fyne.NewMenuItemSeparator(),
+			fyne.NewMenuItem("Создать комнату…", func() { a.showCreateRoomDialog() }),
+		)
+
+	default:
+		return
+	}
+
+	widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), a.win.Canvas(), pos)
+}
+
+// ---------- Комнаты ----------
+
+func (a *App) showCreateRoomDialog() {
+	if !a.connected {
+		a.setStatusNote("Ошибка: сначала войдите в сеть", true)
+		return
+	}
+	entry := widget.NewEntry()
+	entry.SetPlaceHolder("Например: Игровая")
+	content := container.NewVBox(
+		widget.NewLabel("Название комнаты:"),
+		entry,
+	)
+
+	var dlg *dialog.ConfirmDialog
+	entry.OnSubmitted = func(string) {
+		if dlg != nil {
+			dlg.Confirm()
+		}
+	}
+	dlg = dialog.NewCustomConfirm("Создать комнату", "Создать и войти", "Отмена", content, func(ok bool) {
+		if !ok {
+			return
+		}
+		name := strings.TrimSpace(entry.Text)
+		if name == "" {
+			a.setStatusNote("Ошибка: название комнаты не может быть пустым", true)
+			return
+		}
+		a.joinRoom(name)
+	}, a.win)
+	dlg.Show()
+	a.win.Canvas().Focus(entry)
+}
+
+func (a *App) joinRoom(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	if !a.connected {
+		a.setStatusNote("Ошибка: сначала войдите в сеть", true)
+		return
+	}
+	note := fmt.Sprintf("Переход в комнату «%s»…", name)
+	a.statusNote = note
+	a.statusNoteErr = false
+	a.pendingJoinNote = note
+	a.updateStatus()
+
+	if err := a.mumble.JoinOrCreateChannel(name); err != nil {
+		a.setStatusNote("Ошибка: "+err.Error(), true)
+	}
+}
+
+func (a *App) joinSelectedRoom() {
+	if a.selectedRoom == "" {
+		return
+	}
+	a.joinRoom(a.selectedRoom)
+}
+
+func (a *App) leaveRoom() {
+	if !a.connected {
+		return
+	}
+	if err := a.mumble.LeaveChannel(); err != nil {
+		a.setStatusNote("Ошибка: "+err.Error(), true)
+		return
+	}
+	a.setStatusNote("", false)
+}
