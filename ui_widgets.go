@@ -486,3 +486,110 @@ func (r *railButtonRenderer) Objects() []fyne.CanvasObject {
 }
 
 func (r *railButtonRenderer) Destroy() {}
+
+// actionIconBtn — крупная кнопка-иконка для нижней панели управления.
+type actionIconBtn struct {
+	widget.BaseWidget
+	icon      string
+	active    bool // подсвечивать красным (мут / активный стрим)
+	disabled  bool
+	minHeight float32
+	iconSize  float32
+	onTapped  func()
+}
+
+func newActionIconBtn(icon string, minH, iconSz float32, onTap func()) *actionIconBtn {
+	b := &actionIconBtn{
+		icon:      icon,
+		minHeight: minH,
+		iconSize:  iconSz,
+		onTapped:  onTap,
+	}
+	b.ExtendBaseWidget(b)
+	return b
+}
+
+func (b *actionIconBtn) SetIcon(icon string) {
+	if b.icon != icon {
+		b.icon = icon
+		b.Refresh()
+	}
+}
+
+func (b *actionIconBtn) SetActive(active bool) {
+	if b.active != active {
+		b.active = active
+		b.Refresh()
+	}
+}
+
+func (b *actionIconBtn) Enable() {
+	if b.disabled {
+		b.disabled = false
+		b.Refresh()
+	}
+}
+
+func (b *actionIconBtn) Disable() {
+	if !b.disabled {
+		b.disabled = true
+		b.Refresh()
+	}
+}
+
+func (b *actionIconBtn) Tapped(*fyne.PointEvent) {
+	if !b.disabled && b.onTapped != nil {
+		b.onTapped()
+	}
+}
+
+func (b *actionIconBtn) CreateRenderer() fyne.WidgetRenderer {
+	bg := canvas.NewRectangle(discordChannelsBg)
+	bg.CornerRadius = 8
+
+	txt := canvas.NewText(b.icon, color.White)
+	txt.Alignment = fyne.TextAlignCenter
+	txt.TextSize = b.iconSize
+
+	return &actionIconBtnRenderer{btn: b, bg: bg, txt: txt}
+}
+
+type actionIconBtnRenderer struct {
+	btn *actionIconBtn
+	bg  *canvas.Rectangle
+	txt *canvas.Text
+}
+
+func (r *actionIconBtnRenderer) Layout(sz fyne.Size) {
+	r.bg.Resize(sz)
+	r.txt.Resize(sz)
+}
+
+func (r *actionIconBtnRenderer) MinSize() fyne.Size {
+	return fyne.NewSize(44, r.btn.minHeight)
+}
+
+func (r *actionIconBtnRenderer) Refresh() {
+	r.txt.Text = r.btn.icon
+	r.txt.TextSize = r.btn.iconSize
+
+	switch {
+	case r.btn.disabled:
+		r.bg.FillColor = color.NRGBA{R: 30, G: 31, B: 34, A: 255}
+		r.txt.Color = color.NRGBA{R: 110, G: 114, B: 122, A: 255}
+	case r.btn.active:
+		r.bg.FillColor = color.NRGBA{R: 218, G: 55, B: 60, A: 255} // Красный акцент Discord
+		r.txt.Color = color.White
+	default:
+		r.bg.FillColor = color.NRGBA{R: 49, G: 51, B: 56, A: 255} // Тёмно-графитовая подложка
+		r.txt.Color = color.NRGBA{R: 235, G: 237, B: 239, A: 255}
+	}
+	r.bg.Refresh()
+	r.txt.Refresh()
+}
+
+func (r *actionIconBtnRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.bg, r.txt}
+}
+
+func (r *actionIconBtnRenderer) Destroy() {}

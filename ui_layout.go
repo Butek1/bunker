@@ -89,8 +89,11 @@ func (a *App) buildSidebar() fyne.CanvasObject {
 
 // buildUserPanel строит нижнюю панель профиля (#232428):
 // верхний ряд — аватар, ник и статус; нижний ряд — 4 кнопки управления.
+
+// buildUserPanel строит нижнюю панель профиля (#232428):
+// верхний ряд — аватар, ник и статус; нижний ряд — 4 крупные кнопки управления.
 func (a *App) buildUserPanel() fyne.CanvasObject {
-	a.selfAvatar = newAvatarWidget(initialsOf(a.cfg.Nickname), 36, true)
+	a.selfAvatar = newAvatarWidget(initialsOf(a.cfg.Nickname), 42, true)
 	a.selfAvatar.SetStatus(a.cfg.UserStatus)
 	a.selfAvatar.SetOnTap(func(e *fyne.PointEvent) {
 		a.showStatusMenu(e.AbsolutePosition)
@@ -110,22 +113,14 @@ func (a *App) buildUserPanel() fyne.CanvasObject {
 	a.selfRoomLabel.Truncation = fyne.TextTruncateEllipsis
 	nickBox := container.NewVBox(a.selfNickBtn, a.selfStatusLabel, a.selfRoomLabel)
 
-	// Верхний ряд: профиль на всю ширину колонки.
 	userRow := container.NewBorder(nil, nil, container.NewCenter(a.selfAvatar), nil, nickBox)
 
-	// Нижний ряд: 4 равные кнопки под блоком пользователя.
-	a.selfMuteBtn = widget.NewButton("🎤", func() { a.toggleSelfMute() })
-	a.selfMuteBtn.Importance = widget.LowImportance
-
-	a.selfDeafenBtn = widget.NewButton("🎧", func() { a.toggleSelfDeafen() })
-	a.selfDeafenBtn.Importance = widget.LowImportance
-
-	a.selfStreamBtn = widget.NewButton("🖥", func() { a.toggleStream() })
-	a.selfStreamBtn.Importance = widget.LowImportance
+	// Нижний ряд: 4 крупные кнопки (высота 40px, размер иконки 20px).
+	a.selfMuteBtn = newActionIconBtn("🎤", 40, 20, func() { a.toggleSelfMute() })
+	a.selfDeafenBtn = newActionIconBtn("🎧", 40, 20, func() { a.toggleSelfDeafen() })
+	a.selfStreamBtn = newActionIconBtn("🖥", 40, 20, func() { a.toggleStream() })
 	a.selfStreamBtn.Disable()
-
-	a.settingsBtn = widget.NewButton("⚙", func() { a.openSettings("") })
-	a.settingsBtn.Importance = widget.LowImportance
+	a.settingsBtn = newActionIconBtn("⚙", 40, 20, func() { a.openSettings("") })
 
 	buttonsRow := container.NewGridWithColumns(4,
 		a.selfMuteBtn,
@@ -134,7 +129,7 @@ func (a *App) buildUserPanel() fyne.CanvasObject {
 		a.settingsBtn,
 	)
 
-	stack := container.NewVBox(userRow, buttonsRow)
+	stack := container.NewVBox(userRow, container.NewPadded(buttonsRow))
 	panel := coloredPanel(discordUserBg, container.NewPadded(stack))
 	return container.NewBorder(hLine(discordServersBg), nil, nil, nil, panel)
 }

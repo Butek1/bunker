@@ -52,15 +52,15 @@ type App struct {
 	selectedRoom   string
 	updatingUI     bool
 
-	// Зона B (низ): панель профиля и 4 кнопки управления.
+	// Зона B (низ): панель профиля и 4 крупные кнопки управления.
 	selfAvatar      *avatarWidget
 	selfNickBtn     *widget.Button
 	selfStatusLabel *widget.Label
 	selfRoomLabel   *widget.Label
-	selfMuteBtn     *widget.Button
-	selfDeafenBtn   *widget.Button
-	selfStreamBtn   *widget.Button
-	settingsBtn     *widget.Button
+	selfMuteBtn     *actionIconBtn
+	selfDeafenBtn   *actionIconBtn
+	selfStreamBtn   *actionIconBtn
+	settingsBtn     *actionIconBtn
 	lastOnline      bool
 	lastSpeaking    bool
 	lastOnlineSet   bool
@@ -416,40 +416,37 @@ func (a *App) updateSelfPanel() {
 	// 1. Кнопка мута микрофона.
 	muted := a.audio.IsSelfMuted()
 	if muted {
-		a.selfMuteBtn.SetText("🔇")
-		a.selfMuteBtn.Importance = widget.DangerImportance
+		a.selfMuteBtn.SetIcon("🔇")
+		a.selfMuteBtn.SetActive(true)
 	} else {
-		a.selfMuteBtn.SetText("🎤")
-		a.selfMuteBtn.Importance = widget.LowImportance
+		a.selfMuteBtn.SetIcon("🎤")
+		a.selfMuteBtn.SetActive(false)
 	}
-	a.selfMuteBtn.Refresh()
 
 	// 2. Кнопка мута звука / наушников.
 	deafened := a.audio.IsSelfDeafened()
 	if deafened {
-		a.selfDeafenBtn.SetText("🔕")
-		a.selfDeafenBtn.Importance = widget.DangerImportance
+		a.selfDeafenBtn.SetIcon("🔕")
+		a.selfDeafenBtn.SetActive(true)
 	} else {
-		a.selfDeafenBtn.SetText("🎧")
-		a.selfDeafenBtn.Importance = widget.LowImportance
+		a.selfDeafenBtn.SetIcon("🎧")
+		a.selfDeafenBtn.SetActive(false)
 	}
-	a.selfDeafenBtn.Refresh()
 
 	// 3. Кнопка стрима экрана.
 	if a.selfStreamBtn != nil {
 		if a.streaming {
-			a.selfStreamBtn.SetText("⏹")
-			a.selfStreamBtn.Importance = widget.DangerImportance
+			a.selfStreamBtn.SetIcon("⏹")
+			a.selfStreamBtn.SetActive(true)
 		} else {
-			a.selfStreamBtn.SetText("🖥")
-			a.selfStreamBtn.Importance = widget.LowImportance
+			a.selfStreamBtn.SetIcon("🖥")
+			a.selfStreamBtn.SetActive(false)
 		}
 		if a.connected || a.streaming {
 			a.selfStreamBtn.Enable()
 		} else {
 			a.selfStreamBtn.Disable()
 		}
-		a.selfStreamBtn.Refresh()
 	}
 }
 
