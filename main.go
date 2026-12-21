@@ -52,13 +52,14 @@ type App struct {
 	selectedRoom   string
 	updatingUI     bool
 
-	// Зона B (низ): панель профиля.
+	// Зона B (низ): панель профиля и 4 кнопки управления.
 	selfAvatar      *avatarWidget
 	selfNickBtn     *widget.Button
 	selfStatusLabel *widget.Label
 	selfRoomLabel   *widget.Label
 	selfMuteBtn     *widget.Button
 	selfDeafenBtn   *widget.Button
+	selfStreamBtn   *widget.Button
 	settingsBtn     *widget.Button
 	lastOnline      bool
 	lastSpeaking    bool
@@ -345,7 +346,7 @@ func (a *App) refreshLiveIndicators() {
 
 // ---------- Профиль (панель пользователя) ----------
 
-// updateSelfPanel синхронизирует панель профиля с конфигом и ростором.
+// updateSelfPanel синхронизирует панель профиля и 4 нижние кнопки с состоянием.
 func (a *App) updateSelfPanel() {
 	if a.selfNickBtn == nil {
 		return
@@ -377,8 +378,6 @@ func (a *App) updateSelfPanel() {
 	status := normalizeUserStatus(a.cfg.UserStatus)
 	a.selfAvatar.SetStatus(status)
 
-	// Подпись под ником: статус («В сети» / «Отошёл» / «Не беспокоить»)
-	// и, если мы в комнате, её название.
 	statusText := userStatusText(status)
 	statusImportance := widget.SuccessImportance
 	if !a.connected {
@@ -414,9 +413,8 @@ func (a *App) updateSelfPanel() {
 	a.lastOnlineSet = false
 	a.refreshLiveIndicators()
 
-	// Кнопки микрофона/наушников.
+	// 1. Кнопка мута микрофона.
 	muted := a.audio.IsSelfMuted()
-	deafened := a.audio.IsSelfDeafened()
 	if muted {
 		a.selfMuteBtn.SetText("🔇")
 		a.selfMuteBtn.Importance = widget.DangerImportance
@@ -425,6 +423,9 @@ func (a *App) updateSelfPanel() {
 		a.selfMuteBtn.Importance = widget.LowImportance
 	}
 	a.selfMuteBtn.Refresh()
+
+	// 2. Кнопка мута звука / наушников.
+	deafened := a.audio.IsSelfDeafened()
 	if deafened {
 		a.selfDeafenBtn.SetText("🔕")
 		a.selfDeafenBtn.Importance = widget.DangerImportance
@@ -433,6 +434,23 @@ func (a *App) updateSelfPanel() {
 		a.selfDeafenBtn.Importance = widget.LowImportance
 	}
 	a.selfDeafenBtn.Refresh()
+
+	// 3. Кнопка стрима экрана.
+	if a.selfStreamBtn != nil {
+		if a.streaming {
+			a.selfStreamBtn.SetText("⏹")
+			a.selfStreamBtn.Importance = widget.DangerImportance
+		} else {
+			a.selfStreamBtn.SetText("🖥")
+			a.selfStreamBtn.Importance = widget.LowImportance
+		}
+		if a.connected || a.streaming {
+			a.selfStreamBtn.Enable()
+		} else {
+			a.selfStreamBtn.Disable()
+		}
+		a.selfStreamBtn.Refresh()
+	}
 }
 
 // showQuickNickDialog открывает быстрое редактирование ника по клику на панель профиля.
@@ -488,7 +506,6 @@ func (a *App) showStatusMenu(pos fyne.Position) {
 		fyne.NewMenuItem("⛔ Не беспокоить", func() { a.setUserStatus(UserStatusDND) }),
 	)
 	pop := widget.NewPopUpMenu(menu, a.win.Canvas())
-	// Открываем меню над аватаром (панель профиля находится у нижнего края окна).
 	pos.Y -= pop.MinSize().Height + 4
 	if pos.Y < 0 {
 		pos.Y = 0
@@ -555,16 +572,12 @@ func (a *App) shutdown() {
 		return
 	}
 
-	// Закрываем окно настроек (выключает локальную прослушку).
 	a.closeSettings()
-	// Скрытое окно настроек остаётся в списке окон Fyne, и без его закрытия
-	// цикл приложения не завершится после закрытия главного окна.
 	if a.settingsWin != nil {
 		a.settingsWin.Close()
 		a.settingsWin = nil
 	}
 
-	// Сохраняем настройки и размер окна.
 	if a.win != nil {
 		if sz := a.win.Canvas().Size(); sz.Width >= 640 && sz.Height >= 480 {
 			a.cfg.WinWidth = int(sz.Width)
@@ -573,19 +586,16 @@ func (a *App) shutdown() {
 	}
 	a.saveConfig()
 
-	// Останавливаем ffmpeg и все окна ffplay.
 	if a.streamer != nil {
 		a.streamer.StopStream()
 		a.streamer.StopAllViewers()
 	}
 
-	// Снимаем статус стрима и отключаемся от Mumble.
 	if a.mumble != nil {
 		_ = a.mumble.SetStreamingStatus(false)
 		a.mumble.Disconnect()
 	}
 
-	// Останавливаем аудио (микрофон и воспроизведение).
 	if a.audio != nil {
 		a.audio.Close()
 	}

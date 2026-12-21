@@ -87,7 +87,8 @@ func (a *App) buildSidebar() fyne.CanvasObject {
 	return coloredPanel(discordChannelsBg, container.NewBorder(headerArea, userPanel, nil, nil, treeArea))
 }
 
-// buildUserPanel строит нижнюю панель профиля (#232428).
+// buildUserPanel строит нижнюю панель профиля (#232428):
+// верхний ряд — аватар, ник и статус; нижний ряд — 4 кнопки управления.
 func (a *App) buildUserPanel() fyne.CanvasObject {
 	a.selfAvatar = newAvatarWidget(initialsOf(a.cfg.Nickname), 36, true)
 	a.selfAvatar.SetStatus(a.cfg.UserStatus)
@@ -109,16 +110,32 @@ func (a *App) buildUserPanel() fyne.CanvasObject {
 	a.selfRoomLabel.Truncation = fyne.TextTruncateEllipsis
 	nickBox := container.NewVBox(a.selfNickBtn, a.selfStatusLabel, a.selfRoomLabel)
 
+	// Верхний ряд: профиль на всю ширину колонки.
+	userRow := container.NewBorder(nil, nil, container.NewCenter(a.selfAvatar), nil, nickBox)
+
+	// Нижний ряд: 4 равные кнопки под блоком пользователя.
 	a.selfMuteBtn = widget.NewButton("🎤", func() { a.toggleSelfMute() })
 	a.selfMuteBtn.Importance = widget.LowImportance
+
 	a.selfDeafenBtn = widget.NewButton("🎧", func() { a.toggleSelfDeafen() })
 	a.selfDeafenBtn.Importance = widget.LowImportance
+
+	a.selfStreamBtn = widget.NewButton("🖥", func() { a.toggleStream() })
+	a.selfStreamBtn.Importance = widget.LowImportance
+	a.selfStreamBtn.Disable()
+
 	a.settingsBtn = widget.NewButton("⚙", func() { a.openSettings("") })
 	a.settingsBtn.Importance = widget.LowImportance
 
-	buttons := container.NewHBox(a.selfMuteBtn, a.selfDeafenBtn, a.settingsBtn)
-	row := container.NewBorder(nil, nil, container.NewCenter(a.selfAvatar), buttons, nickBox)
-	panel := coloredPanel(discordUserBg, container.NewPadded(row))
+	buttonsRow := container.NewGridWithColumns(4,
+		a.selfMuteBtn,
+		a.selfDeafenBtn,
+		a.selfStreamBtn,
+		a.settingsBtn,
+	)
+
+	stack := container.NewVBox(userRow, buttonsRow)
+	panel := coloredPanel(discordUserBg, container.NewPadded(stack))
 	return container.NewBorder(hLine(discordServersBg), nil, nil, nil, panel)
 }
 
@@ -307,7 +324,7 @@ func (a *App) updateStatus() {
 	a.statusLabel.Refresh()
 }
 
-// updateStreamUI синхронизирует кнопку и подпись трансляции экрана.
+// updateStreamUI синхронизирует кнопки и подпись трансляции экрана.
 func (a *App) updateStreamUI() {
 	if a.streamBtn == nil {
 		return
@@ -326,6 +343,7 @@ func (a *App) updateStreamUI() {
 		a.streamStatusLabel.SetText("Стрим не запущен")
 	}
 	a.streamBtn.Refresh()
+	a.updateSelfPanel()
 }
 
 // updateUserControls обновляет карточку выбранного участника.
