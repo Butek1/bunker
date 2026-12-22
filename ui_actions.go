@@ -40,7 +40,7 @@ func (a *App) startConnect() {
 		return
 	}
 	if nick == "" {
-		dialog.ShowInformation("Подключение", "Укажите ник (кликните по панели профиля внизу слева).", a.win)
+		dialog.ShowInformation("Подключение", "Укажите ник (правый клик по панели профиля внизу слева).", a.win)
 		return
 	}
 	a.cfg.Nickname = nick

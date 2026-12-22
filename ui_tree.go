@@ -2,15 +2,140 @@ package main
 
 import (
 	"fmt"
+	"image/color"
 	"math"
 	"strconv"
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 )
+
+// ---------- Строка дерева ----------
+
+// nodeRow — строка дерева комнат и участников: цветной кружок статуса
+// (canvas.Circle, только у участников) и подпись. Реализует Tappable и
+// SecondaryTappable: левый клик выбирает узел, правый открывает контекстное меню.
+type nodeRow struct {
+	widget.BaseWidget
+
+	tree  *widget.Tree
+	app   *App
+	uid   string
+	dot   *canvas.Circle
+	label *widget.Label
+	box   *fyne.Container
+}
+
+func newNodeRow() *nodeRow {
+	r := &nodeRow{
+		dot:   canvas.NewCircle(color.Transparent),
+		label: widget.NewLabel(""),
+	}
+	r.label.Truncation = fyne.TextTruncateEllipsis
+	r.dot.Hide()
+	r.box = container.New(nodeRowLayout{}, r.dot, r.label)
+	r.ExtendBaseWidget(r)
+	return r
+}
+
+func (r *nodeRow) Tapped(*fyne.PointEvent) {
+	if r.tree != nil && r.uid != "" {
+		r.tree.Select(r.uid)
+	}
+}
+
+func (r *nodeRow) TappedSecondary(e *fyne.PointEvent) {
+	if r.app != nil && r.uid != "" {
+		r.app.showContextMenu(r.uid, e.AbsolutePosition)
+	}
+}
+
+// SetRow обновляет подпись и индикатор статуса строки.
+func (r *nodeRow) SetRow(text string, dotColor color.Color, showDot bool) {
+	if r.label.Text != text {
+		r.label.SetText(text)
+	}
+	if showDot {
+		r.dot.FillColor = dotColor
+		r.dot.Show()
+	} else {
+		r.dot.Hide()
+	}
+	r.dot.Refresh()
+	// Показ/скрытие кружка меняет раскладку строки — пересчитываем её сразу.
+	if sz := r.Size(); sz.Width > 0 {
+		nodeRowLayout{}.Layout(r.box.Objects, sz)
+	}
+	r.Refresh()
+}
+
+func (r *nodeRow) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(r.box)
+}
+
+// nodeRowLayout раскладывает строку дерева: кружок статуса слева по центру,
+// подпись занимает оставшуюся ширину. Скрытый кружок (ветки комнат) место не занимает.
+type nodeRowLayout struct{}
+
+const (
+	nodeDotSize float32 = 10
+	nodeDotGap  float32 = 7
+)
+
+func (nodeRowLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	x := float32(0)
+	for _, o := range objs {
+		if o == nil {
+			continue
+		}
+		if _, ok := o.(*canvas.Circle); ok {
+			if !o.Visible() {
+				continue
+			}
+			o.Resize(fyne.NewSize(nodeDotSize, nodeDotSize))
+			o.Move(fyne.NewPos(x, (size.Height-nodeDotSize)/2))
+			x += nodeDotSize + nodeDotGap
+			continue
+		}
+		w := size.Width - x
+		if w < 0 {
+			w = 0
+		}
+		o.Resize(fyne.NewSize(w, size.Height))
+		y := (size.Height - o.MinSize().Height) / 2
+		if y < 0 {
+			y = 0
+		}
+		o.Move(fyne.NewPos(x, y))
+	}
+}
+
+func (nodeRowLayout) MinSize(objs []fyne.CanvasObject) fyne.Size {
+	w := float32(0)
+	h := float32(0)
+	for _, o := range objs {
+		if o == nil || !o.Visible() {
+			continue
+		}
+		if _, ok := o.(*canvas.Circle); ok {
+			w += nodeDotSize + nodeDotGap
+			if nodeDotSize > h {
+				h = nodeDotSize
+			}
+			continue
+		}
+		ms := o.MinSize()
+		w += ms.Width
+		if ms.Height > h {
+			h = ms.Height
+		}
+	}
+	return fyne.NewSize(w, h)
+}
 
 // ---------- Дерево ----------
 
@@ -118,16 +243,24 @@ func (a *App) nodeText(uid string) string {
 	}
 }
 
-// userLabel формирует подпись пользователя: [🟡|⛔] ник (Вы) [Мут] [150%] 🖥 [Стрим].
-func (a *App) userLabel(u RosterUser) string {
-	name := u.Name
-	switch normalizeUserStatus(u.Status) {
-	case UserStatusAFK:
-		name = "🟡 " + name
-	case UserStatusDND:
-		name = "⛔ " + name
+// nodeRowData возвращает подпись, цвет кружка и его видимость для узла дерева.
+// Кружок статуса показывается только у участников; у веток комнат он скрыт.
+func (a *App) nodeRowData(uid string) (string, color.Color, bool) {
+	text := a.nodeText(uid)
+	if strings.HasPrefix(uid, userNodePref) && a.roster != nil {
+		if sess, ok := parseNodeID(uid, userNodePref); ok {
+			if u, exists := a.roster.Users[sess]; exists {
+				return text, userStatusColor(u.Status), true
+			}
+		}
 	}
-	parts := []string{name}
+	return text, color.Transparent, false
+}
+
+// userLabel формирует подпись пользователя: ник (Вы) [Мут] [150%] 🖥 [Стрим].
+// Статус отображается цветным кружком в строке дерева (nodeRow).
+func (a *App) userLabel(u RosterUser) string {
+	parts := []string{u.Name}
 	if u.IsSelf {
 		parts = append(parts, "(Вы)")
 	}

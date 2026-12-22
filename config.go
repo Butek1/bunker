@@ -54,6 +54,12 @@ type Config struct {
 	UserMuted   map[string]bool `json:"UserMuted"`
 	WinWidth    int             `json:"WinWidth"`
 	WinHeight   int             `json:"WinHeight"`
+
+	// Положение разделителей и размер окна настроек.
+	SidebarOffset   float64 `json:"SidebarOffset"`   // 0.12..0.60, по умолчанию 0.24
+	UserPanelOffset float64 `json:"UserPanelOffset"` // 0.50..0.92, по умолчанию 0.82
+	SettingsWinW    int     `json:"SettingsWinW"`    // по умолчанию 780
+	SettingsWinH    int     `json:"SettingsWinH"`    // по умолчанию 520
 }
 
 // DefaultConfig возвращает настройки по умолчанию.
@@ -84,6 +90,11 @@ func DefaultConfig() *Config {
 		UserMuted:   map[string]bool{},
 		WinWidth:    1180,
 		WinHeight:   780,
+
+		SidebarOffset:   0.24,
+		UserPanelOffset: 0.82,
+		SettingsWinW:    780,
+		SettingsWinH:    520,
 	}
 }
 
@@ -273,11 +284,24 @@ func normalizeConfig(c *Config) {
 		}
 	}
 
-	if c.WinWidth < 800 {
+	if c.WinWidth < 400 {
 		c.WinWidth = def.WinWidth
 	}
-	if c.WinHeight < 560 {
+	if c.WinHeight < 400 {
 		c.WinHeight = def.WinHeight
+	}
+
+	if c.SidebarOffset < 0.12 || c.SidebarOffset > 0.60 {
+		c.SidebarOffset = def.SidebarOffset
+	}
+	if c.UserPanelOffset < 0.50 || c.UserPanelOffset > 0.92 {
+		c.UserPanelOffset = def.UserPanelOffset
+	}
+	if c.SettingsWinW < 400 {
+		c.SettingsWinW = def.SettingsWinW
+	}
+	if c.SettingsWinH < 300 {
+		c.SettingsWinH = def.SettingsWinH
 	}
 }
 

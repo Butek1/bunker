@@ -116,6 +116,203 @@ func (l fixedWidthLayout) MinSize(objs []fyne.CanvasObject) fyne.Size {
 	return fyne.NewSize(l.width, h)
 }
 
+// tapArea — прозрачная кликабельная обёртка над произвольным содержимым.
+// Используется для кликабельного блока профиля и строк дерева.
+type tapArea struct {
+	widget.BaseWidget
+
+	content fyne.CanvasObject
+	onTap   func(*fyne.PointEvent)
+	onSec   func(*fyne.PointEvent)
+}
+
+func newTapArea(content fyne.CanvasObject, onTap, onSec func(*fyne.PointEvent)) *tapArea {
+	t := &tapArea{content: content, onTap: onTap, onSec: onSec}
+	t.ExtendBaseWidget(t)
+	return t
+}
+
+func (t *tapArea) Tapped(e *fyne.PointEvent) {
+	if t.onTap != nil {
+		t.onTap(e)
+	}
+}
+
+func (t *tapArea) TappedSecondary(e *fyne.PointEvent) {
+	if t.onSec != nil {
+		t.onSec(e)
+	}
+}
+
+func (t *tapArea) Cursor() desktop.Cursor {
+	return desktop.PointerCursor
+}
+
+func (t *tapArea) CreateRenderer() fyne.WidgetRenderer {
+	return &tapAreaRenderer{area: t, objects: []fyne.CanvasObject{t.content}}
+}
+
+type tapAreaRenderer struct {
+	area    *tapArea
+	objects []fyne.CanvasObject
+}
+
+func (r *tapAreaRenderer) Layout(size fyne.Size) {
+	r.area.content.Resize(size)
+	r.area.content.Move(fyne.NewPos(0, 0))
+}
+
+func (r *tapAreaRenderer) MinSize() fyne.Size {
+	return r.area.content.MinSize()
+}
+
+func (r *tapAreaRenderer) Refresh() {
+	r.area.content.Refresh()
+}
+
+func (r *tapAreaRenderer) Objects() []fyne.CanvasObject {
+	return r.objects
+}
+
+func (r *tapAreaRenderer) Destroy() {}
+
+// ---------- Пункт меню выбора статуса ----------
+
+// statusMenuItem — строка всплывающего меню статуса: настоящий цветной кружок
+// (canvas.Circle) и подпись (canvas.Text), с подсветкой при наведении.
+type statusMenuItem struct {
+	widget.BaseWidget
+
+	label    string
+	dotColor color.Color
+	hovered  bool
+	onTap    func()
+}
+
+func newStatusMenuItem(label, status string, onTap func()) *statusMenuItem {
+	m := &statusMenuItem{
+		label:    label,
+		dotColor: userStatusColor(status),
+		onTap:    onTap,
+	}
+	m.ExtendBaseWidget(m)
+	return m
+}
+
+func (m *statusMenuItem) Tapped(*fyne.PointEvent) {
+	if m.onTap != nil {
+		m.onTap()
+	}
+}
+
+func (m *statusMenuItem) MouseIn(*fyne.PointEvent) {
+	if !m.hovered {
+		m.hovered = true
+		m.Refresh()
+	}
+}
+
+func (m *statusMenuItem) MouseOut() {
+	if m.hovered {
+		m.hovered = false
+		m.Refresh()
+	}
+}
+
+func (m *statusMenuItem) Cursor() desktop.Cursor {
+	return desktop.PointerCursor
+}
+
+func (m *statusMenuItem) CreateRenderer() fyne.WidgetRenderer {
+	r := &statusMenuItemRenderer{item: m}
+	r.bg = canvas.NewRectangle(color.Transparent)
+	r.bg.CornerRadius = 4
+	r.dot = canvas.NewCircle(m.dotColor)
+	r.text = canvas.NewText(m.label, discordText)
+	r.text.TextSize = 14
+	r.objects = []fyne.CanvasObject{r.bg, r.dot, r.text}
+	r.Refresh()
+	return r
+}
+
+type statusMenuItemRenderer struct {
+	item    *statusMenuItem
+	bg      *canvas.Rectangle
+	dot     *canvas.Circle
+	text    *canvas.Text
+	objects []fyne.CanvasObject
+}
+
+const (
+	statusMenuItemHeight float32 = 32
+	statusMenuDotSize    float32 = 10
+	statusMenuLeftPad    float32 = 10
+	statusMenuGap        float32 = 7
+	statusMenuRightPad   float32 = 12
+)
+
+func (r *statusMenuItemRenderer) Layout(size fyne.Size) {
+	r.bg.Resize(size)
+	r.bg.Move(fyne.NewPos(0, 0))
+
+	th := r.text.MinSize().Height
+	if th <= 0 {
+		th = 14
+	}
+	dotY := (size.Height - statusMenuDotSize) / 2
+	r.dot.Resize(fyne.NewSize(statusMenuDotSize, statusMenuDotSize))
+	r.dot.Move(fyne.NewPos(statusMenuLeftPad, dotY))
+
+	textX := statusMenuLeftPad + statusMenuDotSize + statusMenuGap
+	tw := size.Width - textX - statusMenuRightPad
+	if tw < 0 {
+		tw = 0
+	}
+	r.text.Resize(fyne.NewSize(tw, th))
+	r.text.Move(fyne.NewPos(textX, (size.Height-th)/2))
+}
+
+func (r *statusMenuItemRenderer) MinSize() fyne.Size {
+	ts := r.text.MinSize()
+	w := ts.Width + statusMenuLeftPad + statusMenuDotSize + statusMenuGap + statusMenuRightPad
+	if w < 150 {
+		w = 150
+	}
+	h := ts.Height + 14
+	if h < statusMenuItemHeight {
+		h = statusMenuItemHeight
+	}
+	return fyne.NewSize(w, h)
+}
+
+func (r *statusMenuItemRenderer) Refresh() {
+	m := r.item
+	r.dot.FillColor = m.dotColor
+	r.dot.Refresh()
+
+	r.text.Text = m.label
+	r.text.Color = discordText
+	r.text.TextSize = 14
+	r.text.Refresh()
+
+	if m.hovered {
+		r.bg.FillColor = discordHover
+	} else {
+		r.bg.FillColor = color.Transparent
+	}
+	r.bg.Refresh()
+
+	if sz := m.Size(); sz.Width > 0 {
+		r.Layout(sz)
+	}
+}
+
+func (r *statusMenuItemRenderer) Objects() []fyne.CanvasObject {
+	return r.objects
+}
+
+func (r *statusMenuItemRenderer) Destroy() {}
+
 // coloredPanel рисует цветной фон под содержимым.
 func coloredPanel(bg color.Color, content fyne.CanvasObject) fyne.CanvasObject {
 	rect := canvas.NewRectangle(bg)

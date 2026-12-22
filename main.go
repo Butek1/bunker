@@ -36,6 +36,10 @@ type App struct {
 	audio    *AudioEngine
 	streamer *Streamer
 
+	// Разделители основного окна: ширина колонки каналов и высота панели профиля.
+	mainSplit    *container.Split
+	sidebarSplit *container.Split
+
 	// Зона A: панель серверов.
 	railList      *fyne.Container
 	addServerBtn  *railButton
@@ -54,7 +58,7 @@ type App struct {
 
 	// Зона B (низ): панель профиля и 4 крупные кнопки управления.
 	selfAvatar      *avatarWidget
-	selfNickBtn     *widget.Button
+	selfNameLabel   *widget.Label
 	selfStatusLabel *widget.Label
 	selfRoomLabel   *widget.Label
 	selfMuteBtn     *actionIconBtn
@@ -141,27 +145,6 @@ type App struct {
 	// Сериализация смены микрофона.
 	micOpMu sync.Mutex
 	micReq  atomic.Int64
-}
-
-// nodeLabel — подпись узла дерева. Реализует Tappable и SecondaryTappable,
-// поэтому поддерживает выбор по левому клику и контекстное меню по правому.
-type nodeLabel struct {
-	*widget.Label
-	tree *widget.Tree
-	app  *App
-	uid  string
-}
-
-func (l *nodeLabel) Tapped(*fyne.PointEvent) {
-	if l.tree != nil && l.uid != "" {
-		l.tree.Select(l.uid)
-	}
-}
-
-func (l *nodeLabel) TappedSecondary(e *fyne.PointEvent) {
-	if l.app != nil && l.uid != "" {
-		l.app.showContextMenu(l.uid, e.AbsolutePosition)
-	}
 }
 
 func main() {
@@ -277,6 +260,8 @@ func main() {
 
 	// Живые индикаторы (точка статуса, рамка VAD на аватаре).
 	go a.uiTickerLoop()
+	// Периодическое сохранение размеров окна и положений разделителей.
+	go a.windowStateLoop()
 
 	// Авто-вход при старте, если включён в настройках.
 	if cfg.AutoOnline {
@@ -328,6 +313,58 @@ func (a *App) uiTickerLoop() {
 	}
 }
 
+// windowStateLoop раз в секунду сохраняет изменившиеся размеры окна и
+// положения разделителей (в Fyne 2.8 у окна нет SetOnChanged).
+func (a *App) windowStateLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.saveWindowState()
+		})
+	}
+}
+
+// saveWindowState сохраняет в config.json актуальные размеры основного окна
+// (в том числе компактные, от 400×400) и положения обоих разделителей.
+func (a *App) saveWindowState() bool {
+	changed := false
+	if a.win != nil {
+		if sz := a.win.Canvas().Size(); sz.Width >= 400 && sz.Height >= 400 {
+			w, h := int(sz.Width), int(sz.Height)
+			if a.cfg.WinWidth != w || a.cfg.WinHeight != h {
+				a.cfg.WinWidth = w
+				a.cfg.WinHeight = h
+				changed = true
+			}
+		}
+	}
+	if a.mainSplit != nil {
+		off := clampFloat(a.mainSplit.Offset, 0.12, 0.60)
+		if a.cfg.SidebarOffset != off {
+			a.cfg.SidebarOffset = off
+			changed = true
+		}
+	}
+	if a.sidebarSplit != nil {
+		off := clampFloat(a.sidebarSplit.Offset, 0.50, 0.92)
+		if a.cfg.UserPanelOffset != off {
+			a.cfg.UserPanelOffset = off
+			changed = true
+		}
+	}
+	if changed {
+		a.saveConfig()
+	}
+	return changed
+}
+
 // refreshLiveIndicators обновляет точку статуса и рамку активности голоса.
 func (a *App) refreshLiveIndicators() {
 	if a.selfAvatar == nil {
@@ -348,7 +385,7 @@ func (a *App) refreshLiveIndicators() {
 
 // updateSelfPanel синхронизирует панель профиля и 4 нижние кнопки с состоянием.
 func (a *App) updateSelfPanel() {
-	if a.selfNickBtn == nil {
+	if a.selfNameLabel == nil {
 		return
 	}
 	name := strings.TrimSpace(a.cfg.Nickname)
@@ -371,8 +408,8 @@ func (a *App) updateSelfPanel() {
 		}
 	}
 
-	if a.selfNickBtn.Text != name {
-		a.selfNickBtn.SetText(name)
+	if a.selfNameLabel.Text != name {
+		a.selfNameLabel.SetText(name)
 	}
 	a.selfAvatar.SetInitials(initialsOf(name))
 	status := normalizeUserStatus(a.cfg.UserStatus)
@@ -450,7 +487,7 @@ func (a *App) updateSelfPanel() {
 	}
 }
 
-// showQuickNickDialog открывает быстрое редактирование ника по клику на панель профиля.
+// showQuickNickDialog открывает быстрое редактирование ника по правому клику на панель профиля.
 func (a *App) showQuickNickDialog() {
 	entry := widget.NewEntry()
 	entry.SetText(a.cfg.Nickname)
@@ -495,15 +532,22 @@ func (a *App) setUserStatus(status string) {
 	go func() { _ = a.mumble.SetUserStatus(status) }()
 }
 
-// showStatusMenu открывает меню выбора пользовательского статуса.
-
+// showStatusMenu открывает меню выбора пользовательского статуса
+// с настоящими цветными кружками (canvas.Circle + canvas.Text).
 func (a *App) showStatusMenu(pos fyne.Position) {
-	menu := fyne.NewMenu("",
-		fyne.NewMenuItem("● В сети", func() { a.setUserStatus(UserStatusOnline) }),
-		fyne.NewMenuItem("◐ Отошёл", func() { a.setUserStatus(UserStatusAFK) }),
-		fyne.NewMenuItem("⛔ Не беспокоить", func() { a.setUserStatus(UserStatusDND) }),
-	)
-	pop := widget.NewPopUpMenu(menu, a.win.Canvas())
+	var pop *widget.PopUp
+	choose := func(status string) {
+		if pop != nil {
+			pop.Hide()
+		}
+		a.setUserStatus(status)
+	}
+	content := container.NewPadded(container.NewVBox(
+		newStatusMenuItem("В сети", UserStatusOnline, func() { choose(UserStatusOnline) }),
+		newStatusMenuItem("Отошёл", UserStatusAFK, func() { choose(UserStatusAFK) }),
+		newStatusMenuItem("Не беспокоить", UserStatusDND, func() { choose(UserStatusDND) }),
+	))
+	pop = widget.NewPopUp(content, a.win.Canvas())
 	pos.Y -= pop.MinSize().Height + 4
 	if pos.Y < 0 {
 		pos.Y = 0
@@ -576,13 +620,7 @@ func (a *App) shutdown() {
 		a.settingsWin = nil
 	}
 
-	if a.win != nil {
-		if sz := a.win.Canvas().Size(); sz.Width >= 640 && sz.Height >= 480 {
-			a.cfg.WinWidth = int(sz.Width)
-			a.cfg.WinHeight = int(sz.Height)
-		}
-	}
-	a.saveConfig()
+	a.saveWindowState()
 
 	if a.streamer != nil {
 		a.streamer.StopStream()

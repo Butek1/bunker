@@ -27,11 +27,11 @@ func (a *App) buildUI() {
 	workspace := a.buildWorkspace()
 
 	// HSplit позволяет мышкой менять ширину колонки с каналами и участниками.
-	split := container.NewHSplit(sidebar, workspace)
-	split.SetOffset(0.24) // Начальная пропорция (~260px при ширине окна 1100px)
+	a.mainSplit = container.NewHSplit(sidebar, workspace)
+	a.mainSplit.SetOffset(a.cfg.SidebarOffset)
 
 	// Зоны слева направо: (A) фиксированная панель серверов, (B+C) растягиваемые каналы и рабочая область.
-	root := container.NewBorder(nil, nil, rail, nil, split)
+	root := container.NewBorder(nil, nil, rail, nil, a.mainSplit)
 	a.win.SetContent(root)
 
 	a.updateServerUI()
@@ -57,17 +57,18 @@ func (a *App) buildSidebar() fyne.CanvasObject {
 		func(uid widget.TreeNodeID) []widget.TreeNodeID { return a.treeChildren(uid) },
 		func(uid widget.TreeNodeID) bool { return a.treeIsBranch(uid) },
 		func(branch bool) fyne.CanvasObject {
-			return &nodeLabel{Label: widget.NewLabel("")}
+			return newNodeRow()
 		},
 		func(uid widget.TreeNodeID, branch bool, o fyne.CanvasObject) {
-			lbl, ok := o.(*nodeLabel)
+			row, ok := o.(*nodeRow)
 			if !ok {
 				return
 			}
-			lbl.app = a
-			lbl.tree = a.tree
-			lbl.uid = uid
-			lbl.SetText(a.nodeText(uid))
+			row.app = a
+			row.tree = a.tree
+			row.uid = uid
+			text, dotColor, showDot := a.nodeRowData(uid)
+			row.SetRow(text, dotColor, showDot)
 		},
 	)
 	a.tree.OnSelected = func(uid widget.TreeNodeID) {
@@ -85,13 +86,14 @@ func (a *App) buildSidebar() fyne.CanvasObject {
 		delete(a.closedBranches, uid)
 	}
 
+	// VSplit позволяет мышкой менять высоту панели профиля.
 	treeArea := container.NewBorder(nil, nil, nil, nil, a.tree)
 	userPanel := a.buildUserPanel()
-	return coloredPanel(discordChannelsBg, container.NewBorder(headerArea, userPanel, nil, nil, treeArea))
-}
+	a.sidebarSplit = container.NewVSplit(treeArea, userPanel)
+	a.sidebarSplit.SetOffset(a.cfg.UserPanelOffset)
 
-// buildUserPanel строит нижнюю панель профиля (#232428):
-// верхний ряд — аватар, ник и статус; нижний ряд — 4 кнопки управления.
+	return coloredPanel(discordChannelsBg, container.NewBorder(headerArea, nil, nil, nil, a.sidebarSplit))
+}
 
 // buildUserPanel строит нижнюю панель профиля (#232428):
 // верхний ряд — аватар, ник и статус; нижний ряд — 4 крупные кнопки управления.
@@ -101,9 +103,8 @@ func (a *App) buildUserPanel() fyne.CanvasObject {
 	a.selfAvatar.SetOnTap(func(e *fyne.PointEvent) {
 		a.showStatusMenu(e.AbsolutePosition)
 	})
-	a.selfNickBtn = widget.NewButton(a.cfg.Nickname, func() { a.showQuickNickDialog() })
-	a.selfNickBtn.Importance = widget.LowImportance
-	a.selfNickBtn.Alignment = widget.ButtonAlignLeading
+	a.selfNameLabel = widget.NewLabelWithStyle(a.cfg.Nickname, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	a.selfNameLabel.Truncation = fyne.TextTruncateEllipsis
 
 	a.selfStatusLabel = widget.NewLabel("Не в сети")
 	a.selfStatusLabel.Importance = widget.LowImportance
@@ -114,9 +115,16 @@ func (a *App) buildUserPanel() fyne.CanvasObject {
 	a.selfRoomLabel.Importance = widget.LowImportance
 	a.selfRoomLabel.SizeName = theme.SizeNameCaptionText
 	a.selfRoomLabel.Truncation = fyne.TextTruncateEllipsis
-	nickBox := container.NewVBox(a.selfNickBtn, a.selfStatusLabel, a.selfRoomLabel)
+	nickBox := container.NewVBox(a.selfNameLabel, a.selfStatusLabel, a.selfRoomLabel)
 
-	userRow := container.NewBorder(nil, nil, container.NewCenter(a.selfAvatar), nil, nickBox)
+	// Левый клик по блоку пользователя (как и по аватару) открывает меню смены статуса,
+	// правый клик — быстрое редактирование ника.
+	userBlock := container.NewBorder(nil, nil, container.NewCenter(a.selfAvatar), nil, nickBox)
+	userRow := newTapArea(userBlock, func(e *fyne.PointEvent) {
+		a.showStatusMenu(e.AbsolutePosition)
+	}, func(*fyne.PointEvent) {
+		a.showQuickNickDialog()
+	})
 
 	// Нижний ряд: 4 крупные кнопки (высота 40px, размер иконки 20px).
 	a.selfMuteBtn = newActionIconBtn("🎤", 40, 20, func() { a.toggleSelfMute() })

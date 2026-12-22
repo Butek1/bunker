@@ -35,7 +35,7 @@ func (a *App) openSettings(section string) {
 
 func (a *App) buildSettingsWindow() {
 	w := a.fyneApp.NewWindow("Настройки")
-	w.Resize(fyne.NewSize(920, 640))
+	w.Resize(fyne.NewSize(float32(a.cfg.SettingsWinW), float32(a.cfg.SettingsWinH)))
 	a.settingsWin = w
 
 	a.settingsPages = map[string]fyne.CanvasObject{
@@ -165,6 +165,15 @@ func (a *App) closeSettings() {
 		a.listenCheck.SetChecked(false)
 	}
 	if a.settingsWin != nil {
+		// Сохраняем размер окна настроек при его закрытии.
+		if sz := a.settingsWin.Canvas().Size(); sz.Width >= 400 && sz.Height >= 300 {
+			w, h := int(sz.Width), int(sz.Height)
+			if a.cfg.SettingsWinW != w || a.cfg.SettingsWinH != h {
+				a.cfg.SettingsWinW = w
+				a.cfg.SettingsWinH = h
+				a.saveConfig()
+			}
+		}
 		a.settingsWin.Hide()
 	}
 }
