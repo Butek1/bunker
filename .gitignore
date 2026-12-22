@@ -11,3 +11,5 @@ fileserver.json
 uploads/
 downloads/
 test_user2/
+
+*.exe~
