@@ -1209,7 +1209,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				if a.closing.Load() {
 					return
 				}
-				a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
+				a.updateFileCard(id, func(s *fileCardRuntime) {
 					s.Downloading = true
 					s.Progress = progress
 					s.SpeedMBps = speed
@@ -1227,7 +1227,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				if a.closing.Load() {
 					return
 				}
-				a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
+				a.updateFileCard(id, func(s *fileCardRuntime) {
 					s.Downloading = false
 					s.ErrMsg = err.Error()
 					s.OpenWhenDone = false
@@ -1246,7 +1246,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				return
 			}
 			shouldOpen := false
-			a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
+			a.updateFileCard(id, func(s *fileCardRuntime) {
 				s.Downloading = false
 				s.Progress = 1
 				s.SpeedMBps = 0
