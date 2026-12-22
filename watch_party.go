@@ -639,10 +639,24 @@ func (a *App) ensureWatchPartyMPV(msg ChatMessage, startPaused bool, startPos fl
 		},
 		func(fileID string) {
 			a.wpMu.Lock()
-			if a.wpPlayer != nil && a.wpPlayer.fileID == fileID {
+			wasActive := a.wpPlayer != nil && a.wpPlayer.fileID == fileID
+			if wasActive {
 				a.wpPlayer = nil
 			}
+			chID := msg.ChannelID
+			if st := a.wpSessions[fileID]; st != nil && st.ChannelID != 0 {
+				chID = st.ChannelID
+			}
 			a.wpMu.Unlock()
+
+			if wasActive && !a.closing.Load() {
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					a.onWatchPartyLeave(ChatMessage{FileID: fileID, ChannelID: chID})
+				})
+			}
 		},
 	)
 	if err != nil {
