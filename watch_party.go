@@ -532,6 +532,26 @@ func (a *App) handleWatchPartyEvent(ev WatchPartyEvent) {
 	}
 
 	a.wpMu.Lock()
+	if ev.Action == "leave" {
+		if st, exists := a.wpSessions[ev.FileID]; exists && st != nil {
+			if st.Host == ev.Sender || len(st.Members) <= 1 {
+				delete(a.wpSessions, ev.FileID)
+				if a.wpPlayer != nil && a.wpPlayer.fileID == ev.FileID {
+					p := a.wpPlayer
+					a.wpPlayer = nil
+					go p.Close()
+				}
+			} else if st.Members != nil {
+				delete(st.Members, ev.Sender)
+				if len(st.Members) == 0 {
+					delete(a.wpSessions, ev.FileID)
+				}
+			}
+		}
+		a.wpMu.Unlock()
+		a.refreshChatList(false)
+		return
+	}
 	st := a.ensureWatchPartyLocked(ev.FileID, ev.ChannelID)
 	st.Active = true
 	st.UpdatedAt = time.Now()
