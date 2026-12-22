@@ -578,31 +578,58 @@ func (a *App) handleWatchPartyEvent(ev WatchPartyEvent) {
 			Progress: ev.Progress,
 			Ready:    ev.Progress >= 100,
 		}
-	case "play":
+	case "play", "sync_play":
 		st.Playing = true
 		st.Position = ev.Position
-	case "pause":
+		st.UpdatedAt = time.Now()
+	case "pause", "sync_pause":
 		st.Playing = false
 		st.Position = ev.Position
+		st.UpdatedAt = time.Now()
 	case "seek":
 		st.Position = ev.Position
+		st.UpdatedAt = time.Now()
 	}
 
 	joined := st.Joined
 	playing := st.Playing
 	pos := st.Position
+	updatedAt := st.UpdatedAt
+	chID := st.ChannelID
 	player := a.wpPlayer
 	a.wpMu.Unlock()
 
+	// Если к просмотру присоединился (или вернулся) участник, а у нас уже открыт mpv —
+	// отправляем ему точную текущую позицию и состояние (play/pause).
+	if ev.Action == "join" && joined && player != nil && player.fileID == ev.FileID {
+		curPos := pos
+		syncAction := "sync_pause"
+		if playing {
+			syncAction = "sync_play"
+			if !updatedAt.IsZero() {
+				curPos += time.Since(updatedAt).Seconds()
+			}
+		}
+		go func() {
+			_ = a.mumble.SendWatchPartyEvent(chID, ev.FileID, syncAction, 100, curPos)
+		}()
+	}
+
 	if joined && a.localFileProgressPct(ev.FileID) >= 100 {
 		switch ev.Action {
-		case "play":
+		case "play", "sync_play":
 			if msg, found := a.findChatFileMessage(ev.FileID); found {
 				a.ensureWatchPartyMPV(msg, false, pos)
 			}
 		case "pause":
 			if player != nil && player.fileID == ev.FileID {
 				player.ApplyRemoteCommand("pause", pos)
+			}
+		case "sync_pause":
+			if player != nil && player.fileID == ev.FileID {
+				player.ApplyRemoteCommand("pause", pos)
+			} else if msg, found := a.findChatFileMessage(ev.FileID); found {
+				a.ensureWatchPartyMPV(msg, true, pos)
 			}
 		case "seek":
 			if player != nil && player.fileID == ev.FileID {
