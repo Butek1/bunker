@@ -62,7 +62,6 @@ type App struct {
 	selfAvatar      *avatarWidget
 	selfNameLabel   *widget.Label
 	selfStatusLabel *widget.Label
-	selfRoomLabel   *widget.Label
 	selfMuteBtn     *actionIconBtn
 	selfDeafenBtn   *actionIconBtn
 	selfStreamBtn   *actionIconBtn
@@ -425,19 +424,9 @@ func (a *App) updateSelfPanel() {
 	if name == "" {
 		name = "user"
 	}
-	room := ""
-	if a.connected {
-		if a.roster != nil {
-			if u, ok := a.roster.Users[a.roster.SelfSession]; ok {
-				if u.Name != "" {
-					name = u.Name
-				}
-				if u.ChannelID != 0 {
-					if ch, exists := a.findChannel(u.ChannelID); exists {
-						room = ch.Name
-					}
-				}
-			}
+	if a.connected && a.roster != nil {
+		if u, ok := a.roster.Users[a.roster.SelfSession]; ok && u.Name != "" {
+			name = u.Name
 		}
 	}
 
@@ -468,16 +457,6 @@ func (a *App) updateSelfPanel() {
 		if a.selfStatusLabel.Importance != statusImportance {
 			a.selfStatusLabel.Importance = statusImportance
 			a.selfStatusLabel.Refresh()
-		}
-	}
-	if a.selfRoomLabel != nil {
-		if a.selfRoomLabel.Text != room {
-			a.selfRoomLabel.SetText(room)
-		}
-		if room == "" {
-			a.selfRoomLabel.Hide()
-		} else {
-			a.selfRoomLabel.Show()
 		}
 	}
 	a.lastOnlineSet = false

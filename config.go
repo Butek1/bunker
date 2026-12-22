@@ -10,10 +10,11 @@ import (
 
 // ServerEntry — сохранённый сервер (Mumble + MediaMTX) для панели серверов.
 type ServerEntry struct {
-	ID         string `json:"ID"`
-	Name       string `json:"Name"`
-	MumbleAddr string `json:"MumbleAddr"`
-	MediaMTXIP string `json:"MediaMTXIP"`
+	ID           string `json:"ID"`
+	Name         string `json:"Name"`
+	MumbleAddr   string `json:"MumbleAddr"`
+	MediaMTXIP   string `json:"MediaMTXIP"`
+	MediaMTXAuth string `json:"MediaMTXAuth"` // "user:pass" для RTSP, пусто — без авторизации
 }
 
 // Config хранит все пользовательские настройки MiniDiscord.
@@ -216,6 +217,7 @@ func normalizeConfig(c *Config) {
 		if s.MediaMTXIP == "" {
 			s.MediaMTXIP = def.MediaMTXIP
 		}
+		s.MediaMTXAuth = strings.TrimSpace(s.MediaMTXAuth)
 	}
 	c.ActiveServerID = strings.TrimSpace(c.ActiveServerID)
 	activeIdx := -1

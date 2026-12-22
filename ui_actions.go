@@ -124,6 +124,11 @@ func (a *App) currentMediaIP() string {
 	return ip
 }
 
+// currentMediaAuth возвращает "user:pass" MediaMTX активного сервера.
+func (a *App) currentMediaAuth() string {
+	return strings.TrimSpace(a.activeServer().MediaMTXAuth)
+}
+
 func (a *App) toggleStream() {
 	if a.streaming {
 		a.stopScreenStream()
@@ -141,11 +146,12 @@ func (a *App) startScreenStream() {
 	ip := a.currentMediaIP()
 
 	settings := StreamSettings{
-		FPS:     a.cfg.StreamFPS,
-		Bitrate: a.cfg.StreamBitrate,
-		Encoder: a.cfg.StreamEncoder,
-		MediaIP: ip,
-		Nick:    nick,
+		FPS:       a.cfg.StreamFPS,
+		Bitrate:   a.cfg.StreamBitrate,
+		Encoder:   a.cfg.StreamEncoder,
+		MediaIP:   ip,
+		MediaAuth: a.currentMediaAuth(),
+		Nick:      nick,
 	}
 	target, err := a.streamer.StartStream(settings)
 	if err != nil {

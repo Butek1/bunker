@@ -164,11 +164,14 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	addrEntry.SetPlaceHolder("127.0.0.1:64738")
 	mediaEntry := widget.NewEntry()
 	mediaEntry.SetPlaceHolder("127.0.0.1")
+	authEntry := widget.NewEntry()
+	authEntry.SetPlaceHolder("user:pass (необязательно)")
 
 	if isEdit {
 		nameEntry.SetText(existing.Name)
 		addrEntry.SetText(existing.MumbleAddr)
 		mediaEntry.SetText(existing.MediaMTXIP)
+		authEntry.SetText(existing.MediaMTXAuth)
 	} else {
 		nameEntry.SetText(fmt.Sprintf("Сервер %d", len(a.cfg.Servers)+1))
 		addrEntry.SetText("127.0.0.1:64738")
@@ -182,6 +185,8 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		addrEntry,
 		widget.NewLabel("MediaMTX IP:"),
 		mediaEntry,
+		widget.NewLabel("MediaMTX (user:pass):"),
+		authEntry,
 	)
 
 	title := "Добавить сервер"
@@ -195,6 +200,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			dlg.Confirm()
 		}
 	}
+	authEntry.OnSubmitted = mediaEntry.OnSubmitted
 
 	// Кнопка удаления внутри диалога редактирования.
 	if isEdit {
@@ -219,6 +225,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		name := strings.TrimSpace(nameEntry.Text)
 		addr := strings.TrimSpace(addrEntry.Text)
 		media := strings.TrimSpace(mediaEntry.Text)
+		auth := strings.TrimSpace(authEntry.Text)
 		if addr == "" {
 			addr = "127.0.0.1:64738"
 		}
@@ -236,6 +243,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			a.cfg.Servers[idx].Name = name
 			a.cfg.Servers[idx].MumbleAddr = addr
 			a.cfg.Servers[idx].MediaMTXIP = media
+			a.cfg.Servers[idx].MediaMTXAuth = auth
 			if a.cfg.ActiveServerID == existing.ID {
 				a.cfg.MumbleAddr = addr
 				a.cfg.MediaMTXIP = media
@@ -253,10 +261,11 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			name = fmt.Sprintf("Сервер %d", len(a.cfg.Servers)+1)
 		}
 		a.cfg.Servers = append(a.cfg.Servers, ServerEntry{
-			ID:         a.newServerID(),
-			Name:       name,
-			MumbleAddr: addr,
-			MediaMTXIP: media,
+			ID:           a.newServerID(),
+			Name:         name,
+			MumbleAddr:   addr,
+			MediaMTXIP:   media,
+			MediaMTXAuth: auth,
 		})
 		a.saveConfig()
 		a.updateServerUI()

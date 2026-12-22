@@ -114,11 +114,7 @@ func (a *App) buildUserPanel() fyne.CanvasObject {
 	a.selfStatusLabel.SizeName = theme.SizeNameCaptionText
 	a.selfStatusLabel.Truncation = fyne.TextTruncateEllipsis
 
-	a.selfRoomLabel = widget.NewLabel("")
-	a.selfRoomLabel.Importance = widget.LowImportance
-	a.selfRoomLabel.SizeName = theme.SizeNameCaptionText
-	a.selfRoomLabel.Truncation = fyne.TextTruncateEllipsis
-	nickBox := container.NewVBox(a.selfNameLabel, a.selfStatusLabel, a.selfRoomLabel)
+	nickBox := container.NewVBox(a.selfNameLabel, a.selfStatusLabel)
 
 	// Левый клик по блоку пользователя (как и по аватару) открывает меню смены статуса,
 	// правый клик — быстрое редактирование ника.

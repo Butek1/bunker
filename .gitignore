@@ -4,3 +4,9 @@ client_cert.pem
 client_key.pem
 Mumble/
 mediamtx_v1.22.0/
+
+server_cert.pem
+server_key.pem
+fileserver.json
+uploads/
+downloads/

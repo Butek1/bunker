@@ -83,11 +83,27 @@ func normalizeMediaIP(ip string) string {
 }
 
 // screenStreamURL строит RTSP-адрес трансляции экрана пользователя.
-func screenStreamURL(mediaIP, nick string) string {
+// auth в формате "user:pass"; пустая строка — без авторизации.
+func screenStreamURL(mediaIP, nick, auth string) string {
 	host := normalizeMediaIP(mediaIP)
 	nick = strings.TrimSpace(nick)
 	path := url.PathEscape(nick) + "_screen"
-	return fmt.Sprintf("rtsp://%s:8554/%s", host, path)
+
+	userinfo := ""
+	auth = strings.TrimSpace(auth)
+	if auth != "" {
+		if i := strings.Index(auth, ":"); i >= 0 {
+			userinfo = url.UserPassword(auth[:i], auth[i+1:]).String() + "@"
+		} else {
+			userinfo = url.User(auth).String() + "@"
+		}
+	}
+	return fmt.Sprintf("rtsp://%s%s:8554/%s", userinfo, host, path)
+}
+
+// screenStreamDisplayURL — тот же адрес, но без логина/пароля: для интерфейса.
+func screenStreamDisplayURL(mediaIP, nick string) string {
+	return screenStreamURL(mediaIP, nick, "")
 }
 
 func clampInt(v, lo, hi int) int {
@@ -102,11 +118,12 @@ func clampInt(v, lo, hi int) int {
 
 // StreamSettings — параметры запуска трансляции экрана.
 type StreamSettings struct {
-	FPS     int
-	Bitrate int
-	Encoder string
-	MediaIP string
-	Nick    string
+	FPS       int
+	Bitrate   int
+	Encoder   string
+	MediaIP   string
+	MediaAuth string // "user:pass" для MediaMTX, пусто — без авторизации
+	Nick      string
 }
 
 // buildFFmpegArgs собирает аргументы ffmpeg для захвата экрана и отправки по RTSP.
@@ -120,7 +137,7 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	if strings.TrimSpace(s.Nick) == "" {
 		return nil, "", errors.New("не указан ник для трансляции")
 	}
-	target = screenStreamURL(s.MediaIP, s.Nick)
+	target = screenStreamURL(s.MediaIP, s.Nick, s.MediaAuth)
 
 	args = []string{
 		"-f", "gdigrab",
@@ -144,9 +161,9 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 }
 
 // buildFFplayArgs собирает аргументы ffplay для просмотра чужого стрима.
-func buildFFplayArgs(targetNick, mediaIP string) ([]string, string) {
+func buildFFplayArgs(targetNick, mediaIP, mediaAuth string) ([]string, string) {
 	targetNick = strings.TrimSpace(targetNick)
-	target := screenStreamURL(mediaIP, targetNick)
+	target := screenStreamURL(mediaIP, targetNick, mediaAuth)
 	args := []string{
 		"-x", "1280",
 		"-y", "720",
@@ -220,22 +237,24 @@ func (s *Streamer) IsStreaming() bool {
 	return s.stream != nil
 }
 
-// StartStream запускает ffmpeg для захвата экрана и возвращает RTSP-адрес трансляции.
+// StartStream запускает ffmpeg для захвата экрана и возвращает RTSP-адрес
+// трансляции без логина/пароля (для подписи в интерфейсе).
 func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 	ffmpegPath, err := getBinaryPath("ffmpeg.exe")
 	if err != nil {
 		return "", err
 	}
-	args, target, err := buildFFmpegArgs(settings)
+	args, _, err := buildFFmpegArgs(settings)
 	if err != nil {
 		return "", err
 	}
+	displayURL := screenStreamDisplayURL(settings.MediaIP, settings.Nick)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.stream != nil {
-		return target, errors.New("трансляция уже запущена")
+		return displayURL, errors.New("трансляция уже запущена")
 	}
 
 	cmd := exec.Command(ffmpegPath, args...)
@@ -269,7 +288,7 @@ func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 		}
 	}()
 
-	return target, nil
+	return displayURL, nil
 }
 
 // StopStream останавливает текущую трансляцию (если она запущена) и ждёт завершения ffmpeg.
@@ -289,7 +308,7 @@ func (s *Streamer) StopStream() {
 }
 
 // WatchStream открывает окно ffplay для просмотра стрима пользователя targetNick.
-func (s *Streamer) WatchStream(targetNick, mediaIP string) error {
+func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth string) error {
 	targetNick = strings.TrimSpace(targetNick)
 	if targetNick == "" {
 		return errors.New("не указан пользователь для просмотра")
@@ -307,7 +326,7 @@ func (s *Streamer) WatchStream(targetNick, mediaIP string) error {
 		return nil
 	}
 
-	args, _ := buildFFplayArgs(targetNick, mediaIP)
+	args, _ := buildFFplayArgs(targetNick, mediaIP, mediaAuth)
 	cmd := exec.Command(ffplayPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	stderr := &limitedBuffer{max: 4096}
