@@ -330,6 +330,10 @@ func (m *MumbleClient) Connect(addr, nick string) error {
 
 	cfg := gumble.NewConfig()
 	cfg.Username = nick
+	// Указываем протокол Mumble 1.4.0 (major<<16 | minor<<8 | patch), иначе
+	// gumble представляется как 1.3.0 и Murmur присылает в чат предупреждение
+	// о неподдерживаемом ChannelListener.
+	cfg.Version = 1<<16 | 4<<8 | 0
 	cfg.AttachAudio(al)
 	cfg.Attach(gumbleutil.Listener{
 		Connect: func(e *gumble.ConnectEvent) {

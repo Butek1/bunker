@@ -8,6 +8,10 @@ require (
 	layeh.com/gumble v0.0.0-20221205141517-d1df60a3cc14
 )
 
+// Локальная копия gumble с настраиваемой версией протокола (Config.Version):
+// нужно, чтобы клиент представлялся серверу как Mumble 1.4.0.
+replace layeh.com/gumble => ./third_party/gumble
+
 require (
 	fyne.io/systray v1.12.3-0.20260810170012-af4e8e793ec4 // indirect
 	github.com/BurntSushi/toml v1.6.0 // indirect
