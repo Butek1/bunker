@@ -107,7 +107,7 @@ func (r *thinProgressRenderer) Layout(sz fyne.Size) {
 }
 
 func (r *thinProgressRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(40, 3)
+	return fyne.NewSize(40, 5)
 }
 
 func (r *thinProgressRenderer) Refresh() {
@@ -286,7 +286,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	})
 	r.fileWatchBtn.Importance = widget.HighImportance
 
-	r.bottomBtns = container.NewGridWithColumns(2, r.wpActionBtn, r.fileDlBtn)
+	r.bottomBtns = container.NewHBox(r.wpActionBtn, r.fileDlBtn)
 	r.thinBar = newThinProgressBar()
 
 	titleRow := container.NewBorder(nil, nil, r.fileIcon, r.fileStatus, r.fileName)
@@ -462,16 +462,16 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			}
 		}
 		r.wpActionBtn.Refresh()
-		r.bottomBtns.Layout = layout.NewGridLayoutWithColumns(2)
+		r.bottomBtns.Layout = layout.NewHBoxLayout()
 		r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 	} else {
 		r.centerBox.Hide()
 		r.wpMembers.Hide()
 		if kind == "image" {
-			r.bottomBtns.Layout = layout.NewGridLayoutWithColumns(2)
+			r.bottomBtns.Layout = layout.NewHBoxLayout()
 			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileWatchBtn, r.fileDlBtn}
 		} else {
-			r.bottomBtns.Layout = layout.NewGridLayoutWithColumns(1)
+			r.bottomBtns.Layout = layout.NewHBoxLayout()
 			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
 		}
 	}
