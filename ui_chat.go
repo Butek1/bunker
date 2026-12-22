@@ -38,7 +38,7 @@ const (
 	chatRowLineGap   float32 = 2
 	chatRowMinHeight float32 = 34
 	chatFileCardH    float32 = 160
-	chatVideoCardH   float32 = 250
+	chatVideoCardH   float32 = 215
 	chatTimeTextSize float32 = 12
 	chatNickTextSize float32 = 14
 	chatNickGap      float32 = 8
@@ -61,8 +61,128 @@ type fileCardRuntime struct {
 
 // ---------- Строка сообщения чата ----------
 
-// chatMessageRow — строка ленты чата: время (15:04) и жирный ник отправителя
-// в первой строке, переносимый текст сообщения или карточка файла — ниже.
+// thinProgressBar — тонкая полоса загрузки (высота 3px) в самом низу карточки.
+type thinProgressBar struct {
+	widget.BaseWidget
+	value float64
+	bg    *canvas.Rectangle
+	fill  *canvas.Rectangle
+}
+
+func newThinProgressBar() *thinProgressBar {
+	b := &thinProgressBar{
+		bg:   canvas.NewRectangle(color.NRGBA{R: 0x18, G: 0x19, B: 0x1C, A: 0xCC}),
+		fill: canvas.NewRectangle(discordBlurple),
+	}
+	b.ExtendBaseWidget(b)
+	return b
+}
+
+func (b *thinProgressBar) SetValue(v float64) {
+	if v < 0 {
+		v = 0
+	}
+	if v > 1 {
+		v = 1
+	}
+	b.value = v
+	b.Refresh()
+}
+
+func (b *thinProgressBar) CreateRenderer() fyne.WidgetRenderer {
+	return &thinProgressRenderer{b: b, objs: []fyne.CanvasObject{b.bg, b.fill}}
+}
+
+type thinProgressRenderer struct {
+	b    *thinProgressBar
+	objs []fyne.CanvasObject
+}
+
+func (r *thinProgressRenderer) Layout(sz fyne.Size) {
+	r.b.bg.Resize(sz)
+	r.b.bg.Move(fyne.NewPos(0, 0))
+	w := float32(float64(sz.Width) * r.b.value)
+	r.b.fill.Resize(fyne.NewSize(w, sz.Height))
+	r.b.fill.Move(fyne.NewPos(0, 0))
+}
+
+func (r *thinProgressRenderer) MinSize() fyne.Size {
+	return fyne.NewSize(40, 3)
+}
+
+func (r *thinProgressRenderer) Refresh() {
+	r.Layout(r.b.Size())
+	r.b.bg.Refresh()
+	r.b.fill.Refresh()
+}
+
+func (r *thinProgressRenderer) Objects() []fyne.CanvasObject { return r.objs }
+func (r *thinProgressRenderer) Destroy()                     {}
+
+// overlayPlayBtn — полупрозрачная кнопка Play по центру фонового превью видео.
+type overlayPlayBtn struct {
+	widget.BaseWidget
+	onTap   func()
+	hovered bool
+	bg      *canvas.Rectangle
+	icon    *canvas.Text
+}
+
+func newOverlayPlayBtn(onTap func()) *overlayPlayBtn {
+	p := &overlayPlayBtn{
+		onTap: onTap,
+		bg:    canvas.NewRectangle(color.NRGBA{R: 0x11, G: 0x12, B: 0x14, A: 0xA8}),
+		icon:  canvas.NewText("▶", color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xE6}),
+	}
+	p.bg.CornerRadius = 24
+	p.bg.StrokeColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x55}
+	p.bg.StrokeWidth = 1.5
+	p.icon.TextSize = 20
+	p.icon.Alignment = fyne.TextAlignCenter
+	p.ExtendBaseWidget(p)
+	return p
+}
+
+func (p *overlayPlayBtn) SetLabel(s string) {
+	p.icon.Text = s
+	p.icon.Refresh()
+}
+
+func (p *overlayPlayBtn) Tapped(*fyne.PointEvent) {
+	if p.onTap != nil {
+		p.onTap()
+	}
+}
+
+func (p *overlayPlayBtn) CreateRenderer() fyne.WidgetRenderer {
+	return &overlayPlayRenderer{p: p, objs: []fyne.CanvasObject{p.bg, p.icon}}
+}
+
+type overlayPlayRenderer struct {
+	p    *overlayPlayBtn
+	objs []fyne.CanvasObject
+}
+
+func (r *overlayPlayRenderer) Layout(sz fyne.Size) {
+	r.p.bg.Resize(sz)
+	r.p.bg.Move(fyne.NewPos(0, 0))
+	ts := r.p.icon.MinSize()
+	r.p.icon.Resize(ts)
+	r.p.icon.Move(fyne.NewPos((sz.Width-ts.Width)/2+1, (sz.Height-ts.Height)/2))
+}
+
+func (r *overlayPlayRenderer) MinSize() fyne.Size {
+	return fyne.NewSize(48, 48)
+}
+
+func (r *overlayPlayRenderer) Refresh() {
+	r.p.bg.Refresh()
+	r.p.icon.Refresh()
+}
+
+func (r *overlayPlayRenderer) Objects() []fyne.CanvasObject { return r.objs }
+func (r *overlayPlayRenderer) Destroy()                     {}
+
 type chatMessageRow struct {
 	widget.BaseWidget
 
@@ -73,24 +193,21 @@ type chatMessageRow struct {
 	text     *widget.Label
 
 	// Карточка файла/видео.
-	fileCard     *fyne.Container
-	fileIcon     *widget.Label
-	fileThumb    *canvas.Image
-	fileLead     *fyne.Container
-	fileName     *widget.Label
-	fileMeta     *widget.Label
-	fileStatus   *widget.Label
-	fileProgress *widget.ProgressBar
-	fileDlBtn    *widget.Button
-	fileWatchBtn *widget.Button
-	fileBtns     *fyne.Container
-
-	wpBox       *fyne.Container
-	wpTitle     *widget.Label
-	wpMembers   *widget.Label
-	wpActionBtn *widget.Button
-	wpPlayBtn   *widget.Button
-	wpBtns      *fyne.Container
+	fileCard      *fyne.Container
+	fileBgLayer   *fyne.Container
+	fileShade     *canvas.Rectangle
+	fileIcon      *widget.Label
+	fileName      *widget.Label
+	fileMeta      *widget.Label
+	wpMembers     *widget.Label
+	fileStatus    *widget.Label
+	centerPlayBtn *overlayPlayBtn
+	centerBox     *fyne.Container
+	thinBar       *thinProgressBar
+	wpActionBtn   *widget.Button
+	fileDlBtn     *widget.Button
+	fileWatchBtn  *widget.Button
+	bottomBtns    *fyne.Container
 }
 
 func newChatMessageRow(app *App) *chatMessageRow {
@@ -106,32 +223,61 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.text = widget.NewLabel("")
 	r.text.Wrapping = fyne.TextWrapWord
 
-	// Компактная тёмная карточка файла.
-	r.fileIcon = widget.NewLabelWithStyle("📦", fyne.TextAlignCenter, fyne.TextStyle{})
-	r.fileIcon.SizeName = theme.SizeNameHeadingText
+	r.fileBgLayer = container.NewStack()
+	r.fileShade = canvas.NewRectangle(color.NRGBA{R: 0x14, G: 0x15, B: 0x18, A: 0x9E})
 
+	r.fileIcon = widget.NewLabelWithStyle("📦", fyne.TextAlignLeading, fyne.TextStyle{})
 	r.fileName = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	r.fileName.Truncation = fyne.TextTruncateEllipsis
 
 	r.fileMeta = widget.NewLabel("")
 	r.fileMeta.SizeName = theme.SizeNameCaptionText
-	r.fileMeta.Importance = widget.LowImportance
 	r.fileMeta.Truncation = fyne.TextTruncateEllipsis
+
+	r.wpMembers = widget.NewLabel("Совместный просмотр: не запущен")
+	r.wpMembers.SizeName = theme.SizeNameCaptionText
+	r.wpMembers.Truncation = fyne.TextTruncateEllipsis
 
 	r.fileStatus = widget.NewLabel("Не скачано")
 	r.fileStatus.SizeName = theme.SizeNameCaptionText
 	r.fileStatus.Truncation = fyne.TextTruncateEllipsis
 
-	r.fileProgress = widget.NewProgressBar()
-	r.fileProgress.Min = 0
-	r.fileProgress.Max = 1
+	r.centerPlayBtn = newOverlayPlayBtn(func() {
+		if r.app == nil {
+			return
+		}
+		if r.msg.FileKind == "video" {
+			if st, ok := r.app.getWatchPartySnapshot(r.msg.FileID); ok && st.Active && st.Joined {
+				r.app.onWatchPartyTogglePlay(r.msg)
+				return
+			}
+		}
+		r.app.onFileCardWatch(r.msg)
+	})
+	r.centerBox = container.NewCenter(r.centerPlayBtn)
 
-	r.fileDlBtn = widget.NewButton("⬇ Скачать", func() {
+	r.wpActionBtn = widget.NewButton("🍿 Создать общий просмотр", func() {
+		if r.app == nil {
+			return
+		}
+		if st, ok := r.app.getWatchPartySnapshot(r.msg.FileID); ok && st.Active {
+			if !st.Joined {
+				r.app.onWatchPartyJoin(r.msg)
+			} else {
+				r.app.onWatchPartyTogglePlay(r.msg)
+			}
+		} else {
+			r.app.onWatchPartyCreate(r.msg)
+		}
+	})
+	r.wpActionBtn.Importance = widget.MediumImportance
+
+	r.fileDlBtn = widget.NewButton("📂 Открыть папку", func() {
 		if r.app != nil {
 			r.app.onFileCardDownload(r.msg)
 		}
 	})
-	r.fileDlBtn.Importance = widget.MediumImportance
+	r.fileDlBtn.Importance = widget.LowImportance
 
 	r.fileWatchBtn = widget.NewButton("▶ Смотреть", func() {
 		if r.app != nil {
@@ -140,55 +286,27 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	})
 	r.fileWatchBtn.Importance = widget.HighImportance
 
-	r.fileBtns = container.NewGridWithColumns(2, r.fileDlBtn, r.fileWatchBtn)
+	r.bottomBtns = container.NewGridWithColumns(2, r.wpActionBtn, r.fileDlBtn)
+	r.thinBar = newThinProgressBar()
 
-	r.fileThumb = canvas.NewImageFromResource(nil)
-	r.fileThumb.FillMode = canvas.ImageFillContain
-	r.fileThumb.SetMinSize(fyne.NewSize(116, 66))
-	r.fileThumb.Hide()
-	r.fileLead = container.NewGridWrap(fyne.NewSize(128, 72), container.NewCenter(r.fileIcon))
-	top := container.NewBorder(nil, nil, r.fileLead, nil,
-		container.NewVBox(r.fileName, r.fileMeta))
-	r.wpTitle = widget.NewLabelWithStyle("Совместный просмотр", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	r.wpTitle.SizeName = theme.SizeNameCaptionText
-	r.wpMembers = widget.NewLabel("Синхронный просмотр через mpv")
-	r.wpMembers.SizeName = theme.SizeNameCaptionText
-	r.wpMembers.Importance = widget.LowImportance
-	r.wpMembers.Truncation = fyne.TextTruncateEllipsis
-	r.wpActionBtn = widget.NewButton("Создать общий просмотр", func() {
-		if r.app == nil {
-			return
-		}
-		if st, ok := r.app.getWatchPartySnapshot(r.msg.FileID); ok && st.Active {
-			r.app.onWatchPartyJoin(r.msg)
-		} else {
-			r.app.onWatchPartyCreate(r.msg)
-		}
-	})
-	r.wpActionBtn.Importance = widget.MediumImportance
-	r.wpPlayBtn = widget.NewButton("Старт для всех", func() {
-		if r.app != nil {
-			r.app.onWatchPartyTogglePlay(r.msg)
-		}
-	})
-	r.wpPlayBtn.Importance = widget.SuccessImportance
-	r.wpBtns = container.NewGridWithColumns(1, r.wpActionBtn)
-	r.wpBox = container.NewVBox(hLine(discordCardBorder), r.wpTitle, r.wpMembers, r.wpBtns)
-	r.wpBox.Hide()
-	body := container.NewVBox(top, r.fileStatus, r.fileProgress, r.fileBtns, r.wpBox)
+	titleRow := container.NewBorder(nil, nil, r.fileIcon, r.fileStatus, r.fileName)
+	topOverlay := container.NewPadded(container.NewVBox(titleRow, r.fileMeta, r.wpMembers))
+	bottomOverlay := container.NewVBox(container.NewPadded(r.bottomBtns), r.thinBar)
 
-	bg := canvas.NewRectangle(color.NRGBA{R: 0x23, G: 0x24, B: 0x28, A: 0xFF})
-	bg.CornerRadius = 8
-	bg.StrokeColor = discordCardBorder
-	bg.StrokeWidth = 1
-	r.fileCard = container.NewStack(bg, container.NewPadded(body))
+	fg := container.NewBorder(topOverlay, bottomOverlay, nil, nil, r.centerBox)
+
+	baseBg := canvas.NewRectangle(color.NRGBA{R: 0x23, G: 0x24, B: 0x28, A: 0xFF})
+	baseBg.CornerRadius = 8
+	baseBg.StrokeColor = discordCardBorder
+	baseBg.StrokeWidth = 1
+
+	r.fileCard = container.NewStack(baseBg, r.fileBgLayer, r.fileShade, fg)
 	r.fileCard.Hide()
 
 	r.ExtendBaseWidget(r)
 	return r
 }
 
-// SetMessage заполняет строку данными сообщения.
 func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.msg = msg
 	r.timeText.Text = msg.Time.Format("15:04")
@@ -212,7 +330,6 @@ func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.Refresh()
 }
 
-// updateFileCard обновляет содержимое карточки файла по текущему состоянию.
 func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	var st fileCardRuntime
 	done := false
@@ -239,16 +356,19 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		icon = "🖼"
 	}
 	r.fileIcon.SetText(icon)
+
+	// Фоновое превью для видео.
 	if kind == "video" && st.ThumbRes != nil {
 		img := canvas.NewImageFromResource(st.ThumbRes)
-		img.FillMode = canvas.ImageFillContain
-		img.SetMinSize(fyne.NewSize(128, 72))
-		r.fileLead.Objects = []fyne.CanvasObject{img}
-		r.fileLead.Refresh()
+		img.FillMode = canvas.ImageFillCover
+		r.fileBgLayer.Objects = []fyne.CanvasObject{img}
+		r.fileShade.FillColor = color.NRGBA{R: 0x10, G: 0x11, B: 0x14, A: 0x99}
 	} else {
-		r.fileLead.Objects = []fyne.CanvasObject{container.NewCenter(r.fileIcon)}
-		r.fileLead.Refresh()
+		r.fileBgLayer.Objects = nil
+		r.fileShade.FillColor = color.NRGBA{R: 0x1E, G: 0x1F, B: 0x23, A: 0x40}
 	}
+	r.fileBgLayer.Refresh()
+	r.fileShade.Refresh()
 
 	name := msg.FileName
 	if st.Meta != nil && st.Meta.Name != "" {
@@ -290,7 +410,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	default:
 		r.fileStatus.SetText("Не скачано")
 	}
-	r.fileProgress.SetValue(progress)
+	r.thinBar.SetValue(progress)
 
 	if done {
 		r.fileDlBtn.SetText("📂 Открыть папку")
@@ -303,86 +423,63 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		r.fileDlBtn.Enable()
 	}
 
-	showWatch := kind == "video" || kind == "image"
-	if showWatch {
-		if st.Downloading {
-			r.fileWatchBtn.SetText("⏳ Загрузка…")
-			r.fileWatchBtn.Disable()
-		} else {
-			r.fileWatchBtn.SetText("▶ Смотреть")
-			r.fileWatchBtn.Enable()
-		}
-		r.fileWatchBtn.Show()
-		r.fileBtns.Layout = layout.NewGridLayoutWithColumns(2)
-		r.fileBtns.Objects = []fyne.CanvasObject{r.fileDlBtn, r.fileWatchBtn}
-	} else {
-		r.fileWatchBtn.Hide()
-		r.fileBtns.Layout = layout.NewGridLayoutWithColumns(1)
-		r.fileBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
-	}
 	if kind == "video" {
-		r.wpBox.Show()
+		r.centerBox.Show()
+		r.wpMembers.Show()
 		wp, active := watchPartyState{}, false
 		if r.app != nil {
 			wp, active = r.app.getWatchPartySnapshot(msg.FileID)
 		}
 		if !active {
-			r.wpTitle.SetText("Совместный просмотр")
-			r.wpMembers.SetText("Синхронный просмотр через mpv")
-			r.wpActionBtn.SetText("Создать общий просмотр")
+			r.wpMembers.SetText("Совместный просмотр: не запущен")
+			r.wpActionBtn.SetText("🍿 Создать общий просмотр")
 			r.wpActionBtn.Importance = widget.MediumImportance
 			r.wpActionBtn.Enable()
-			r.wpPlayBtn.Hide()
-			r.wpBtns.Layout = layout.NewGridLayoutWithColumns(1)
-			r.wpBtns.Objects = []fyne.CanvasObject{r.wpActionBtn}
+			r.centerPlayBtn.SetLabel("▶")
 		} else {
-			stTxt := "пауза"
-			if wp.Playing {
-				stTxt = "идёт показ"
-			}
-			r.wpTitle.SetText(fmt.Sprintf("Общий просмотр (%s) - %s", wp.Host, stTxt))
 			r.wpMembers.SetText("Зрители: " + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
-				r.wpActionBtn.SetText("Присоединиться")
+				r.wpActionBtn.SetText("➕ Присоединиться")
 				r.wpActionBtn.Importance = widget.HighImportance
 				r.wpActionBtn.Enable()
-				r.wpPlayBtn.Hide()
-				r.wpBtns.Layout = layout.NewGridLayoutWithColumns(1)
-				r.wpBtns.Objects = []fyne.CanvasObject{r.wpActionBtn}
+				r.centerPlayBtn.SetLabel("▶")
 			} else {
-				r.wpActionBtn.SetText("Вы в просмотре")
-				r.wpActionBtn.Importance = widget.LowImportance
-				r.wpActionBtn.Disable()
 				if wp.Playing {
-					r.wpPlayBtn.SetText("Пауза для всех")
-					r.wpPlayBtn.Importance = widget.WarningImportance
+					r.wpActionBtn.SetText("⏸ Пауза для всех")
+					r.wpActionBtn.Importance = widget.WarningImportance
+					r.centerPlayBtn.SetLabel("⏸")
 				} else {
-					r.wpPlayBtn.SetText("Старт для всех")
-					r.wpPlayBtn.Importance = widget.SuccessImportance
+					r.wpActionBtn.SetText("▶ Старт для всех")
+					r.wpActionBtn.Importance = widget.SuccessImportance
+					r.centerPlayBtn.SetLabel("▶")
 				}
 				if done {
-					r.wpPlayBtn.Enable()
+					r.wpActionBtn.Enable()
 				} else {
-					r.wpPlayBtn.SetText("Ждём 100%...")
-					r.wpPlayBtn.Disable()
+					r.wpActionBtn.SetText("⏳ Ждём 100%...")
+					r.wpActionBtn.Disable()
 				}
-				r.wpPlayBtn.Show()
-				r.wpBtns.Layout = layout.NewGridLayoutWithColumns(2)
-				r.wpBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.wpPlayBtn}
 			}
 		}
 		r.wpActionBtn.Refresh()
-		r.wpPlayBtn.Refresh()
-		r.wpBtns.Refresh()
+		r.bottomBtns.Layout = layout.NewGridLayoutWithColumns(2)
+		r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 	} else {
-		r.wpBox.Hide()
+		r.centerBox.Hide()
+		r.wpMembers.Hide()
+		if kind == "image" {
+			r.bottomBtns.Layout = layout.NewGridLayoutWithColumns(2)
+			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileWatchBtn, r.fileDlBtn}
+		} else {
+			r.bottomBtns.Layout = layout.NewGridLayoutWithColumns(1)
+			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
+		}
 	}
-	r.fileBtns.Refresh()
+
+	r.bottomBtns.Refresh()
 	r.fileDlBtn.Refresh()
 	r.fileWatchBtn.Refresh()
-	r.fileProgress.Refresh()
 }
-
 func (r *chatMessageRow) CreateRenderer() fyne.WidgetRenderer {
 	return &chatMessageRowRenderer{
 		row:     r,
