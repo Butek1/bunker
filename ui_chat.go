@@ -38,7 +38,7 @@ const (
 	chatRowLineGap   float32 = 2
 	chatRowMinHeight float32 = 34
 	chatFileCardH    float32 = 160
-	chatVideoCardH   float32 = 232
+	chatVideoCardH   float32 = 250
 	chatTimeTextSize float32 = 12
 	chatNickTextSize float32 = 14
 	chatNickGap      float32 = 8
@@ -146,7 +146,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.fileThumb.FillMode = canvas.ImageFillContain
 	r.fileThumb.SetMinSize(fyne.NewSize(116, 66))
 	r.fileThumb.Hide()
-	r.fileLead = container.NewStack(container.NewCenter(r.fileIcon), r.fileThumb)
+	r.fileLead = container.NewGridWrap(fyne.NewSize(128, 72), container.NewCenter(r.fileIcon))
 	top := container.NewBorder(nil, nil, r.fileLead, nil,
 		container.NewVBox(r.fileName, r.fileMeta))
 	r.wpTitle = widget.NewLabelWithStyle("Совместный просмотр", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -242,7 +242,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	if kind == "video" && st.ThumbRes != nil {
 		img := canvas.NewImageFromResource(st.ThumbRes)
 		img.FillMode = canvas.ImageFillContain
-		img.SetMinSize(fyne.NewSize(116, 66))
+		img.SetMinSize(fyne.NewSize(128, 72))
 		r.fileLead.Objects = []fyne.CanvasObject{img}
 		r.fileLead.Refresh()
 	} else {
@@ -1110,21 +1110,6 @@ func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
 		m := *meta
 		s.Meta = &m
 	})
-	if !a.getFileCard(meta.ID).ThumbTried {
-		a.updateFileCard(meta.ID, func(s *fileCardRuntime) { s.ThumbTried = true })
-		go func(fid string) {
-			if data, err := a.p2p.FetchThumb(fid); err == nil && len(data) > 0 && !a.closing.Load() {
-				res := fyne.NewStaticResource(fid+"_thumb.jpg", data)
-				fyne.Do(func() {
-					if a.closing.Load() {
-						return
-					}
-					a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbRes = res })
-					a.refreshChatList(false)
-				})
-			}
-		}(meta.ID)
-	}
 	_, chID, _, _ := a.mumble.SelfInfo()
 	msg := ChatMessage{
 		ID:        nextChatMessageID(),
