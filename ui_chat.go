@@ -22,20 +22,20 @@ import (
 )
 
 const (
-	// chatHistoryLimit вЂ” СЃРєРѕР»СЊРєРѕ РїРѕСЃР»РµРґРЅРёС… СЃРѕРѕР±С‰РµРЅРёР№ С…СЂР°РЅРёС‚СЃСЏ РІ РїР°РјСЏС‚Рё РЅР° РєРѕРјРЅР°С‚Сѓ.
+	// chatHistoryLimit — сколько последних сообщений хранится в памяти на комнату.
 	chatHistoryLimit = 300
 
-	chatInputPlaceholder = "РќР°РїРёСЃР°С‚СЊ СЃРѕРѕР±С‰РµРЅРёРµвЂ¦"
+	chatInputPlaceholder = "Написать сообщение…"
 )
 
-// discordChatInputBg вЂ” С„РѕРЅ РїРѕР»СЏ РІРІРѕРґР° С‡Р°С‚Р° (#383A40).
+// discordChatInputBg — фон поля ввода чата (#383A40).
 var discordChatInputBg = color.NRGBA{R: 0x38, G: 0x3A, B: 0x40, A: 0xFF}
 
 const (
 	chatRowPadX      float32 = 12
 	chatRowPadTop    float32 = 6
-	chatRowPadBottom float32 = 8
-	chatRowLineGap   float32 = 4
+	chatRowPadBottom float32 = 6
+	chatRowLineGap   float32 = 2
 	chatRowMinHeight float32 = 34
 	chatFileCardH    float32 = 160
 	chatVideoCardH   float32 = 232
@@ -44,7 +44,7 @@ const (
 	chatNickGap      float32 = 8
 )
 
-// fileCardRuntime вЂ” РёР·РјРµРЅСЏРµРјРѕРµ СЃРѕСЃС‚РѕСЏРЅРёРµ РєР°СЂС‚РѕС‡РєРё С„Р°Р№Р»Р° РІ UI.
+// fileCardRuntime — изменяемое состояние карточки файла в UI.
 type fileCardRuntime struct {
 	Downloading  bool
 	Progress     float64 // 0..1
@@ -57,10 +57,10 @@ type fileCardRuntime struct {
 	OpenWhenDone bool
 }
 
-// ---------- РЎС‚СЂРѕРєР° СЃРѕРѕР±С‰РµРЅРёСЏ С‡Р°С‚Р° ----------
+// ---------- Строка сообщения чата ----------
 
-// chatMessageRow вЂ” СЃС‚СЂРѕРєР° Р»РµРЅС‚С‹ С‡Р°С‚Р°: РІСЂРµРјСЏ (15:04) Рё Р¶РёСЂРЅС‹Р№ РЅРёРє РѕС‚РїСЂР°РІРёС‚РµР»СЏ
-// РІ РїРµСЂРІРѕР№ СЃС‚СЂРѕРєРµ, РїРµСЂРµРЅРѕСЃРёРјС‹Р№ С‚РµРєСЃС‚ СЃРѕРѕР±С‰РµРЅРёСЏ РёР»Рё РєР°СЂС‚РѕС‡РєР° С„Р°Р№Р»Р° вЂ” РЅРёР¶Рµ.
+// chatMessageRow — строка ленты чата: время (15:04) и жирный ник отправителя
+// в первой строке, переносимый текст сообщения или карточка файла — ниже.
 type chatMessageRow struct {
 	widget.BaseWidget
 
@@ -70,7 +70,7 @@ type chatMessageRow struct {
 	nickText *canvas.Text
 	text     *widget.Label
 
-	// РљР°СЂС‚РѕС‡РєР° С„Р°Р№Р»Р°/РІРёРґРµРѕ.
+	// Карточка файла/видео.
 	fileCard     *fyne.Container
 	fileIcon     *widget.Label
 	fileName     *widget.Label
@@ -81,7 +81,6 @@ type chatMessageRow struct {
 	fileWatchBtn *widget.Button
 	fileBtns     *fyne.Container
 
-	// Р‘Р»РѕРє СЃРѕРІРјРµСЃС‚РЅРѕРіРѕ РїСЂРѕСЃРјРѕС‚СЂР° (Watch Party) РІРЅСѓС‚СЂРё РєР°СЂС‚РѕС‡РєРё РІРёРґРµРѕ.
 	wpBox       *fyne.Container
 	wpTitle     *widget.Label
 	wpMembers   *widget.Label
@@ -103,8 +102,8 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.text = widget.NewLabel("")
 	r.text.Wrapping = fyne.TextWrapWord
 
-	// РљРѕРјРїР°РєС‚РЅР°СЏ С‚С‘РјРЅР°СЏ РєР°СЂС‚РѕС‡РєР° С„Р°Р№Р»Р°.
-	r.fileIcon = widget.NewLabelWithStyle("рџ“¦", fyne.TextAlignCenter, fyne.TextStyle{})
+	// Компактная тёмная карточка файла.
+	r.fileIcon = widget.NewLabelWithStyle("📦", fyne.TextAlignCenter, fyne.TextStyle{})
 	r.fileIcon.SizeName = theme.SizeNameHeadingText
 
 	r.fileName = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -115,7 +114,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.fileMeta.Importance = widget.LowImportance
 	r.fileMeta.Truncation = fyne.TextTruncateEllipsis
 
-	r.fileStatus = widget.NewLabel("РќРµ СЃРєР°С‡Р°РЅРѕ")
+	r.fileStatus = widget.NewLabel("Не скачано")
 	r.fileStatus.SizeName = theme.SizeNameCaptionText
 	r.fileStatus.Truncation = fyne.TextTruncateEllipsis
 
@@ -123,14 +122,14 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.fileProgress.Min = 0
 	r.fileProgress.Max = 1
 
-	r.fileDlBtn = widget.NewButton("в¬‡ РЎРєР°С‡Р°С‚СЊ", func() {
+	r.fileDlBtn = widget.NewButton("⬇ Скачать", func() {
 		if r.app != nil {
 			r.app.onFileCardDownload(r.msg)
 		}
 	})
 	r.fileDlBtn.Importance = widget.MediumImportance
 
-	r.fileWatchBtn = widget.NewButton("в–¶ РЎРјРѕС‚СЂРµС‚СЊ", func() {
+	r.fileWatchBtn = widget.NewButton("▶ Смотреть", func() {
 		if r.app != nil {
 			r.app.onFileCardWatch(r.msg)
 		}
@@ -139,16 +138,15 @@ func newChatMessageRow(app *App) *chatMessageRow {
 
 	r.fileBtns = container.NewGridWithColumns(2, r.fileDlBtn, r.fileWatchBtn)
 
-	// Р‘Р»РѕРє Watch Party (РїРѕРєР°Р·С‹РІР°РµС‚СЃСЏ С‚РѕР»СЊРєРѕ РґР»СЏ РІРёРґРµРѕ).
-	r.wpTitle = widget.NewLabelWithStyle("рџЌї РЎРѕРІРјРµСЃС‚РЅС‹Р№ РїСЂРѕСЃРјРѕС‚СЂ", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	top := container.NewBorder(nil, nil, container.NewCenter(r.fileIcon), nil,
+		container.NewVBox(r.fileName, r.fileMeta))
+	r.wpTitle = widget.NewLabelWithStyle("Совместный просмотр", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	r.wpTitle.SizeName = theme.SizeNameCaptionText
-
-	r.wpMembers = widget.NewLabel("РќР°Р¶РјРёС‚Рµ РєРЅРѕРїРєСѓ РЅРёР¶Рµ, С‡С‚РѕР±С‹ СЃРјРѕС‚СЂРµС‚СЊ СЃРёРЅС…СЂРѕРЅРЅРѕ")
+	r.wpMembers = widget.NewLabel("Синхронный просмотр через mpv")
 	r.wpMembers.SizeName = theme.SizeNameCaptionText
 	r.wpMembers.Importance = widget.LowImportance
 	r.wpMembers.Truncation = fyne.TextTruncateEllipsis
-
-	r.wpActionBtn = widget.NewButton("рџЌї РЎРѕР·РґР°С‚СЊ РѕР±С‰РёР№ РїСЂРѕСЃРјРѕС‚СЂ", func() {
+	r.wpActionBtn = widget.NewButton("Создать общий просмотр", func() {
 		if r.app == nil {
 			return
 		}
@@ -159,20 +157,15 @@ func newChatMessageRow(app *App) *chatMessageRow {
 		}
 	})
 	r.wpActionBtn.Importance = widget.MediumImportance
-
-	r.wpPlayBtn = widget.NewButton("в–¶ РЎС‚Р°СЂС‚ РґР»СЏ РІСЃРµС…", func() {
+	r.wpPlayBtn = widget.NewButton("Старт для всех", func() {
 		if r.app != nil {
 			r.app.onWatchPartyTogglePlay(r.msg)
 		}
 	})
 	r.wpPlayBtn.Importance = widget.SuccessImportance
-
 	r.wpBtns = container.NewGridWithColumns(1, r.wpActionBtn)
 	r.wpBox = container.NewVBox(hLine(discordCardBorder), r.wpTitle, r.wpMembers, r.wpBtns)
 	r.wpBox.Hide()
-
-	top := container.NewBorder(nil, nil, container.NewCenter(r.fileIcon), nil,
-		container.NewVBox(r.fileName, r.fileMeta))
 	body := container.NewVBox(top, r.fileStatus, r.fileProgress, r.fileBtns, r.wpBox)
 
 	bg := canvas.NewRectangle(color.NRGBA{R: 0x23, G: 0x24, B: 0x28, A: 0xFF})
@@ -186,7 +179,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	return r
 }
 
-// SetMessage Р·Р°РїРѕР»РЅСЏРµС‚ СЃС‚СЂРѕРєСѓ РґР°РЅРЅС‹РјРё СЃРѕРѕР±С‰РµРЅРёСЏ.
+// SetMessage заполняет строку данными сообщения.
 func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.msg = msg
 	r.timeText.Text = msg.Time.Format("15:04")
@@ -210,7 +203,7 @@ func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.Refresh()
 }
 
-// updateFileCard РѕР±РЅРѕРІР»СЏРµС‚ СЃРѕРґРµСЂР¶РёРјРѕРµ РєР°СЂС‚РѕС‡РєРё С„Р°Р№Р»Р° Рё СЃРµРєС†РёРё Watch Party.
+// updateFileCard обновляет содержимое карточки файла по текущему состоянию.
 func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	var st fileCardRuntime
 	done := false
@@ -229,12 +222,12 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	st.Done = done
 
 	kind := msg.FileKind
-	icon := "рџ“¦"
+	icon := "📦"
 	switch kind {
 	case "video":
-		icon = "рџЋ¬"
+		icon = "🎬"
 	case "image":
-		icon = "рџ–ј"
+		icon = "🖼"
 	}
 	r.fileIcon.SetText(icon)
 
@@ -253,9 +246,9 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 
 	metaText := formatFileSize(size)
 	if st.SeedsLoaded {
-		metaText += fmt.Sprintf("  В·  СЃРёРґРѕРІ: %d", st.Seeds)
+		metaText += fmt.Sprintf("  ·  сидов: %d", st.Seeds)
 	} else {
-		metaText += "  В·  СЃРёРґРѕРІ: вЂ¦"
+		metaText += "  ·  сидов: …"
 	}
 	r.fileMeta.SetText(metaText)
 
@@ -269,21 +262,21 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		if progress > 1 {
 			progress = 1
 		}
-		r.fileStatus.SetText(fmt.Sprintf("РЎРєР°С‡РёРІР°РЅРёРµ: %.0f%% (%.1f РњР‘/СЃ)", progress*100, st.SpeedMBps))
+		r.fileStatus.SetText(fmt.Sprintf("Скачивание: %.0f%% (%.1f МБ/с)", progress*100, st.SpeedMBps))
 	case done:
 		progress = 1
-		r.fileStatus.SetText("Р“РѕС‚РѕРІРѕ (100%)")
+		r.fileStatus.SetText("Готово (100%)")
 	case st.ErrMsg != "":
-		r.fileStatus.SetText("РћС€РёР±РєР°: " + st.ErrMsg)
+		r.fileStatus.SetText("Ошибка: " + st.ErrMsg)
 	default:
-		r.fileStatus.SetText("РќРµ СЃРєР°С‡Р°РЅРѕ")
+		r.fileStatus.SetText("Не скачано")
 	}
 	r.fileProgress.SetValue(progress)
 
 	if done {
-		r.fileDlBtn.SetText("рџ“‚ РћС‚РєСЂС‹С‚СЊ РїР°РїРєСѓ")
+		r.fileDlBtn.SetText("📂 Открыть папку")
 	} else {
-		r.fileDlBtn.SetText("в¬‡ РЎРєР°С‡Р°С‚СЊ")
+		r.fileDlBtn.SetText("⬇ Скачать")
 	}
 	if st.Downloading {
 		r.fileDlBtn.Disable()
@@ -294,10 +287,10 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	showWatch := kind == "video" || kind == "image"
 	if showWatch {
 		if st.Downloading {
-			r.fileWatchBtn.SetText("вЏі Р—Р°РіСЂСѓР·РєР°вЂ¦")
+			r.fileWatchBtn.SetText("⏳ Загрузка…")
 			r.fileWatchBtn.Disable()
 		} else {
-			r.fileWatchBtn.SetText("в–¶ РЎРјРѕС‚СЂРµС‚СЊ")
+			r.fileWatchBtn.SetText("▶ Смотреть")
 			r.fileWatchBtn.Enable()
 		}
 		r.fileWatchBtn.Show()
@@ -308,8 +301,6 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		r.fileBtns.Layout = layout.NewGridLayoutWithColumns(1)
 		r.fileBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
 	}
-
-	// РЎРµРєС†РёСЏ Watch Party С‚РѕР»СЊРєРѕ РґР»СЏ РІРёРґРµРѕС„Р°Р№Р»РѕРІ.
 	if kind == "video" {
 		r.wpBox.Show()
 		wp, active := watchPartyState{}, false
@@ -317,49 +308,43 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			wp, active = r.app.getWatchPartySnapshot(msg.FileID)
 		}
 		if !active {
-			r.wpTitle.SetText("рџЌї РЎРѕРІРјРµСЃС‚РЅС‹Р№ РїСЂРѕСЃРјРѕС‚СЂ")
-			r.wpMembers.SetText("РЎРёРЅС…СЂРѕРЅРЅС‹Р№ РєРёРЅРѕС‚РµР°С‚СЂ С‡РµСЂРµР· mpv СЃ Р°РІС‚Рѕ-РїСЂРµРґР·Р°РіСЂСѓР·РєРѕР№")
-			r.wpActionBtn.SetText("рџЌї РЎРѕР·РґР°С‚СЊ РѕР±С‰РёР№ РїСЂРѕСЃРјРѕС‚СЂ")
+			r.wpTitle.SetText("Совместный просмотр")
+			r.wpMembers.SetText("Синхронный просмотр через mpv")
+			r.wpActionBtn.SetText("Создать общий просмотр")
 			r.wpActionBtn.Importance = widget.MediumImportance
 			r.wpActionBtn.Enable()
 			r.wpPlayBtn.Hide()
 			r.wpBtns.Layout = layout.NewGridLayoutWithColumns(1)
 			r.wpBtns.Objects = []fyne.CanvasObject{r.wpActionBtn}
 		} else {
-			stateText := "РїР°СѓР·Р°"
+			stTxt := "пауза"
 			if wp.Playing {
-				stateText = "РёРґС‘С‚ РїРѕРєР°Р·"
+				stTxt = "идёт показ"
 			}
-			host := wp.Host
-			if host == "" {
-				host = "СѓС‡Р°СЃС‚РЅРёРє"
-			}
-			r.wpTitle.SetText(fmt.Sprintf("рџЌї РћР±С‰РёР№ РїСЂРѕСЃРјРѕС‚СЂ (%s) В· %s", host, stateText))
-			r.wpMembers.SetText("Р—СЂРёС‚РµР»Рё: " + formatWatchPartyMembers(wp.Members))
-
+			r.wpTitle.SetText(fmt.Sprintf("Общий просмотр (%s) - %s", wp.Host, stTxt))
+			r.wpMembers.SetText("Зрители: " + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
-				r.wpActionBtn.SetText("вћ• РџСЂРёСЃРѕРµРґРёРЅРёС‚СЊСЃСЏ")
+				r.wpActionBtn.SetText("Присоединиться")
 				r.wpActionBtn.Importance = widget.HighImportance
 				r.wpActionBtn.Enable()
 				r.wpPlayBtn.Hide()
 				r.wpBtns.Layout = layout.NewGridLayoutWithColumns(1)
 				r.wpBtns.Objects = []fyne.CanvasObject{r.wpActionBtn}
 			} else {
-				r.wpActionBtn.SetText("вњ“ Р’С‹ РІ РїСЂРѕСЃРјРѕС‚СЂРµ")
+				r.wpActionBtn.SetText("Вы в просмотре")
 				r.wpActionBtn.Importance = widget.LowImportance
 				r.wpActionBtn.Disable()
-
 				if wp.Playing {
-					r.wpPlayBtn.SetText("вЏё РџР°СѓР·Р° РґР»СЏ РІСЃРµС…")
+					r.wpPlayBtn.SetText("Пауза для всех")
 					r.wpPlayBtn.Importance = widget.WarningImportance
 				} else {
-					r.wpPlayBtn.SetText("в–¶ РЎС‚Р°СЂС‚ РґР»СЏ РІСЃРµС…")
+					r.wpPlayBtn.SetText("Старт для всех")
 					r.wpPlayBtn.Importance = widget.SuccessImportance
 				}
 				if done {
 					r.wpPlayBtn.Enable()
 				} else {
-					r.wpPlayBtn.SetText("вЏі Р–РґС‘Рј 100%вЂ¦")
+					r.wpPlayBtn.SetText("Ждём 100%...")
 					r.wpPlayBtn.Disable()
 				}
 				r.wpPlayBtn.Show()
@@ -373,7 +358,6 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	} else {
 		r.wpBox.Hide()
 	}
-
 	r.fileBtns.Refresh()
 	r.fileDlBtn.Refresh()
 	r.fileWatchBtn.Refresh()
@@ -426,6 +410,8 @@ func (r *chatMessageRowRenderer) Layout(size fyne.Size) {
 }
 
 func (r *chatMessageRowRenderer) MinSize() fyne.Size {
+	// Базовая высота шаблона; фактическая высота каждой строки задаётся
+	// через List.SetItemHeight в зависимости от ширины чата и длины текста.
 	return fyne.NewSize(160, 40)
 }
 
@@ -442,7 +428,7 @@ func (r *chatMessageRowRenderer) Objects() []fyne.CanvasObject {
 
 func (r *chatMessageRowRenderer) Destroy() {}
 
-// truncateRunes РѕР±СЂРµР·Р°РµС‚ СЃС‚СЂРѕРєСѓ РґРѕ max СЃРёРјРІРѕР»РѕРІ (runes), РґРѕР±Р°РІР»СЏСЏ РјРЅРѕРіРѕС‚РѕС‡РёРµ.
+// truncateRunes обрезает строку до max символов (runes), добавляя многоточие.
 func truncateRunes(s string, max int) string {
 	runes := []rune(s)
 	if len(runes) <= max {
@@ -451,19 +437,19 @@ func truncateRunes(s string, max int) string {
 	if max < 1 {
 		return ""
 	}
-	return string(runes[:max-1]) + "вЂ¦"
+	return string(runes[:max-1]) + "…"
 }
 
-// formatFileSize С„РѕСЂРјР°С‚РёСЂСѓРµС‚ СЂР°Р·РјРµСЂ С„Р°Р№Р»Р° РІ СѓРґРѕР±РѕС‡РёС‚Р°РµРјРѕРј РІРёРґРµ.
+// formatFileSize форматирует размер файла в удобочитаемом виде.
 func formatFileSize(size int64) string {
 	if size < 0 {
 		size = 0
 	}
 	const unit = 1024
 	if size < unit {
-		return fmt.Sprintf("%d Р‘", size)
+		return fmt.Sprintf("%d Б", size)
 	}
-	units := []string{"РљР‘", "РњР‘", "Р“Р‘", "РўР‘"}
+	units := []string{"КБ", "МБ", "ГБ", "ТБ"}
 	value := float64(size)
 	idx := -1
 	for value >= unit && idx < len(units)-1 {
@@ -473,8 +459,9 @@ func formatFileSize(size int64) string {
 	return fmt.Sprintf("%.1f %s", value, units[idx])
 }
 
-// ---------- РўРµРјР° РїРѕР»СЏ РІРІРѕРґР° С‡Р°С‚Р° ----------
+// ---------- Тема поля ввода чата ----------
 
+// chatInputTheme перекрашивает поле ввода чата в #383A40.
 type chatInputTheme struct {
 	fyne.Theme
 }
@@ -489,8 +476,10 @@ func (t *chatInputTheme) Color(name fyne.ThemeColorName, v fyne.ThemeVariant) co
 	return t.Theme.Color(name, v)
 }
 
-// ---------- Р Р°СЃРєР»Р°РґРєР° Р»РµРЅС‚С‹ С‡Р°С‚Р° ----------
+// ---------- Раскладка ленты чата ----------
 
+// chatFeedLayout растягивает список сообщений на всю область и сообщает
+// о смене ширины, чтобы пересчитать высоту многострочных строк.
 type chatFeedLayout struct {
 	onWidth func(float32)
 	lastW   *float32
@@ -514,21 +503,26 @@ func (l chatFeedLayout) MinSize([]fyne.CanvasObject) fyne.Size {
 	return fyne.NewSize(140, 120)
 }
 
-// ---------- РџР°РЅРµР»СЊ С‡Р°С‚Р° ----------
+// ---------- Панель чата ----------
 
+// buildChatPanel строит центральную панель текстового чата:
+// шапка с названием канала, виртуализированная лента сообщений и поле ввода.
 func (a *App) buildChatPanel() fyne.CanvasObject {
 	if a.chatHistory == nil {
 		a.chatHistory = make(map[uint32][]ChatMessage)
 	}
 
+	// Шапка чата: название текущего канала и разделительная линия снизу.
 	a.chatTitle = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	a.chatTitle.SizeName = theme.SizeNameSubHeadingText
 	a.chatTitle.Truncation = fyne.TextTruncateEllipsis
 	header := container.NewBorder(nil, hLine(discordCardBorder), nil, nil, container.NewPadded(a.chatTitle))
 
+	// Измеритель высоты переносимого текста (не добавляется на экран).
 	a.chatMeasurer = widget.NewLabel("")
 	a.chatMeasurer.Wrapping = fyne.TextWrapWord
 
+	// Виртуализированная лента сообщений текущего канала.
 	a.chatList = widget.NewList(
 		func() int {
 			if a.chatHistory == nil {
@@ -554,6 +548,7 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 	a.chatLastWidth = 0
 	feed := container.New(chatFeedLayout{onWidth: a.onChatWidthChanged, lastW: &a.chatLastWidth}, a.chatList)
 
+	// Нижняя панель ввода: компактная заглушка «+», поле ввода и кнопка отправки.
 	a.chatPlusBtn = widget.NewButton("+", func() {
 		a.chooseAndUploadFile()
 	})
@@ -565,7 +560,7 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 		a.sendChatMessage()
 	}
 
-	a.chatSendBtn = widget.NewButton("вћ¤", func() {
+	a.chatSendBtn = widget.NewButton("➤", func() {
 		a.sendChatMessage()
 	})
 	a.chatSendBtn.Importance = widget.HighImportance
@@ -583,16 +578,17 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 	return coloredPanel(discordMainBg, content)
 }
 
+// updateChatHeader обновляет заголовок чата по текущему каналу.
 func (a *App) updateChatHeader() {
 	if a.chatTitle == nil {
 		return
 	}
-	title := "# Р’ СЃРµС‚Рё (РѕР±С‰РёР№ С‡Р°С‚)"
+	title := "# В сети (общий чат)"
 	if a.chatChannelID != 0 {
 		if ch, ok := a.findChannel(a.chatChannelID); ok && ch.Name != "" {
 			title = "# " + ch.Name
 		} else {
-			title = fmt.Sprintf("# РљРѕРјРЅР°С‚Р° %d", a.chatChannelID)
+			title = fmt.Sprintf("# Комната %d", a.chatChannelID)
 		}
 	}
 	if a.chatTitle.Text != title {
@@ -600,6 +596,8 @@ func (a *App) updateChatHeader() {
 	}
 }
 
+// setChatChannel переключает чат на другую комнату (0 — корневое лобби):
+// обновляет заголовок, пересчитывает высоты строк и прокручивает ленту вниз.
 func (a *App) setChatChannel(channelID uint32) {
 	if a.chatChannelID == channelID {
 		a.updateChatHeader()
@@ -610,6 +608,7 @@ func (a *App) setChatChannel(channelID uint32) {
 	a.refreshChatList(true)
 }
 
+// onChatWidthChanged вызывается при изменении ширины ленты чата.
 func (a *App) onChatWidthChanged(w float32) {
 	if w <= 0 {
 		return
@@ -621,6 +620,8 @@ func (a *App) onChatWidthChanged(w float32) {
 	}
 }
 
+// measureChatTextHeight измеряет высоту переносимого текста сообщения
+// при заданной ширине (через реальный widget.Label с Wrapping = TextWrapWord).
 func (a *App) measureChatTextHeight(text string, width float32) float32 {
 	if a.chatMeasurer == nil {
 		return fyne.MeasureText(text, theme.TextSize(), fyne.TextStyle{}).Height
@@ -637,6 +638,7 @@ func (a *App) measureChatTextHeight(text string, width float32) float32 {
 	return h
 }
 
+// chatRowHeight вычисляет полную высоту строки сообщения для заданной ширины ленты.
 func (a *App) chatRowHeight(msg ChatMessage, width float32) float32 {
 	timeH := fyne.MeasureText(msg.Time.Format("15:04"), chatTimeTextSize, fyne.TextStyle{}).Height
 	nickH := fyne.MeasureText(truncateRunes(msg.Sender, 32), chatNickTextSize, fyne.TextStyle{Bold: true}).Height
@@ -669,6 +671,8 @@ func (a *App) chatRowHeight(msg ChatMessage, width float32) float32 {
 	return h
 }
 
+// recalcChatHeights пересчитывает высоту каждой строки текущего канала,
+// чтобы многострочный текст не обрезался при любой ширине панели.
 func (a *App) recalcChatHeights() {
 	if a.chatList == nil {
 		return
@@ -690,6 +694,7 @@ func (a *App) recalcChatHeights() {
 	}
 }
 
+// refreshChatList обновляет ленту сообщений и при необходимости прокручивает вниз.
 func (a *App) refreshChatList(scrollBottom bool) {
 	if a.chatList == nil {
 		return
@@ -701,8 +706,10 @@ func (a *App) refreshChatList(scrollBottom bool) {
 	}
 }
 
-// ---------- РСЃС‚РѕСЂРёСЏ Рё РѕС‚РїСЂР°РІРєР° ----------
+// ---------- История и отправка ----------
 
+// appendChatMessage добавляет сообщение в историю его канала,
+// оставляя не более chatHistoryLimit последних сообщений.
 func (a *App) appendChatMessage(msg ChatMessage) {
 	if a.chatHistory == nil {
 		a.chatHistory = make(map[uint32][]ChatMessage)
@@ -719,6 +726,7 @@ func (a *App) appendChatMessage(msg ChatMessage) {
 	a.chatHistory[msg.ChannelID] = hist
 }
 
+// handleChatMessage принимает входящее сообщение (вызывается в UI-потоке через fyne.Do).
 func (a *App) handleChatMessage(msg ChatMessage) {
 	if msg.Kind == "" {
 		msg.Kind = "text"
@@ -737,6 +745,7 @@ func (a *App) handleChatMessage(msg ChatMessage) {
 	a.refreshChatList(true)
 }
 
+// chatSelfNick возвращает ник текущего пользователя для собственных сообщений.
 func (a *App) chatSelfNick() string {
 	if a.roster != nil {
 		if u, ok := a.roster.Users[a.roster.SelfSession]; ok && u.Name != "" {
@@ -746,9 +755,11 @@ func (a *App) chatSelfNick() string {
 	if n := strings.TrimSpace(a.cfg.Nickname); n != "" {
 		return n
 	}
-	return "Р’С‹"
+	return "Вы"
 }
 
+// updateChatInputState включает поле ввода, кнопку отправки и «+» только при
+// активном подключении к Mumble.
 func (a *App) updateChatInputState() {
 	if a.chatEntry == nil || a.chatSendBtn == nil {
 		return
@@ -768,6 +779,7 @@ func (a *App) updateChatInputState() {
 	}
 }
 
+// sendChatMessage отправляет текст из поля ввода в текущий канал пользователя.
 func (a *App) sendChatMessage() {
 	if a.chatEntry == nil || !a.connected {
 		return
@@ -777,14 +789,16 @@ func (a *App) sendChatMessage() {
 		return
 	}
 	if err := a.mumble.SendChannelMessage(text); err != nil {
-		a.setStatusNote("РћС€РёР±РєР° С‡Р°С‚Р°: "+err.Error(), true)
+		a.setStatusNote("Ошибка чата: "+err.Error(), true)
 		return
 	}
 	a.chatEntry.SetText("")
-	if strings.HasPrefix(a.statusNote, "РћС€РёР±РєР° С‡Р°С‚Р°:") {
+	if strings.HasPrefix(a.statusNote, "Ошибка чата:") {
 		a.setStatusNote("", false)
 	}
 
+	// Mumble не возвращает отправителю его собственный пакет TextMessage,
+	// поэтому сразу добавляем своё сообщение в историю текущего канала.
 	_, chID, _, _ := a.mumble.SelfInfo()
 	msg := ChatMessage{
 		ID:        nextChatMessageID(),
@@ -807,8 +821,9 @@ func (a *App) sendChatMessage() {
 	}
 }
 
-// ---------- Р¤Р°Р№Р»С‹: СЃРѕСЃС‚РѕСЏРЅРёРµ РєР°СЂС‚РѕС‡РµРє, P2P, РѕС‚РїСЂР°РІРєР° Рё СЃРєР°С‡РёРІР°РЅРёРµ ----------
+// ---------- Файлы: состояние карточек, P2P, отправка и скачивание ----------
 
+// syncP2PConfig передаёт P2P-менеджеру адрес и токен FileServer активного сервера.
 func (a *App) syncP2PConfig() {
 	if a.p2p == nil {
 		return
@@ -850,6 +865,7 @@ func (a *App) updateFileCard(id string, fn func(*fileCardRuntime)) {
 	a.fileMu.Unlock()
 }
 
+// refreshFileSeeds запрашивает у FileServer актуальное число сидов файла.
 func (a *App) refreshFileSeeds(id string) {
 	if a.p2p == nil || strings.TrimSpace(id) == "" {
 		return
@@ -859,6 +875,7 @@ func (a *App) refreshFileSeeds(id string) {
 		if err != nil {
 			return
 		}
+		// После upload/download наш announce мог ещё не дойти до сервера.
 		if len(seeds) == 0 {
 			time.Sleep(400 * time.Millisecond)
 			if a.closing.Load() {
@@ -886,6 +903,7 @@ func (a *App) refreshFileSeeds(id string) {
 	}()
 }
 
+// fileSeedsLoop раз в 20 секунд обновляет число сидов у файлов открытого чата.
 func (a *App) fileSeedsLoop() {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
@@ -920,9 +938,10 @@ func (a *App) refreshCurrentChatFileSeeds() {
 	}
 }
 
+// chooseAndUploadFile открывает системный диалог выбора файла для отправки.
 func (a *App) chooseAndUploadFile() {
 	if !a.connected {
-		a.setStatusNote("Р”Р»СЏ РѕС‚РїСЂР°РІРєРё С„Р°Р№Р»Р° РїРѕРґРєР»СЋС‡РёС‚РµСЃСЊ Рє СЃРµСЂРІРµСЂСѓ", true)
+		a.setStatusNote("Для отправки файла подключитесь к серверу", true)
 		return
 	}
 	dialog.ShowFileOpen(func(rc fyne.URIReadCloser, err error) {
@@ -959,6 +978,7 @@ func localPathFromURI(uri fyne.URI) string {
 	return p
 }
 
+// startFileUpload запускает фоновую отправку выбранного файла на FileServer.
 func (a *App) startFileUpload(localPath string) {
 	if a.p2p == nil {
 		return
@@ -969,11 +989,11 @@ func (a *App) startFileUpload(localPath string) {
 		return
 	}
 	if info.IsDir() {
-		dialog.ShowInformation("Р¤Р°Р№Р»", "РќРµР»СЊР·СЏ РѕС‚РїСЂР°РІРёС‚СЊ РїР°РїРєСѓ вЂ” РІС‹Р±РµСЂРёС‚Рµ С„Р°Р№Р».", a.win)
+		dialog.ShowInformation("Файл", "Нельзя отправить папку — выберите файл.", a.win)
 		return
 	}
 	name := filepath.Base(localPath)
-	a.setStatusNote(fmt.Sprintf("Р—Р°РіСЂСѓР·РєР° В«%sВ»: 0%%", name), false)
+	a.setStatusNote(fmt.Sprintf("Загрузка «%s»: 0%%", name), false)
 
 	go func() {
 		meta, uploadErr := a.p2p.UploadFile(context.Background(), localPath, func(sent, total int64) {
@@ -988,7 +1008,7 @@ func (a *App) startFileUpload(localPath string) {
 				if a.closing.Load() {
 					return
 				}
-				a.setStatusNote(fmt.Sprintf("Р—Р°РіСЂСѓР·РєР° В«%sВ»: %.0f%%", name, pct), false)
+				a.setStatusNote(fmt.Sprintf("Загрузка «%s»: %.0f%%", name, pct), false)
 			})
 		})
 		if uploadErr != nil {
@@ -1000,7 +1020,7 @@ func (a *App) startFileUpload(localPath string) {
 					return
 				}
 				a.setStatusNote("", false)
-				dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РіСЂСѓР·РёС‚СЊ В«%sВ»: %w", name, uploadErr), a.win)
+				dialog.ShowError(fmt.Errorf("Не удалось загрузить «%s»: %w", name, uploadErr), a.win)
 			})
 			return
 		}
@@ -1017,14 +1037,16 @@ func (a *App) startFileUpload(localPath string) {
 	}()
 }
 
+// sendFileChatMessage отправляет в Mumble служебное сообщение [FILE:...]
+// и добавляет карточку файла в ленту текущего канала.
 func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
 	if meta == nil {
 		return
 	}
 	text := formatFileChatPayload(meta.ID, kind, meta.Size, meta.Name)
 	if err := a.mumble.SendChannelMessage(text); err != nil {
-		a.setStatusNote("РћС€РёР±РєР° С‡Р°С‚Р°: "+err.Error(), true)
-		dialog.ShowError(fmt.Errorf("Р¤Р°Р№Р» Р·Р°РіСЂСѓР¶РµРЅ, РЅРѕ СЃРѕРѕР±С‰РµРЅРёРµ РЅРµ РѕС‚РїСЂР°РІР»РµРЅРѕ: %w", err), a.win)
+		a.setStatusNote("Ошибка чата: "+err.Error(), true)
+		dialog.ShowError(fmt.Errorf("Файл загружен, но сообщение не отправлено: %w", err), a.win)
 		return
 	}
 	a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
@@ -1061,6 +1083,7 @@ func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
 	}
 }
 
+// onFileCardDownload — клик по кнопке «⬇ Скачать» / «📂 Открыть папку».
 func (a *App) onFileCardDownload(msg ChatMessage) {
 	done := a.getFileCard(msg.FileID).Done || (a.p2p != nil && a.p2p.IsComplete(msg.FileID))
 	if done {
@@ -1070,6 +1093,7 @@ func (a *App) onFileCardDownload(msg ChatMessage) {
 	a.startFileDownload(msg, false)
 }
 
+// onFileCardWatch — клик по кнопке «▶ Смотреть» (видео и картинки).
 func (a *App) onFileCardWatch(msg ChatMessage) {
 	if msg.FileKind != "video" && msg.FileKind != "image" {
 		return
@@ -1082,6 +1106,8 @@ func (a *App) onFileCardWatch(msg ChatMessage) {
 	a.startFileDownload(msg, true)
 }
 
+// startFileDownload запускает фоновую P2P-загрузку файла.
+// openAfter=true — открыть файл после завершения загрузки.
 func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 	if a.p2p == nil || msg.FileID == "" {
 		return
@@ -1095,7 +1121,6 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 	}
 	if st.Done || a.p2p.IsComplete(msg.FileID) {
 		a.updateFileCard(msg.FileID, func(s *fileCardRuntime) { s.Done = true })
-		a.reportWatchPartyProgress(msg.FileID, 100)
 		if openAfter {
 			a.openDownloadedFile(msg)
 		}
@@ -1125,10 +1150,6 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 			if progress > 1 {
 				progress = 1
 			}
-			pct := int(progress * 100)
-			if pct > 99 {
-				pct = 99
-			}
 			fyne.Do(func() {
 				if a.closing.Load() {
 					return
@@ -1138,7 +1159,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 					s.Progress = progress
 					s.SpeedMBps = speed
 				})
-				a.reportWatchPartyProgress(id, pct)
+				a.reportWatchPartyProgress(id, int(progress*100))
 				a.refreshChatList(false)
 			})
 		})
@@ -1158,7 +1179,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				})
 				a.refreshChatList(false)
 				go a.refreshFileSeeds(id)
-				dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРєР°С‡Р°С‚СЊ В«%sВ»: %w", msg.FileName, err), a.win)
+				dialog.ShowError(fmt.Errorf("Не удалось скачать «%s»: %w", msg.FileName, err), a.win)
 			})
 			return
 		}
@@ -1193,15 +1214,18 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 	}()
 }
 
+// openDownloadsFolder открывает папку ./downloads в проводнике.
 func (a *App) openDownloadsFolder() {
 	if a.p2p == nil {
 		return
 	}
 	if err := exec.Command("explorer.exe", a.p2p.Dir()).Start(); err != nil {
-		dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ РїР°РїРєСѓ: %w", err), a.win)
+		dialog.ShowError(fmt.Errorf("Не удалось открыть папку: %w", err), a.win)
 	}
 }
 
+// openDownloadedFile открывает скачанный файл: видео — через ffplay.exe,
+// картинки — системной программой по умолчанию.
 func (a *App) openDownloadedFile(msg ChatMessage) {
 	if a.p2p == nil {
 		return
@@ -1216,14 +1240,14 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 		path = a.p2p.LocalPath(*st.Meta)
 	}
 	if _, err := os.Stat(path); err != nil {
-		dialog.ShowError(fmt.Errorf("Р¤Р°Р№Р» РЅРµ РЅР°Р№РґРµРЅ: %s", path), a.win)
+		dialog.ShowError(fmt.Errorf("Файл не найден: %s", path), a.win)
 		return
 	}
 
 	if msg.FileKind == "image" {
 		cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
 		if err := cmd.Start(); err != nil {
-			dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ РёР·РѕР±СЂР°Р¶РµРЅРёРµ: %w", err), a.win)
+			dialog.ShowError(fmt.Errorf("Не удалось открыть изображение: %w", err), a.win)
 			return
 		}
 		go func() { _ = cmd.Wait() }()
