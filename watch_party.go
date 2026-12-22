@@ -654,6 +654,7 @@ func (a *App) ensureWatchPartyMPV(msg ChatMessage, startPaused bool, startPos fl
 		return
 	}
 
+	a.stopAllVideoPlayers(msg.FileID)
 	ctrl, err := StartMPVParty(msg.FileID, path, startPaused, startPos,
 		func(fileID, action string, pos float64) {
 			if a.closing.Load() {
@@ -791,4 +792,30 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 	}
 	go func() { _ = a.mumble.SendWatchPartyEvent(msg.ChannelID, msg.FileID, "leave", 0, 0) }()
 	a.refreshChatList(false)
+}
+
+// stopAllVideoPlayers закрывает любое ранее открытое окно mpv (одиночное или другой Watch Party).
+func (a *App) stopAllVideoPlayers(keepWatchFileID string) {
+	a.wpMu.Lock()
+	solo := a.soloMPVCmd
+	a.soloMPVCmd = nil
+
+	var oldParty *mpvPartyPlayer
+	var oldFileID string
+	if a.wpPlayer != nil && a.wpPlayer.fileID != keepWatchFileID {
+		oldParty = a.wpPlayer
+		oldFileID = a.wpPlayer.fileID
+		a.wpPlayer = nil
+	}
+	a.wpMu.Unlock()
+
+	if solo != nil && solo.Process != nil {
+		_ = solo.Process.Kill()
+	}
+	if oldParty != nil {
+		oldParty.Close()
+		if oldFileID != "" && oldFileID != keepWatchFileID {
+			a.onWatchPartyLeave(ChatMessage{FileID: oldFileID})
+		}
+	}
 }

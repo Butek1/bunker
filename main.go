@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,6 +90,7 @@ type App struct {
 	wpMu       sync.Mutex
 	wpSessions map[string]*watchPartyState
 	wpPlayer   *mpvPartyPlayer
+	soloMPVCmd *exec.Cmd
 
 	// Зона C: рабочая область.
 	selTitle          *widget.Label
@@ -665,7 +667,7 @@ func (a *App) shutdown() {
 
 	a.saveWindowState()
 
-	a.stopWatchPartyPlayer()
+	a.stopAllVideoPlayers("")
 
 	if a.streamer != nil {
 		a.streamer.StopStream()
