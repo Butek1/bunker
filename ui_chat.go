@@ -22,13 +22,13 @@ import (
 )
 
 const (
-	// chatHistoryLimit РІР‚вЂќ РЎРѓР С”Р С•Р В»РЎРЉР С”Р С• Р С—Р С•РЎРѓР В»Р ВµР Т‘Р Р…Р С‘РЎвЂ¦ РЎРѓР С•Р С•Р В±РЎвЂ°Р ВµР Р…Р С‘Р в„– РЎвЂ¦РЎР‚Р В°Р Р…Р С‘РЎвЂљРЎРѓРЎРЏ Р Р† Р С—Р В°Р СРЎРЏРЎвЂљР С‘ Р Р…Р В° Р С”Р С•Р СР Р…Р В°РЎвЂљРЎС“.
+	// chatHistoryLimit вЂ” СЃРєРѕР»СЊРєРѕ РїРѕСЃР»РµРґРЅРёС… СЃРѕРѕР±С‰РµРЅРёР№ С…СЂР°РЅРёС‚СЃСЏ РІ РїР°РјСЏС‚Рё РЅР° РєРѕРјРЅР°С‚Сѓ.
 	chatHistoryLimit = 300
 
-	chatInputPlaceholder = "Р СњР В°Р С—Р С‘РЎРѓР В°РЎвЂљРЎРЉ РЎРѓР С•Р С•Р В±РЎвЂ°Р ВµР Р…Р С‘Р ВµРІР‚В¦"
+	chatInputPlaceholder = "РќР°РїРёСЃР°С‚СЊ СЃРѕРѕР±С‰РµРЅРёРµвЂ¦"
 )
 
-// discordChatInputBg РІР‚вЂќ РЎвЂћР С•Р Р… Р С—Р С•Р В»РЎРЏ Р Р†Р Р†Р С•Р Т‘Р В° РЎвЂЎР В°РЎвЂљР В° (#383A40).
+// discordChatInputBg вЂ” С„РѕРЅ РїРѕР»СЏ РІРІРѕРґР° С‡Р°С‚Р° (#383A40).
 var discordChatInputBg = color.NRGBA{R: 0x38, G: 0x3A, B: 0x40, A: 0xFF}
 
 const (
@@ -44,7 +44,7 @@ const (
 	chatNickGap      float32 = 8
 )
 
-// fileCardRuntime РІР‚вЂќ Р С‘Р В·Р СР ВµР Р…РЎРЏР ВµР СР С•Р Вµ РЎРѓР С•РЎРѓРЎвЂљР С•РЎРЏР Р…Р С‘Р Вµ Р С”Р В°РЎР‚РЎвЂљР С•РЎвЂЎР С”Р С‘ РЎвЂћР В°Р в„–Р В»Р В° Р Р† UI.
+// fileCardRuntime вЂ” РёР·РјРµРЅСЏРµРјРѕРµ СЃРѕСЃС‚РѕСЏРЅРёРµ РєР°СЂС‚РѕС‡РєРё С„Р°Р№Р»Р° РІ UI.
 type fileCardRuntime struct {
 	Downloading  bool
 	Progress     float64 // 0..1
@@ -57,10 +57,10 @@ type fileCardRuntime struct {
 	OpenWhenDone bool
 }
 
-// ---------- Р РЋРЎвЂљРЎР‚Р С•Р С”Р В° РЎРѓР С•Р С•Р В±РЎвЂ°Р ВµР Р…Р С‘РЎРЏ РЎвЂЎР В°РЎвЂљР В° ----------
+// ---------- РЎС‚СЂРѕРєР° СЃРѕРѕР±С‰РµРЅРёСЏ С‡Р°С‚Р° ----------
 
-// chatMessageRow РІР‚вЂќ РЎРѓРЎвЂљРЎР‚Р С•Р С”Р В° Р В»Р ВµР Р…РЎвЂљРЎвЂ№ РЎвЂЎР В°РЎвЂљР В°: Р Р†РЎР‚Р ВµР СРЎРЏ (15:04) Р С‘ Р В¶Р С‘РЎР‚Р Р…РЎвЂ№Р в„– Р Р…Р С‘Р С” Р С•РЎвЂљР С—РЎР‚Р В°Р Р†Р С‘РЎвЂљР ВµР В»РЎРЏ
-// Р Р† Р С—Р ВµРЎР‚Р Р†Р С•Р в„– РЎРѓРЎвЂљРЎР‚Р С•Р С”Р Вµ, Р С—Р ВµРЎР‚Р ВµР Р…Р С•РЎРѓР С‘Р СРЎвЂ№Р в„– РЎвЂљР ВµР С”РЎРѓРЎвЂљ РЎРѓР С•Р С•Р В±РЎвЂ°Р ВµР Р…Р С‘РЎРЏ Р С‘Р В»Р С‘ Р С”Р В°РЎР‚РЎвЂљР С•РЎвЂЎР С”Р В° РЎвЂћР В°Р в„–Р В»Р В° РІР‚вЂќ Р Р…Р С‘Р В¶Р Вµ.
+// chatMessageRow вЂ” СЃС‚СЂРѕРєР° Р»РµРЅС‚С‹ С‡Р°С‚Р°: РІСЂРµРјСЏ (15:04) Рё Р¶РёСЂРЅС‹Р№ РЅРёРє РѕС‚РїСЂР°РІРёС‚РµР»СЏ
+// РІ РїРµСЂРІРѕР№ СЃС‚СЂРѕРєРµ, РїРµСЂРµРЅРѕСЃРёРјС‹Р№ С‚РµРєСЃС‚ СЃРѕРѕР±С‰РµРЅРёСЏ РёР»Рё РєР°СЂС‚РѕС‡РєР° С„Р°Р№Р»Р° вЂ” РЅРёР¶Рµ.
 type chatMessageRow struct {
 	widget.BaseWidget
 
@@ -70,7 +70,7 @@ type chatMessageRow struct {
 	nickText *canvas.Text
 	text     *widget.Label
 
-	// Р С™Р В°РЎР‚РЎвЂљР С•РЎвЂЎР С”Р В° РЎвЂћР В°Р в„–Р В»Р В°/Р Р†Р С‘Р Т‘Р ВµР С•.
+	// РљР°СЂС‚РѕС‡РєР° С„Р°Р№Р»Р°/РІРёРґРµРѕ.
 	fileCard     *fyne.Container
 	fileIcon     *widget.Label
 	fileName     *widget.Label
@@ -81,7 +81,7 @@ type chatMessageRow struct {
 	fileWatchBtn *widget.Button
 	fileBtns     *fyne.Container
 
-	// Р вЂР В»Р С•Р С” РЎРѓР С•Р Р†Р СР ВµРЎРѓРЎвЂљР Р…Р С•Р С–Р С• Р С—РЎР‚Р С•РЎРѓР СР С•РЎвЂљРЎР‚Р В° (Watch Party) Р Р†Р Р…РЎС“РЎвЂљРЎР‚Р С‘ Р С”Р В°РЎР‚РЎвЂљР С•РЎвЂЎР С”Р С‘ Р Р†Р С‘Р Т‘Р ВµР С•.
+	// Р‘Р»РѕРє СЃРѕРІРјРµСЃС‚РЅРѕРіРѕ РїСЂРѕСЃРјРѕС‚СЂР° (Watch Party) РІРЅСѓС‚СЂРё РєР°СЂС‚РѕС‡РєРё РІРёРґРµРѕ.
 	wpBox       *fyne.Container
 	wpTitle     *widget.Label
 	wpMembers   *widget.Label
@@ -103,8 +103,8 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.text = widget.NewLabel("")
 	r.text.Wrapping = fyne.TextWrapWord
 
-	// Р С™Р С•Р СР С—Р В°Р С”РЎвЂљР Р…Р В°РЎРЏ РЎвЂљРЎвЂР СР Р…Р В°РЎРЏ Р С”Р В°РЎР‚РЎвЂљР С•РЎвЂЎР С”Р В° РЎвЂћР В°Р в„–Р В»Р В°.
-	r.fileIcon = widget.NewLabelWithStyle("СЂСџвЂњВ¦", fyne.TextAlignCenter, fyne.TextStyle{})
+	// РљРѕРјРїР°РєС‚РЅР°СЏ С‚С‘РјРЅР°СЏ РєР°СЂС‚РѕС‡РєР° С„Р°Р№Р»Р°.
+	r.fileIcon = widget.NewLabelWithStyle("рџ“¦", fyne.TextAlignCenter, fyne.TextStyle{})
 	r.fileIcon.SizeName = theme.SizeNameHeadingText
 
 	r.fileName = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -115,7 +115,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.fileMeta.Importance = widget.LowImportance
 	r.fileMeta.Truncation = fyne.TextTruncateEllipsis
 
-	r.fileStatus = widget.NewLabel("Р СњР Вµ РЎРѓР С”Р В°РЎвЂЎР В°Р Р…Р С•")
+	r.fileStatus = widget.NewLabel("РќРµ СЃРєР°С‡Р°РЅРѕ")
 	r.fileStatus.SizeName = theme.SizeNameCaptionText
 	r.fileStatus.Truncation = fyne.TextTruncateEllipsis
 
@@ -123,14 +123,14 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.fileProgress.Min = 0
 	r.fileProgress.Max = 1
 
-	r.fileDlBtn = widget.NewButton("РІВ¬вЂЎ Р РЋР С”Р В°РЎвЂЎР В°РЎвЂљРЎРЉ", func() {
+	r.fileDlBtn = widget.NewButton("в¬‡ РЎРєР°С‡Р°С‚СЊ", func() {
 		if r.app != nil {
 			r.app.onFileCardDownload(r.msg)
 		}
 	})
 	r.fileDlBtn.Importance = widget.MediumImportance
 
-	r.fileWatchBtn = widget.NewButton("РІвЂ“В¶ Р РЋР СР С•РЎвЂљРЎР‚Р ВµРЎвЂљРЎРЉ", func() {
+	r.fileWatchBtn = widget.NewButton("в–¶ РЎРјРѕС‚СЂРµС‚СЊ", func() {
 		if r.app != nil {
 			r.app.onFileCardWatch(r.msg)
 		}
@@ -139,16 +139,16 @@ func newChatMessageRow(app *App) *chatMessageRow {
 
 	r.fileBtns = container.NewGridWithColumns(2, r.fileDlBtn, r.fileWatchBtn)
 
-	// Р вЂР В»Р С•Р С” Watch Party (Р С—Р С•Р С”Р В°Р В·РЎвЂ№Р Р†Р В°Р ВµРЎвЂљРЎРѓРЎРЏ РЎвЂљР С•Р В»РЎРЉР С”Р С• Р Т‘Р В»РЎРЏ Р Р†Р С‘Р Т‘Р ВµР С•).
-	r.wpTitle = widget.NewLabelWithStyle("СЂСџРЊС— Р РЋР С•Р Р†Р СР ВµРЎРѓРЎвЂљР Р…РЎвЂ№Р в„– Р С—РЎР‚Р С•РЎРѓР СР С•РЎвЂљРЎР‚", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	// Р‘Р»РѕРє Watch Party (РїРѕРєР°Р·С‹РІР°РµС‚СЃСЏ С‚РѕР»СЊРєРѕ РґР»СЏ РІРёРґРµРѕ).
+	r.wpTitle = widget.NewLabelWithStyle("рџЌї РЎРѕРІРјРµСЃС‚РЅС‹Р№ РїСЂРѕСЃРјРѕС‚СЂ", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	r.wpTitle.SizeName = theme.SizeNameCaptionText
 
-	r.wpMembers = widget.NewLabel("Р СњР В°Р В¶Р СР С‘РЎвЂљР Вµ Р С”Р Р…Р С•Р С—Р С”РЎС“ Р Р…Р С‘Р В¶Р Вµ, РЎвЂЎРЎвЂљР С•Р В±РЎвЂ№ РЎРѓР СР С•РЎвЂљРЎР‚Р ВµРЎвЂљРЎРЉ РЎРѓР С‘Р Р…РЎвЂ¦РЎР‚Р С•Р Р…Р Р…Р С•")
+	r.wpMembers = widget.NewLabel("РќР°Р¶РјРёС‚Рµ РєРЅРѕРїРєСѓ РЅРёР¶Рµ, С‡С‚РѕР±С‹ СЃРјРѕС‚СЂРµС‚СЊ СЃРёРЅС…СЂРѕРЅРЅРѕ")
 	r.wpMembers.SizeName = theme.SizeNameCaptionText
 	r.wpMembers.Importance = widget.LowImportance
 	r.wpMembers.Truncation = fyne.TextTruncateEllipsis
 
-	r.wpActionBtn = widget.NewButton("СЂСџРЊС— Р РЋР С•Р В·Р Т‘Р В°РЎвЂљРЎРЉ Р С•Р В±РЎвЂ°Р С‘Р в„– Р С—РЎР‚Р С•РЎРѓР СР С•РЎвЂљРЎР‚", func() {
+	r.wpActionBtn = widget.NewButton("рџЌї РЎРѕР·РґР°С‚СЊ РѕР±С‰РёР№ РїСЂРѕСЃРјРѕС‚СЂ", func() {
 		if r.app == nil {
 			return
 		}
@@ -160,7 +160,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	})
 	r.wpActionBtn.Importance = widget.MediumImportance
 
-	r.wpPlayBtn = widget.NewButton("РІвЂ“В¶ Р РЋРЎвЂљР В°РЎР‚РЎвЂљ Р Т‘Р В»РЎРЏ Р Р†РЎРѓР ВµРЎвЂ¦", func() {
+	r.wpPlayBtn = widget.NewButton("в–¶ РЎС‚Р°СЂС‚ РґР»СЏ РІСЃРµС…", func() {
 		if r.app != nil {
 			r.app.onWatchPartyTogglePlay(r.msg)
 		}
@@ -186,7 +186,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	return r
 }
 
-// SetMessage Р В·Р В°Р С—Р С•Р В»Р Р…РЎРЏР ВµРЎвЂљ РЎРѓРЎвЂљРЎР‚Р С•Р С”РЎС“ Р Т‘Р В°Р Р…Р Р…РЎвЂ№Р СР С‘ РЎРѓР С•Р С•Р В±РЎвЂ°Р ВµР Р…Р С‘РЎРЏ.
+// SetMessage Р·Р°РїРѕР»РЅСЏРµС‚ СЃС‚СЂРѕРєСѓ РґР°РЅРЅС‹РјРё СЃРѕРѕР±С‰РµРЅРёСЏ.
 func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.msg = msg
 	r.timeText.Text = msg.Time.Format("15:04")
@@ -210,7 +210,7 @@ func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.Refresh()
 }
 
-// updateFileCard Р С•Р В±Р Р…Р С•Р Р†Р В»РЎРЏР ВµРЎвЂљ РЎРѓР С•Р Т‘Р ВµРЎР‚Р В¶Р С‘Р СР С•Р Вµ Р С”Р В°РЎР‚РЎвЂљР С•РЎвЂЎР С”Р С‘ РЎвЂћР В°Р в„–Р В»Р В° Р С‘ РЎРѓР ВµР С”РЎвЂ Р С‘Р С‘ Watch Party.
+// updateFileCard РѕР±РЅРѕРІР»СЏРµС‚ СЃРѕРґРµСЂР¶РёРјРѕРµ РєР°СЂС‚РѕС‡РєРё С„Р°Р№Р»Р° Рё СЃРµРєС†РёРё Watch Party.
 func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	var st fileCardRuntime
 	done := false
@@ -229,12 +229,12 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	st.Done = done
 
 	kind := msg.FileKind
-	icon := "СЂСџвЂњВ¦"
+	icon := "рџ“¦"
 	switch kind {
 	case "video":
-		icon = "СЂСџР‹В¬"
+		icon = "рџЋ¬"
 	case "image":
-		icon = "СЂСџвЂ“С"
+		icon = "рџ–ј"
 	}
 	r.fileIcon.SetText(icon)
 
@@ -253,9 +253,9 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 
 	metaText := formatFileSize(size)
 	if st.SeedsLoaded {
-		metaText += fmt.Sprintf("  Р’В·  РЎРѓР С‘Р Т‘Р С•Р Р†: %d", st.Seeds)
+		metaText += fmt.Sprintf("  В·  СЃРёРґРѕРІ: %d", st.Seeds)
 	} else {
-		metaText += "  Р’В·  РЎРѓР С‘Р Т‘Р С•Р Р†: РІР‚В¦"
+		metaText += "  В·  СЃРёРґРѕРІ: вЂ¦"
 	}
 	r.fileMeta.SetText(metaText)
 
@@ -269,21 +269,21 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		if progress > 1 {
 			progress = 1
 		}
-		r.fileStatus.SetText(fmt.Sprintf("Р РЋР С”Р В°РЎвЂЎР С‘Р Р†Р В°Р Р…Р С‘Р Вµ: %.0f%% (%.1f Р СљР вЂ/РЎРѓ)", progress*100, st.SpeedMBps))
+		r.fileStatus.SetText(fmt.Sprintf("РЎРєР°С‡РёРІР°РЅРёРµ: %.0f%% (%.1f РњР‘/СЃ)", progress*100, st.SpeedMBps))
 	case done:
 		progress = 1
-		r.fileStatus.SetText("Р вЂњР С•РЎвЂљР С•Р Р†Р С• (100%)")
+		r.fileStatus.SetText("Р“РѕС‚РѕРІРѕ (100%)")
 	case st.ErrMsg != "":
-		r.fileStatus.SetText("Р С›РЎв‚¬Р С‘Р В±Р С”Р В°: " + st.ErrMsg)
+		r.fileStatus.SetText("РћС€РёР±РєР°: " + st.ErrMsg)
 	default:
-		r.fileStatus.SetText("Р СњР Вµ РЎРѓР С”Р В°РЎвЂЎР В°Р Р…Р С•")
+		r.fileStatus.SetText("РќРµ СЃРєР°С‡Р°РЅРѕ")
 	}
 	r.fileProgress.SetValue(progress)
 
 	if done {
-		r.fileDlBtn.SetText("СЂСџвЂњвЂљ Р С›РЎвЂљР С”РЎР‚РЎвЂ№РЎвЂљРЎРЉ Р С—Р В°Р С—Р С”РЎС“")
+		r.fileDlBtn.SetText("рџ“‚ РћС‚РєСЂС‹С‚СЊ РїР°РїРєСѓ")
 	} else {
-		r.fileDlBtn.SetText("РІВ¬вЂЎ Р РЋР С”Р В°РЎвЂЎР В°РЎвЂљРЎРЉ")
+		r.fileDlBtn.SetText("в¬‡ РЎРєР°С‡Р°С‚СЊ")
 	}
 	if st.Downloading {
 		r.fileDlBtn.Disable()
@@ -294,10 +294,10 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	showWatch := kind == "video" || kind == "image"
 	if showWatch {
 		if st.Downloading {
-			r.fileWatchBtn.SetText("РІРЏС– Р вЂ”Р В°Р С–РЎР‚РЎС“Р В·Р С”Р В°РІР‚В¦")
+			r.fileWatchBtn.SetText("вЏі Р—Р°РіСЂСѓР·РєР°вЂ¦")
 			r.fileWatchBtn.Disable()
 		} else {
-			r.fileWatchBtn.SetText("РІвЂ“В¶ Р РЋР СР С•РЎвЂљРЎР‚Р ВµРЎвЂљРЎРЉ")
+			r.fileWatchBtn.SetText("в–¶ РЎРјРѕС‚СЂРµС‚СЊ")
 			r.fileWatchBtn.Enable()
 		}
 		r.fileWatchBtn.Show()
@@ -309,7 +309,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		r.fileBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
 	}
 
-	// Р РЋР ВµР С”РЎвЂ Р С‘РЎРЏ Watch Party РЎвЂљР С•Р В»РЎРЉР С”Р С• Р Т‘Р В»РЎРЏ Р Р†Р С‘Р Т‘Р ВµР С•РЎвЂћР В°Р в„–Р В»Р С•Р Р†.
+	// РЎРµРєС†РёСЏ Watch Party С‚РѕР»СЊРєРѕ РґР»СЏ РІРёРґРµРѕС„Р°Р№Р»РѕРІ.
 	if kind == "video" {
 		r.wpBox.Show()
 		wp, active := watchPartyState{}, false
@@ -317,49 +317,49 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			wp, active = r.app.getWatchPartySnapshot(msg.FileID)
 		}
 		if !active {
-			r.wpTitle.SetText("СЂСџРЊС— Р РЋР С•Р Р†Р СР ВµРЎРѓРЎвЂљР Р…РЎвЂ№Р в„– Р С—РЎР‚Р С•РЎРѓР СР С•РЎвЂљРЎР‚")
-			r.wpMembers.SetText("Р РЋР С‘Р Р…РЎвЂ¦РЎР‚Р С•Р Р…Р Р…РЎвЂ№Р в„– Р С”Р С‘Р Р…Р С•РЎвЂљР ВµР В°РЎвЂљРЎР‚ РЎвЂЎР ВµРЎР‚Р ВµР В· mpv РЎРѓ Р В°Р Р†РЎвЂљР С•-Р С—РЎР‚Р ВµР Т‘Р В·Р В°Р С–РЎР‚РЎС“Р В·Р С”Р С•Р в„–")
-			r.wpActionBtn.SetText("СЂСџРЊС— Р РЋР С•Р В·Р Т‘Р В°РЎвЂљРЎРЉ Р С•Р В±РЎвЂ°Р С‘Р в„– Р С—РЎР‚Р С•РЎРѓР СР С•РЎвЂљРЎР‚")
+			r.wpTitle.SetText("рџЌї РЎРѕРІРјРµСЃС‚РЅС‹Р№ РїСЂРѕСЃРјРѕС‚СЂ")
+			r.wpMembers.SetText("РЎРёРЅС…СЂРѕРЅРЅС‹Р№ РєРёРЅРѕС‚РµР°С‚СЂ С‡РµСЂРµР· mpv СЃ Р°РІС‚Рѕ-РїСЂРµРґР·Р°РіСЂСѓР·РєРѕР№")
+			r.wpActionBtn.SetText("рџЌї РЎРѕР·РґР°С‚СЊ РѕР±С‰РёР№ РїСЂРѕСЃРјРѕС‚СЂ")
 			r.wpActionBtn.Importance = widget.MediumImportance
 			r.wpActionBtn.Enable()
 			r.wpPlayBtn.Hide()
 			r.wpBtns.Layout = layout.NewGridLayoutWithColumns(1)
 			r.wpBtns.Objects = []fyne.CanvasObject{r.wpActionBtn}
 		} else {
-			stateText := "Р С—Р В°РЎС“Р В·Р В°"
+			stateText := "РїР°СѓР·Р°"
 			if wp.Playing {
-				stateText = "Р С‘Р Т‘РЎвЂРЎвЂљ Р С—Р С•Р С”Р В°Р В·"
+				stateText = "РёРґС‘С‚ РїРѕРєР°Р·"
 			}
 			host := wp.Host
 			if host == "" {
-				host = "РЎС“РЎвЂЎР В°РЎРѓРЎвЂљР Р…Р С‘Р С”"
+				host = "СѓС‡Р°СЃС‚РЅРёРє"
 			}
-			r.wpTitle.SetText(fmt.Sprintf("СЂСџРЊС— Р С›Р В±РЎвЂ°Р С‘Р в„– Р С—РЎР‚Р С•РЎРѓР СР С•РЎвЂљРЎР‚ (%s) Р’В· %s", host, stateText))
-			r.wpMembers.SetText("Р вЂ”РЎР‚Р С‘РЎвЂљР ВµР В»Р С‘: " + formatWatchPartyMembers(wp.Members))
+			r.wpTitle.SetText(fmt.Sprintf("рџЌї РћР±С‰РёР№ РїСЂРѕСЃРјРѕС‚СЂ (%s) В· %s", host, stateText))
+			r.wpMembers.SetText("Р—СЂРёС‚РµР»Рё: " + formatWatchPartyMembers(wp.Members))
 
 			if !wp.Joined {
-				r.wpActionBtn.SetText("РІС›вЂў Р СџРЎР‚Р С‘РЎРѓР С•Р ВµР Т‘Р С‘Р Р…Р С‘РЎвЂљРЎРЉРЎРѓРЎРЏ")
+				r.wpActionBtn.SetText("вћ• РџСЂРёСЃРѕРµРґРёРЅРёС‚СЊСЃСЏ")
 				r.wpActionBtn.Importance = widget.HighImportance
 				r.wpActionBtn.Enable()
 				r.wpPlayBtn.Hide()
 				r.wpBtns.Layout = layout.NewGridLayoutWithColumns(1)
 				r.wpBtns.Objects = []fyne.CanvasObject{r.wpActionBtn}
 			} else {
-				r.wpActionBtn.SetText("РІСљвЂњ Р вЂ™РЎвЂ№ Р Р† Р С—РЎР‚Р С•РЎРѓР СР С•РЎвЂљРЎР‚Р Вµ")
+				r.wpActionBtn.SetText("вњ“ Р’С‹ РІ РїСЂРѕСЃРјРѕС‚СЂРµ")
 				r.wpActionBtn.Importance = widget.LowImportance
 				r.wpActionBtn.Disable()
 
 				if wp.Playing {
-					r.wpPlayBtn.SetText("РІРЏС‘ Р СџР В°РЎС“Р В·Р В° Р Т‘Р В»РЎРЏ Р Р†РЎРѓР ВµРЎвЂ¦")
+					r.wpPlayBtn.SetText("вЏё РџР°СѓР·Р° РґР»СЏ РІСЃРµС…")
 					r.wpPlayBtn.Importance = widget.WarningImportance
 				} else {
-					r.wpPlayBtn.SetText("РІвЂ“В¶ Р РЋРЎвЂљР В°РЎР‚РЎвЂљ Р Т‘Р В»РЎРЏ Р Р†РЎРѓР ВµРЎвЂ¦")
+					r.wpPlayBtn.SetText("в–¶ РЎС‚Р°СЂС‚ РґР»СЏ РІСЃРµС…")
 					r.wpPlayBtn.Importance = widget.SuccessImportance
 				}
 				if done {
 					r.wpPlayBtn.Enable()
 				} else {
-					r.wpPlayBtn.SetText("РІРЏС– Р вЂ“Р Т‘РЎвЂР С 100%РІР‚В¦")
+					r.wpPlayBtn.SetText("вЏі Р–РґС‘Рј 100%вЂ¦")
 					r.wpPlayBtn.Disable()
 				}
 				r.wpPlayBtn.Show()
@@ -442,7 +442,7 @@ func (r *chatMessageRowRenderer) Objects() []fyne.CanvasObject {
 
 func (r *chatMessageRowRenderer) Destroy() {}
 
-// truncateRunes Р С•Р В±РЎР‚Р ВµР В·Р В°Р ВµРЎвЂљ РЎРѓРЎвЂљРЎР‚Р С•Р С”РЎС“ Р Т‘Р С• max РЎРѓР С‘Р СР Р†Р С•Р В»Р С•Р Р† (runes), Р Т‘Р С•Р В±Р В°Р Р†Р В»РЎРЏРЎРЏ Р СР Р…Р С•Р С–Р С•РЎвЂљР С•РЎвЂЎР С‘Р Вµ.
+// truncateRunes РѕР±СЂРµР·Р°РµС‚ СЃС‚СЂРѕРєСѓ РґРѕ max СЃРёРјРІРѕР»РѕРІ (runes), РґРѕР±Р°РІР»СЏСЏ РјРЅРѕРіРѕС‚РѕС‡РёРµ.
 func truncateRunes(s string, max int) string {
 	runes := []rune(s)
 	if len(runes) <= max {
@@ -451,19 +451,19 @@ func truncateRunes(s string, max int) string {
 	if max < 1 {
 		return ""
 	}
-	return string(runes[:max-1]) + "РІР‚В¦"
+	return string(runes[:max-1]) + "вЂ¦"
 }
 
-// formatFileSize РЎвЂћР С•РЎР‚Р СР В°РЎвЂљР С‘РЎР‚РЎС“Р ВµРЎвЂљ РЎР‚Р В°Р В·Р СР ВµРЎР‚ РЎвЂћР В°Р в„–Р В»Р В° Р Р† РЎС“Р Т‘Р С•Р В±Р С•РЎвЂЎР С‘РЎвЂљР В°Р ВµР СР С•Р С Р Р†Р С‘Р Т‘Р Вµ.
+// formatFileSize С„РѕСЂРјР°С‚РёСЂСѓРµС‚ СЂР°Р·РјРµСЂ С„Р°Р№Р»Р° РІ СѓРґРѕР±РѕС‡РёС‚Р°РµРјРѕРј РІРёРґРµ.
 func formatFileSize(size int64) string {
 	if size < 0 {
 		size = 0
 	}
 	const unit = 1024
 	if size < unit {
-		return fmt.Sprintf("%d Р вЂ", size)
+		return fmt.Sprintf("%d Р‘", size)
 	}
-	units := []string{"Р С™Р вЂ", "Р СљР вЂ", "Р вЂњР вЂ", "Р СћР вЂ"}
+	units := []string{"РљР‘", "РњР‘", "Р“Р‘", "РўР‘"}
 	value := float64(size)
 	idx := -1
 	for value >= unit && idx < len(units)-1 {
@@ -473,7 +473,7 @@ func formatFileSize(size int64) string {
 	return fmt.Sprintf("%.1f %s", value, units[idx])
 }
 
-// ---------- Р СћР ВµР СР В° Р С—Р С•Р В»РЎРЏ Р Р†Р Р†Р С•Р Т‘Р В° РЎвЂЎР В°РЎвЂљР В° ----------
+// ---------- РўРµРјР° РїРѕР»СЏ РІРІРѕРґР° С‡Р°С‚Р° ----------
 
 type chatInputTheme struct {
 	fyne.Theme
@@ -489,7 +489,7 @@ func (t *chatInputTheme) Color(name fyne.ThemeColorName, v fyne.ThemeVariant) co
 	return t.Theme.Color(name, v)
 }
 
-// ---------- Р В Р В°РЎРѓР С”Р В»Р В°Р Т‘Р С”Р В° Р В»Р ВµР Р…РЎвЂљРЎвЂ№ РЎвЂЎР В°РЎвЂљР В° ----------
+// ---------- Р Р°СЃРєР»Р°РґРєР° Р»РµРЅС‚С‹ С‡Р°С‚Р° ----------
 
 type chatFeedLayout struct {
 	onWidth func(float32)
@@ -514,7 +514,7 @@ func (l chatFeedLayout) MinSize([]fyne.CanvasObject) fyne.Size {
 	return fyne.NewSize(140, 120)
 }
 
-// ---------- Р СџР В°Р Р…Р ВµР В»РЎРЉ РЎвЂЎР В°РЎвЂљР В° ----------
+// ---------- РџР°РЅРµР»СЊ С‡Р°С‚Р° ----------
 
 func (a *App) buildChatPanel() fyne.CanvasObject {
 	if a.chatHistory == nil {
@@ -565,7 +565,7 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 		a.sendChatMessage()
 	}
 
-	a.chatSendBtn = widget.NewButton("РІС›В¤", func() {
+	a.chatSendBtn = widget.NewButton("вћ¤", func() {
 		a.sendChatMessage()
 	})
 	a.chatSendBtn.Importance = widget.HighImportance
@@ -587,12 +587,12 @@ func (a *App) updateChatHeader() {
 	if a.chatTitle == nil {
 		return
 	}
-	title := "# Р вЂ™ РЎРѓР ВµРЎвЂљР С‘ (Р С•Р В±РЎвЂ°Р С‘Р в„– РЎвЂЎР В°РЎвЂљ)"
+	title := "# Р’ СЃРµС‚Рё (РѕР±С‰РёР№ С‡Р°С‚)"
 	if a.chatChannelID != 0 {
 		if ch, ok := a.findChannel(a.chatChannelID); ok && ch.Name != "" {
 			title = "# " + ch.Name
 		} else {
-			title = fmt.Sprintf("# Р С™Р С•Р СР Р…Р В°РЎвЂљР В° %d", a.chatChannelID)
+			title = fmt.Sprintf("# РљРѕРјРЅР°С‚Р° %d", a.chatChannelID)
 		}
 	}
 	if a.chatTitle.Text != title {
@@ -701,7 +701,7 @@ func (a *App) refreshChatList(scrollBottom bool) {
 	}
 }
 
-// ---------- Р ВРЎРѓРЎвЂљР С•РЎР‚Р С‘РЎРЏ Р С‘ Р С•РЎвЂљР С—РЎР‚Р В°Р Р†Р С”Р В° ----------
+// ---------- РСЃС‚РѕСЂРёСЏ Рё РѕС‚РїСЂР°РІРєР° ----------
 
 func (a *App) appendChatMessage(msg ChatMessage) {
 	if a.chatHistory == nil {
@@ -746,7 +746,7 @@ func (a *App) chatSelfNick() string {
 	if n := strings.TrimSpace(a.cfg.Nickname); n != "" {
 		return n
 	}
-	return "Р вЂ™РЎвЂ№"
+	return "Р’С‹"
 }
 
 func (a *App) updateChatInputState() {
@@ -777,11 +777,11 @@ func (a *App) sendChatMessage() {
 		return
 	}
 	if err := a.mumble.SendChannelMessage(text); err != nil {
-		a.setStatusNote("Р С›РЎв‚¬Р С‘Р В±Р С”Р В° РЎвЂЎР В°РЎвЂљР В°: "+err.Error(), true)
+		a.setStatusNote("РћС€РёР±РєР° С‡Р°С‚Р°: "+err.Error(), true)
 		return
 	}
 	a.chatEntry.SetText("")
-	if strings.HasPrefix(a.statusNote, "Р С›РЎв‚¬Р С‘Р В±Р С”Р В° РЎвЂЎР В°РЎвЂљР В°:") {
+	if strings.HasPrefix(a.statusNote, "РћС€РёР±РєР° С‡Р°С‚Р°:") {
 		a.setStatusNote("", false)
 	}
 
@@ -807,7 +807,7 @@ func (a *App) sendChatMessage() {
 	}
 }
 
-// ---------- Р В¤Р В°Р в„–Р В»РЎвЂ№: РЎРѓР С•РЎРѓРЎвЂљР С•РЎРЏР Р…Р С‘Р Вµ Р С”Р В°РЎР‚РЎвЂљР С•РЎвЂЎР ВµР С”, P2P, Р С•РЎвЂљР С—РЎР‚Р В°Р Р†Р С”Р В° Р С‘ РЎРѓР С”Р В°РЎвЂЎР С‘Р Р†Р В°Р Р…Р С‘Р Вµ ----------
+// ---------- Р¤Р°Р№Р»С‹: СЃРѕСЃС‚РѕСЏРЅРёРµ РєР°СЂС‚РѕС‡РµРє, P2P, РѕС‚РїСЂР°РІРєР° Рё СЃРєР°С‡РёРІР°РЅРёРµ ----------
 
 func (a *App) syncP2PConfig() {
 	if a.p2p == nil {
@@ -922,7 +922,7 @@ func (a *App) refreshCurrentChatFileSeeds() {
 
 func (a *App) chooseAndUploadFile() {
 	if !a.connected {
-		a.setStatusNote("Р вЂќР В»РЎРЏ Р С•РЎвЂљР С—РЎР‚Р В°Р Р†Р С”Р С‘ РЎвЂћР В°Р в„–Р В»Р В° Р С—Р С•Р Т‘Р С”Р В»РЎР‹РЎвЂЎР С‘РЎвЂљР ВµРЎРѓРЎРЉ Р С” РЎРѓР ВµРЎР‚Р Р†Р ВµРЎР‚РЎС“", true)
+		a.setStatusNote("Р”Р»СЏ РѕС‚РїСЂР°РІРєРё С„Р°Р№Р»Р° РїРѕРґРєР»СЋС‡РёС‚РµСЃСЊ Рє СЃРµСЂРІРµСЂСѓ", true)
 		return
 	}
 	dialog.ShowFileOpen(func(rc fyne.URIReadCloser, err error) {
@@ -969,11 +969,11 @@ func (a *App) startFileUpload(localPath string) {
 		return
 	}
 	if info.IsDir() {
-		dialog.ShowInformation("Р В¤Р В°Р в„–Р В»", "Р СњР ВµР В»РЎРЉР В·РЎРЏ Р С•РЎвЂљР С—РЎР‚Р В°Р Р†Р С‘РЎвЂљРЎРЉ Р С—Р В°Р С—Р С”РЎС“ РІР‚вЂќ Р Р†РЎвЂ№Р В±Р ВµРЎР‚Р С‘РЎвЂљР Вµ РЎвЂћР В°Р в„–Р В».", a.win)
+		dialog.ShowInformation("Р¤Р°Р№Р»", "РќРµР»СЊР·СЏ РѕС‚РїСЂР°РІРёС‚СЊ РїР°РїРєСѓ вЂ” РІС‹Р±РµСЂРёС‚Рµ С„Р°Р№Р».", a.win)
 		return
 	}
 	name := filepath.Base(localPath)
-	a.setStatusNote(fmt.Sprintf("Р вЂ”Р В°Р С–РЎР‚РЎС“Р В·Р С”Р В° Р’В«%sР’В»: 0%%", name), false)
+	a.setStatusNote(fmt.Sprintf("Р—Р°РіСЂСѓР·РєР° В«%sВ»: 0%%", name), false)
 
 	go func() {
 		meta, uploadErr := a.p2p.UploadFile(context.Background(), localPath, func(sent, total int64) {
@@ -988,7 +988,7 @@ func (a *App) startFileUpload(localPath string) {
 				if a.closing.Load() {
 					return
 				}
-				a.setStatusNote(fmt.Sprintf("Р вЂ”Р В°Р С–РЎР‚РЎС“Р В·Р С”Р В° Р’В«%sР’В»: %.0f%%", name, pct), false)
+				a.setStatusNote(fmt.Sprintf("Р—Р°РіСЂСѓР·РєР° В«%sВ»: %.0f%%", name, pct), false)
 			})
 		})
 		if uploadErr != nil {
@@ -1000,7 +1000,7 @@ func (a *App) startFileUpload(localPath string) {
 					return
 				}
 				a.setStatusNote("", false)
-				dialog.ShowError(fmt.Errorf("Р СњР Вµ РЎС“Р Т‘Р В°Р В»Р С•РЎРѓРЎРЉ Р В·Р В°Р С–РЎР‚РЎС“Р В·Р С‘РЎвЂљРЎРЉ Р’В«%sР’В»: %w", name, uploadErr), a.win)
+				dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РіСЂСѓР·РёС‚СЊ В«%sВ»: %w", name, uploadErr), a.win)
 			})
 			return
 		}
@@ -1023,8 +1023,8 @@ func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
 	}
 	text := formatFileChatPayload(meta.ID, kind, meta.Size, meta.Name)
 	if err := a.mumble.SendChannelMessage(text); err != nil {
-		a.setStatusNote("Р С›РЎв‚¬Р С‘Р В±Р С”Р В° РЎвЂЎР В°РЎвЂљР В°: "+err.Error(), true)
-		dialog.ShowError(fmt.Errorf("Р В¤Р В°Р в„–Р В» Р В·Р В°Р С–РЎР‚РЎС“Р В¶Р ВµР Р…, Р Р…Р С• РЎРѓР С•Р С•Р В±РЎвЂ°Р ВµР Р…Р С‘Р Вµ Р Р…Р Вµ Р С•РЎвЂљР С—РЎР‚Р В°Р Р†Р В»Р ВµР Р…Р С•: %w", err), a.win)
+		a.setStatusNote("РћС€РёР±РєР° С‡Р°С‚Р°: "+err.Error(), true)
+		dialog.ShowError(fmt.Errorf("Р¤Р°Р№Р» Р·Р°РіСЂСѓР¶РµРЅ, РЅРѕ СЃРѕРѕР±С‰РµРЅРёРµ РЅРµ РѕС‚РїСЂР°РІР»РµРЅРѕ: %w", err), a.win)
 		return
 	}
 	a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
@@ -1158,7 +1158,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				})
 				a.refreshChatList(false)
 				go a.refreshFileSeeds(id)
-				dialog.ShowError(fmt.Errorf("Р СњР Вµ РЎС“Р Т‘Р В°Р В»Р С•РЎРѓРЎРЉ РЎРѓР С”Р В°РЎвЂЎР В°РЎвЂљРЎРЉ Р’В«%sР’В»: %w", msg.FileName, err), a.win)
+				dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ СЃРєР°С‡Р°С‚СЊ В«%sВ»: %w", msg.FileName, err), a.win)
 			})
 			return
 		}
@@ -1198,7 +1198,7 @@ func (a *App) openDownloadsFolder() {
 		return
 	}
 	if err := exec.Command("explorer.exe", a.p2p.Dir()).Start(); err != nil {
-		dialog.ShowError(fmt.Errorf("Р СњР Вµ РЎС“Р Т‘Р В°Р В»Р С•РЎРѓРЎРЉ Р С•РЎвЂљР С”РЎР‚РЎвЂ№РЎвЂљРЎРЉ Р С—Р В°Р С—Р С”РЎС“: %w", err), a.win)
+		dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ РїР°РїРєСѓ: %w", err), a.win)
 	}
 }
 
@@ -1216,14 +1216,14 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 		path = a.p2p.LocalPath(*st.Meta)
 	}
 	if _, err := os.Stat(path); err != nil {
-		dialog.ShowError(fmt.Errorf("Р В¤Р В°Р в„–Р В» Р Р…Р Вµ Р Р…Р В°Р в„–Р Т‘Р ВµР Р…: %s", path), a.win)
+		dialog.ShowError(fmt.Errorf("Р¤Р°Р№Р» РЅРµ РЅР°Р№РґРµРЅ: %s", path), a.win)
 		return
 	}
 
 	if msg.FileKind == "image" {
 		cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
 		if err := cmd.Start(); err != nil {
-			dialog.ShowError(fmt.Errorf("Р СњР Вµ РЎС“Р Т‘Р В°Р В»Р С•РЎРѓРЎРЉ Р С•РЎвЂљР С”РЎР‚РЎвЂ№РЎвЂљРЎРЉ Р С‘Р В·Р С•Р В±РЎР‚Р В°Р В¶Р ВµР Р…Р С‘Р Вµ: %w", err), a.win)
+			dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ РѕС‚РєСЂС‹С‚СЊ РёР·РѕР±СЂР°Р¶РµРЅРёРµ: %w", err), a.win)
 			return
 		}
 		go func() { _ = cmd.Wait() }()
@@ -1239,11 +1239,11 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 		"--force-window=yes",
 		"--keep-open=yes",
 		"--osc=yes",
-		"--title=Р’РёРґРµРѕ: "+filepath.Base(path),
+		"--title=Видео: "+filepath.Base(path),
 		path,
 	)
 	if err := cmd.Start(); err != nil {
-		dialog.ShowError(fmt.Errorf("РќРµ СѓРґР°Р»РѕСЃСЊ Р·Р°РїСѓСЃС‚РёС‚СЊ mpv: %w", err), a.win)
+		dialog.ShowError(fmt.Errorf("Не удалось запустить mpv: %w", err), a.win)
 		return
 	}
 	go func() { _ = cmd.Wait() }()
