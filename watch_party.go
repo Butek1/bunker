@@ -742,6 +742,6 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 	if a.wpPlayer != nil && a.wpPlayer.fileID == msg.FileID {
 		a.stopWatchPartyPlayer()
 	}
-	a.sendWatchPartySignal(msg.ChannelID, msg.FileID, "leave", 0, 0)
+	go func() { _ = a.mumble.SendWatchPartyEvent(msg.ChannelID, msg.FileID, "leave", 0, 0) }()
 	a.refreshChatList(false)
 }
