@@ -23,12 +23,15 @@ func (a *App) buildUI() {
 	a.win.CenterOnScreen()
 
 	rail := container.New(fixedWidthLayout{railWidth}, a.buildServerRail())
-	sidebar := container.New(fixedWidthLayout{sidebarWidth}, a.buildSidebar())
+	sidebar := a.buildSidebar()
 	workspace := a.buildWorkspace()
 
-	// Зоны слева направо: (A) панель серверов, (B) каналы и профиль, (C) рабочая область.
-	right := container.NewBorder(nil, nil, sidebar, nil, workspace)
-	root := container.NewBorder(nil, nil, rail, nil, right)
+	// HSplit позволяет мышкой менять ширину колонки с каналами и участниками.
+	split := container.NewHSplit(sidebar, workspace)
+	split.SetOffset(0.24) // Начальная пропорция (~260px при ширине окна 1100px)
+
+	// Зоны слева направо: (A) фиксированная панель серверов, (B+C) растягиваемые каналы и рабочая область.
+	root := container.NewBorder(nil, nil, rail, nil, split)
 	a.win.SetContent(root)
 
 	a.updateServerUI()

@@ -496,10 +496,11 @@ func (a *App) setUserStatus(status string) {
 }
 
 // showStatusMenu открывает меню выбора пользовательского статуса.
+
 func (a *App) showStatusMenu(pos fyne.Position) {
 	menu := fyne.NewMenu("",
-		fyne.NewMenuItem("🟢 В сети", func() { a.setUserStatus(UserStatusOnline) }),
-		fyne.NewMenuItem("🟡 Отошёл", func() { a.setUserStatus(UserStatusAFK) }),
+		fyne.NewMenuItem("● В сети", func() { a.setUserStatus(UserStatusOnline) }),
+		fyne.NewMenuItem("◐ Отошёл", func() { a.setUserStatus(UserStatusAFK) }),
 		fyne.NewMenuItem("⛔ Не беспокоить", func() { a.setUserStatus(UserStatusDND) }),
 	)
 	pop := widget.NewPopUpMenu(menu, a.win.Canvas())
