@@ -916,19 +916,30 @@ func (a *App) refreshFileSeeds(id string) {
 				m := meta
 				s.Meta = &m
 			})
-			if !a.getFileCard(id).ThumbTried {
+			stCard := a.getFileCard(id)
+			if stCard.ThumbRes == nil && !stCard.ThumbTried {
 				a.updateFileCard(id, func(s *fileCardRuntime) { s.ThumbTried = true })
 				go func(fid string) {
-					if data, err := a.p2p.FetchThumb(fid); err == nil && len(data) > 0 && !a.closing.Load() {
-						res := fyne.NewStaticResource(fid+"_thumb.jpg", data)
-						fyne.Do(func() {
-							if a.closing.Load() {
-								return
-							}
-							a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbRes = res })
-							a.refreshChatList(false)
-						})
+					for attempt := 0; attempt < 5; attempt++ {
+						if a.closing.Load() {
+							return
+						}
+						if attempt > 0 {
+							time.Sleep(700 * time.Millisecond)
+						}
+						if data, err := a.p2p.FetchThumb(fid); err == nil && len(data) > 0 {
+							res := fyne.NewStaticResource(fid+"_thumb.jpg", data)
+							fyne.Do(func() {
+								if a.closing.Load() {
+									return
+								}
+								a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbRes = res })
+								a.refreshChatList(false)
+							})
+							return
+						}
 					}
+					a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbTried = false })
 				}(id)
 			}
 			a.refreshChatList(false)
