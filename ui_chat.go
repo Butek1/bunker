@@ -1544,11 +1544,22 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 
 	if msg.FileKind == "image" {
 		cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
+		a.stopAllVideoPlayers("")
 		if err := cmd.Start(); err != nil {
 			dialog.ShowError(fmt.Errorf("Не удалось открыть изображение: %w", err), a.win)
 			return
 		}
-		go func() { _ = cmd.Wait() }()
+		a.wpMu.Lock()
+		a.soloMPVCmd = cmd
+		a.wpMu.Unlock()
+		go func(proc *exec.Cmd) {
+			_ = proc.Wait()
+			a.wpMu.Lock()
+			if a.soloMPVCmd == proc {
+				a.soloMPVCmd = nil
+			}
+			a.wpMu.Unlock()
+		}(cmd)
 		return
 	}
 
@@ -1564,9 +1575,20 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 		"--title=Видео: "+filepath.Base(path),
 		path,
 	)
+	a.stopAllVideoPlayers("")
 	if err := cmd.Start(); err != nil {
 		dialog.ShowError(fmt.Errorf("Не удалось запустить mpv: %w", err), a.win)
 		return
 	}
-	go func() { _ = cmd.Wait() }()
+	a.wpMu.Lock()
+	a.soloMPVCmd = cmd
+	a.wpMu.Unlock()
+	go func(proc *exec.Cmd) {
+		_ = proc.Wait()
+		a.wpMu.Lock()
+		if a.soloMPVCmd == proc {
+			a.soloMPVCmd = nil
+		}
+		a.wpMu.Unlock()
+	}(cmd)
 }
