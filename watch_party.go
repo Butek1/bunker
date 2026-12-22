@@ -727,13 +727,12 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 	a.wpMu.Lock()
 	if a.wpSessions != nil {
 		if st := a.wpSessions[msg.FileID]; st != nil {
-			if st.Host == nick {
+			if st.Host == "" || st.Host == nick || len(st.Members) <= 1 {
 				delete(a.wpSessions, msg.FileID)
 			} else {
 				st.Joined = false
-				if st.Members != nil {
-					delete(st.Members, nick)
-				}
+				st.Active = false
+				delete(st.Members, nick)
 			}
 		}
 	}

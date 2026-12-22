@@ -417,7 +417,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 		if r.app == nil {
 			return
 		}
-		if st, ok := r.app.getWatchPartySnapshot(r.msg.FileID); ok && st.Active {
+		if st, ok := r.app.getWatchPartySnapshot(r.msg.FileID); ok && (st.Active || st.Joined || st.Host != "") {
 			if !st.Joined {
 				r.app.onWatchPartyJoin(r.msg)
 			} else {
