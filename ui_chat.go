@@ -16,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -38,7 +39,7 @@ const (
 	chatRowLineGap   float32 = 2
 	chatRowMinHeight float32 = 34
 	chatFileCardH    float32 = 160
-	chatVideoCardH   float32 = 215
+	chatVideoCardH   float32 = 280
 	chatTimeTextSize float32 = 12
 	chatNickTextSize float32 = 14
 	chatNickGap      float32 = 8
@@ -61,7 +62,7 @@ type fileCardRuntime struct {
 
 // ---------- Строка сообщения чата ----------
 
-// thinProgressBar — тонкая полоса загрузки (высота 3px) в самом низу карточки.
+// thinProgressBar — тонкая полоса загрузки (высота 5px) в самом низу карточки.
 type thinProgressBar struct {
 	widget.BaseWidget
 	value float64
@@ -119,13 +120,159 @@ func (r *thinProgressRenderer) Refresh() {
 func (r *thinProgressRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *thinProgressRenderer) Destroy()                     {}
 
+// delayedTooltipIconBtn — компактная кнопка-иконка, показывающая всплывающую подсказку
+// при удержании курсора мыши в течение 2 секунд.
+type delayedTooltipIconBtn struct {
+	widget.BaseWidget
+	app      *App
+	iconText string
+	tooltip  string
+	disabled bool
+	hovered  bool
+	onTap    func()
+
+	bg    *canvas.Rectangle
+	label *canvas.Text
+	timer *time.Timer
+	popup *widget.PopUp
+}
+
+func newDelayedTooltipIconBtn(app *App, iconText, tooltip string, onTap func()) *delayedTooltipIconBtn {
+	b := &delayedTooltipIconBtn{
+		app:      app,
+		iconText: iconText,
+		tooltip:  tooltip,
+		onTap:    onTap,
+		bg:       canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x1F, B: 0x24, A: 0xCC}),
+		label:    canvas.NewText(iconText, discordText),
+	}
+	b.bg.CornerRadius = 6
+	b.bg.StrokeColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x33}
+	b.bg.StrokeWidth = 1
+	b.label.TextSize = 15
+	b.label.Alignment = fyne.TextAlignCenter
+	b.ExtendBaseWidget(b)
+	return b
+}
+
+func (b *delayedTooltipIconBtn) SetIconAndTip(iconText, tooltip string) {
+	b.iconText = iconText
+	b.tooltip = tooltip
+	b.label.Text = iconText
+	b.label.Refresh()
+}
+
+func (b *delayedTooltipIconBtn) SetDisabled(dis bool) {
+	b.disabled = dis
+	if dis {
+		b.label.Color = discordMutedText
+		b.bg.FillColor = color.NRGBA{R: 0x1A, G: 0x1B, B: 0x1E, A: 0x88}
+	} else {
+		b.label.Color = discordText
+		if b.hovered {
+			b.bg.FillColor = color.NRGBA{R: 0x35, G: 0x37, B: 0x3E, A: 0xEE}
+		} else {
+			b.bg.FillColor = color.NRGBA{R: 0x1E, G: 0x1F, B: 0x24, A: 0xCC}
+		}
+	}
+	b.label.Refresh()
+	b.bg.Refresh()
+}
+
+func (b *delayedTooltipIconBtn) hideTooltip() {
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
+	if b.popup != nil {
+		b.popup.Hide()
+		b.popup = nil
+	}
+}
+
+func (b *delayedTooltipIconBtn) MouseIn(*desktop.MouseEvent) {
+	b.hovered = true
+	if !b.disabled {
+		b.bg.FillColor = color.NRGBA{R: 0x35, G: 0x37, B: 0x3E, A: 0xEE}
+		b.bg.Refresh()
+	}
+	b.hideTooltip()
+	if b.tooltip != "" && b.app != nil && b.app.win != nil {
+		b.timer = time.AfterFunc(2*time.Second, func() {
+			fyne.Do(func() {
+				if !b.hovered || b.app == nil || b.app.win == nil || b.app.closing.Load() {
+					return
+				}
+				b.hideTooltip()
+				txt := canvas.NewText(b.tooltip, discordText)
+				txt.TextSize = 12
+				boxBg := canvas.NewRectangle(color.NRGBA{R: 0x11, G: 0x12, B: 0x14, A: 0xF2})
+				boxBg.CornerRadius = 5
+				boxBg.StrokeColor = discordCardBorder
+				boxBg.StrokeWidth = 1
+				content := container.NewStack(boxBg, container.NewPadded(txt))
+				b.popup = widget.NewPopUp(content, b.app.win.Canvas())
+				pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(b)
+				pos.Y -= b.popup.MinSize().Height + 4
+				if pos.Y < 4 {
+					pos.Y = 4
+				}
+				b.popup.ShowAtPosition(pos)
+			})
+		})
+	}
+}
+
+func (b *delayedTooltipIconBtn) MouseMoved(*desktop.MouseEvent) {}
+
+func (b *delayedTooltipIconBtn) MouseOut() {
+	b.hovered = false
+	b.hideTooltip()
+	b.SetDisabled(b.disabled)
+}
+
+func (b *delayedTooltipIconBtn) Tapped(*fyne.PointEvent) {
+	b.hideTooltip()
+	if !b.disabled && b.onTap != nil {
+		b.onTap()
+	}
+}
+
+func (b *delayedTooltipIconBtn) CreateRenderer() fyne.WidgetRenderer {
+	return &delayedTipBtnRenderer{b: b, objs: []fyne.CanvasObject{b.bg, b.label}}
+}
+
+type delayedTipBtnRenderer struct {
+	b    *delayedTooltipIconBtn
+	objs []fyne.CanvasObject
+}
+
+func (r *delayedTipBtnRenderer) Layout(sz fyne.Size) {
+	r.b.bg.Resize(sz)
+	r.b.bg.Move(fyne.NewPos(0, 0))
+	ts := r.b.label.MinSize()
+	r.b.label.Resize(ts)
+	r.b.label.Move(fyne.NewPos((sz.Width-ts.Width)/2, (sz.Height-ts.Height)/2))
+}
+
+func (r *delayedTipBtnRenderer) MinSize() fyne.Size {
+	return fyne.NewSize(34, 32)
+}
+
+func (r *delayedTipBtnRenderer) Refresh() {
+	r.b.bg.Refresh()
+	r.b.label.Refresh()
+}
+
+func (r *delayedTipBtnRenderer) Objects() []fyne.CanvasObject { return r.objs }
+func (r *delayedTipBtnRenderer) Destroy()                     { r.b.hideTooltip() }
+
 // overlayPlayBtn — полупрозрачная кнопка Play по центру фонового превью видео.
 type overlayPlayBtn struct {
 	widget.BaseWidget
-	onTap   func()
-	hovered bool
-	bg      *canvas.Rectangle
-	icon    *canvas.Text
+	onTap func()
+	bg    *canvas.Rectangle
+	icon  *canvas.Text
 }
 
 func newOverlayPlayBtn(onTap func()) *overlayPlayBtn {
@@ -134,10 +281,10 @@ func newOverlayPlayBtn(onTap func()) *overlayPlayBtn {
 		bg:    canvas.NewRectangle(color.NRGBA{R: 0x11, G: 0x12, B: 0x14, A: 0xA8}),
 		icon:  canvas.NewText("▶", color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xE6}),
 	}
-	p.bg.CornerRadius = 24
+	p.bg.CornerRadius = 26
 	p.bg.StrokeColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x55}
 	p.bg.StrokeWidth = 1.5
-	p.icon.TextSize = 20
+	p.icon.TextSize = 22
 	p.icon.Alignment = fyne.TextAlignCenter
 	p.ExtendBaseWidget(p)
 	return p
@@ -172,7 +319,7 @@ func (r *overlayPlayRenderer) Layout(sz fyne.Size) {
 }
 
 func (r *overlayPlayRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(48, 48)
+	return fyne.NewSize(52, 52)
 }
 
 func (r *overlayPlayRenderer) Refresh() {
@@ -204,9 +351,9 @@ type chatMessageRow struct {
 	centerPlayBtn *overlayPlayBtn
 	centerBox     *fyne.Container
 	thinBar       *thinProgressBar
-	wpActionBtn   *widget.Button
-	fileDlBtn     *widget.Button
-	fileWatchBtn  *widget.Button
+	wpActionBtn   *delayedTooltipIconBtn
+	fileDlBtn     *delayedTooltipIconBtn
+	fileWatchBtn  *delayedTooltipIconBtn
 	bottomBtns    *fyne.Container
 }
 
@@ -256,7 +403,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	})
 	r.centerBox = container.NewCenter(r.centerPlayBtn)
 
-	r.wpActionBtn = widget.NewButton("🍿 Создать общий просмотр", func() {
+	r.wpActionBtn = newDelayedTooltipIconBtn(app, "🍿", "Создать общий просмотр", func() {
 		if r.app == nil {
 			return
 		}
@@ -270,21 +417,18 @@ func newChatMessageRow(app *App) *chatMessageRow {
 			r.app.onWatchPartyCreate(r.msg)
 		}
 	})
-	r.wpActionBtn.Importance = widget.MediumImportance
 
-	r.fileDlBtn = widget.NewButton("📂 Открыть папку", func() {
+	r.fileDlBtn = newDelayedTooltipIconBtn(app, "📂", "Открыть папку", func() {
 		if r.app != nil {
 			r.app.onFileCardDownload(r.msg)
 		}
 	})
-	r.fileDlBtn.Importance = widget.LowImportance
 
-	r.fileWatchBtn = widget.NewButton("▶ Смотреть", func() {
+	r.fileWatchBtn = newDelayedTooltipIconBtn(app, "▶", "Смотреть", func() {
 		if r.app != nil {
 			r.app.onFileCardWatch(r.msg)
 		}
 	})
-	r.fileWatchBtn.Importance = widget.HighImportance
 
 	r.bottomBtns = container.NewHBox(r.wpActionBtn, r.fileDlBtn)
 	r.thinBar = newThinProgressBar()
@@ -362,7 +506,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		img := canvas.NewImageFromResource(st.ThumbRes)
 		img.FillMode = canvas.ImageFillCover
 		r.fileBgLayer.Objects = []fyne.CanvasObject{img}
-		r.fileShade.FillColor = color.NRGBA{R: 0x10, G: 0x11, B: 0x14, A: 0x99}
+		r.fileShade.FillColor = color.NRGBA{R: 0x10, G: 0x11, B: 0x14, A: 0x8F}
 	} else {
 		r.fileBgLayer.Objects = nil
 		r.fileShade.FillColor = color.NRGBA{R: 0x1E, G: 0x1F, B: 0x23, A: 0x40}
@@ -413,15 +557,11 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	r.thinBar.SetValue(progress)
 
 	if done {
-		r.fileDlBtn.SetText("📂 Открыть папку")
+		r.fileDlBtn.SetIconAndTip("📂", "Открыть папку")
 	} else {
-		r.fileDlBtn.SetText("⬇ Скачать")
+		r.fileDlBtn.SetIconAndTip("⬇", "Скачать")
 	}
-	if st.Downloading {
-		r.fileDlBtn.Disable()
-	} else {
-		r.fileDlBtn.Enable()
-	}
+	r.fileDlBtn.SetDisabled(st.Downloading)
 
 	if kind == "video" {
 		r.centerBox.Show()
@@ -432,53 +572,43 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		}
 		if !active {
 			r.wpMembers.SetText("Совместный просмотр: не запущен")
-			r.wpActionBtn.SetText("🍿 Создать общий просмотр")
-			r.wpActionBtn.Importance = widget.MediumImportance
-			r.wpActionBtn.Enable()
+			r.wpActionBtn.SetIconAndTip("🍿", "Создать общий просмотр")
+			r.wpActionBtn.SetDisabled(false)
 			r.centerPlayBtn.SetLabel("▶")
 		} else {
 			r.wpMembers.SetText("Зрители: " + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
-				r.wpActionBtn.SetText("➕ Присоединиться")
-				r.wpActionBtn.Importance = widget.HighImportance
-				r.wpActionBtn.Enable()
+				r.wpActionBtn.SetIconAndTip("➕", "Присоединиться к просмотру")
+				r.wpActionBtn.SetDisabled(false)
 				r.centerPlayBtn.SetLabel("▶")
 			} else {
 				if wp.Playing {
-					r.wpActionBtn.SetText("⏸ Пауза для всех")
-					r.wpActionBtn.Importance = widget.WarningImportance
+					r.wpActionBtn.SetIconAndTip("⏸", "Пауза для всех")
 					r.centerPlayBtn.SetLabel("⏸")
 				} else {
-					r.wpActionBtn.SetText("▶ Старт для всех")
-					r.wpActionBtn.Importance = widget.SuccessImportance
+					r.wpActionBtn.SetIconAndTip("▶", "Старт для всех")
 					r.centerPlayBtn.SetLabel("▶")
 				}
 				if done {
-					r.wpActionBtn.Enable()
+					r.wpActionBtn.SetDisabled(false)
 				} else {
-					r.wpActionBtn.SetText("⏳ Ждём 100%...")
-					r.wpActionBtn.Disable()
+					r.wpActionBtn.SetIconAndTip("⏳", "Ждём 100% загрузки...")
+					r.wpActionBtn.SetDisabled(true)
 				}
 			}
 		}
-		r.wpActionBtn.Refresh()
-		r.bottomBtns.Layout = layout.NewHBoxLayout()
 		r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 	} else {
 		r.centerBox.Hide()
 		r.wpMembers.Hide()
 		if kind == "image" {
-			r.bottomBtns.Layout = layout.NewHBoxLayout()
 			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileWatchBtn, r.fileDlBtn}
 		} else {
-			r.bottomBtns.Layout = layout.NewHBoxLayout()
 			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
 		}
 	}
 
 	r.bottomBtns.Refresh()
-	r.fileDlBtn.Refresh()
-	r.fileWatchBtn.Refresh()
 }
 func (r *chatMessageRow) CreateRenderer() fyne.WidgetRenderer {
 	return &chatMessageRowRenderer{
