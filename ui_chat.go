@@ -240,13 +240,14 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	}
 	r.fileIcon.SetText(icon)
 	if kind == "video" && st.ThumbRes != nil {
-		r.fileThumb.Resource = st.ThumbRes
-		r.fileThumb.Show()
-		r.fileIcon.Hide()
-		r.fileThumb.Refresh()
+		img := canvas.NewImageFromResource(st.ThumbRes)
+		img.FillMode = canvas.ImageFillContain
+		img.SetMinSize(fyne.NewSize(116, 66))
+		r.fileLead.Objects = []fyne.CanvasObject{img}
+		r.fileLead.Refresh()
 	} else {
-		r.fileThumb.Hide()
-		r.fileIcon.Show()
+		r.fileLead.Objects = []fyne.CanvasObject{container.NewCenter(r.fileIcon)}
+		r.fileLead.Refresh()
 	}
 
 	name := msg.FileName
