@@ -250,8 +250,13 @@ func (c *MPVController) sendRaw(jsonLine string) {
 // временно подавляя обратную отправку (suppressUntil), чтобы избежать эха.
 func (c *MPVController) ApplyRemoteCommand(action string, position float64) {
 	c.mu.Lock()
-	c.suppressUntil = time.Now().Add(1200 * time.Millisecond)
-	if position >= 0 {
+	c.suppressUntil = time.Now().Add(900 * time.Millisecond)
+	diff := position - c.lastPos
+	if diff < 0 {
+		diff = -diff
+	}
+	needSeek := position >= 0 && (action == "seek" || diff > 1.5)
+	if needSeek {
 		c.lastPos = position
 	}
 	switch action {
@@ -262,7 +267,7 @@ func (c *MPVController) ApplyRemoteCommand(action string, position float64) {
 	}
 	c.mu.Unlock()
 
-	if position >= 0 {
+	if needSeek {
 		c.sendRaw(fmt.Sprintf(`{"command":["seek",%.3f,"absolute"]}`, position))
 	}
 	switch action {
@@ -420,6 +425,7 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 		Progress: pct,
 		Ready:    pct >= 100,
 	}
+	othersCount := len(st.Members)
 	playing := st.Playing
 	pos := st.Position
 	if playing && !st.UpdatedAt.IsZero() {
@@ -434,8 +440,8 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 
 	if pct < 100 {
 		a.startFileDownload(msg, false)
-	} else if playing {
-		a.ensureWatchPartyMPV(msg, false, pos)
+	} else if playing || othersCount > 1 {
+		a.ensureWatchPartyMPV(msg, !playing, pos)
 	}
 	a.refreshChatList(false)
 }
@@ -511,6 +517,7 @@ func (a *App) reportWatchPartyProgress(fileID string, pct int) {
 		st.LastReported = pct
 	}
 	chID := st.ChannelID
+	othersCount := len(st.Members)
 	playing := st.Playing
 	pos := st.Position
 	if playing && !st.UpdatedAt.IsZero() {
@@ -592,6 +599,7 @@ func (a *App) handleWatchPartyEvent(ev WatchPartyEvent) {
 	}
 
 	joined := st.Joined
+	othersCount := len(st.Members)
 	playing := st.Playing
 	pos := st.Position
 	updatedAt := st.UpdatedAt
@@ -735,11 +743,14 @@ func (a *App) onLocalMPVAction(fileID, action string, pos float64) {
 	case "play":
 		st.Playing = true
 		st.Position = pos
+		st.UpdatedAt = time.Now()
 	case "pause":
 		st.Playing = false
 		st.Position = pos
+		st.UpdatedAt = time.Now()
 	case "seek":
 		st.Position = pos
+		st.UpdatedAt = time.Now()
 	}
 	chID := st.ChannelID
 	a.wpMu.Unlock()
