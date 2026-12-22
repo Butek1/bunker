@@ -1110,7 +1110,7 @@ func (p *P2PManager) downloadChunkURL(ctx context.Context, rawURL, token string,
 // GenerateAndUploadThumb вырезает кадр на 1-й секунде видео через ffmpeg и загружает на сервер.
 func (p *P2PManager) GenerateAndUploadThumb(ctx context.Context, id, videoPath string) {
 	base, token := p.apiBase()
-	if base == "" || !validServerID(id) {
+	if base == "" || id == "" || strings.ContainsAny(id, "/\\.") {
 		return
 	}
 	ffmpegPath, err := getBinaryPath("ffmpeg.exe")

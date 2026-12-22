@@ -1098,8 +1098,8 @@ func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
 		m := *meta
 		s.Meta = &m
 	})
-	if !a.getFileCard(id).ThumbTried {
-		a.updateFileCard(id, func(s *fileCardRuntime) { s.ThumbTried = true })
+	if !a.getFileCard(meta.ID).ThumbTried {
+		a.updateFileCard(meta.ID, func(s *fileCardRuntime) { s.ThumbTried = true })
 		go func(fid string) {
 			if data, err := a.p2p.FetchThumb(fid); err == nil && len(data) > 0 && !a.closing.Load() {
 				res := fyne.NewStaticResource(fid+"_thumb.jpg", data)
@@ -1111,7 +1111,7 @@ func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
 					a.refreshChatList(false)
 				})
 			}
-		}(id)
+		}(meta.ID)
 	}
 	_, chID, _, _ := a.mumble.SelfInfo()
 	msg := ChatMessage{
@@ -1209,7 +1209,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				if a.closing.Load() {
 					return
 				}
-				a.updateFileCard(id, func(s *fileCardRuntime) {
+				a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
 					s.Downloading = true
 					s.Progress = progress
 					s.SpeedMBps = speed
@@ -1227,7 +1227,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				if a.closing.Load() {
 					return
 				}
-				a.updateFileCard(id, func(s *fileCardRuntime) {
+				a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
 					s.Downloading = false
 					s.ErrMsg = err.Error()
 					s.OpenWhenDone = false
@@ -1246,7 +1246,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				return
 			}
 			shouldOpen := false
-			a.updateFileCard(id, func(s *fileCardRuntime) {
+			a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
 				s.Downloading = false
 				s.Progress = 1
 				s.SpeedMBps = 0
