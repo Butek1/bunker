@@ -429,7 +429,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 			if !st.Joined {
 				r.app.onWatchPartyJoin(r.msg)
 			} else {
-				r.app.onWatchPartyTogglePlay(r.msg)
+				r.app.onWatchPartyLeave(r.msg)
 			}
 		} else {
 			r.app.onWatchPartyCreate(r.msg)
