@@ -82,10 +82,13 @@ type App struct {
 	chatWidth     float32
 	chatLastWidth float32
 
-	// Зона файлов: P2P-менеджер и состояния карточек в чате.
-	p2p       *P2PManager
-	fileMu    sync.Mutex
-	fileCards map[string]*fileCardRuntime
+	// Зона файлов и Watch Party: P2P-менеджер, состояния карточек и плеер mpv.
+	p2p        *P2PManager
+	fileMu     sync.Mutex
+	fileCards  map[string]*fileCardRuntime
+	wpMu       sync.Mutex
+	wpSessions map[string]*watchPartyState
+	wpPlayer   *mpvPartyPlayer
 
 	// Зона C: рабочая область.
 	selTitle          *widget.Label
@@ -174,6 +177,7 @@ func main() {
 		roster:         emptyRoster(),
 		chatHistory:    make(map[uint32][]ChatMessage),
 		fileCards:      make(map[string]*fileCardRuntime),
+		wpSessions:     make(map[string]*watchPartyState),
 	}
 
 	// Fyne: тёмная тема в цветах Discord.
@@ -272,6 +276,17 @@ func main() {
 					return
 				}
 				a.handleChatMessage(msg)
+			})
+		},
+		OnWatchPartyEvent: func(ev WatchPartyEvent) {
+			if a.closing.Load() {
+				return
+			}
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.handleWatchPartyEvent(ev)
 			})
 		},
 	})
@@ -649,6 +664,8 @@ func (a *App) shutdown() {
 	}
 
 	a.saveWindowState()
+
+	a.stopWatchPartyPlayer()
 
 	if a.streamer != nil {
 		a.streamer.StopStream()
