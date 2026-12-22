@@ -16,12 +16,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -1103,4 +1105,79 @@ func (p *P2PManager) downloadChunkURL(ctx context.Context, rawURL, token string,
 		}
 	}
 	return data, nil
+}
+
+// GenerateAndUploadThumb вырезает кадр на 1-й секунде видео через ffmpeg и загружает на сервер.
+func (p *P2PManager) GenerateAndUploadThumb(ctx context.Context, id, videoPath string) {
+	base, token := p.apiBase()
+	if base == "" || !validServerID(id) {
+		return
+	}
+	ffmpegPath, err := getBinaryPath("ffmpeg.exe")
+	if err != nil {
+		return
+	}
+	tmpThumb := filepath.Join(os.TempDir(), "md_thumb_"+id+".jpg")
+	defer os.Remove(tmpThumb)
+
+	cmd := exec.CommandContext(ctx, ffmpegPath,
+		"-y", "-loglevel", "quiet",
+		"-ss", "00:00:01",
+		"-i", videoPath,
+		"-vframes", "1",
+		"-vf", "scale=320:-1",
+		"-q:v", "5",
+		tmpThumb,
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Run(); err != nil {
+		// Если ролик короче 1 секунды — пробуем взять самый первый кадр
+		cmd0 := exec.CommandContext(ctx, ffmpegPath,
+			"-y", "-loglevel", "quiet",
+			"-i", videoPath,
+			"-vframes", "1",
+			"-vf", "scale=320:-1",
+			"-q:v", "5",
+			tmpThumb,
+		)
+		cmd0.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if err0 := cmd0.Run(); err0 != nil {
+			return
+		}
+	}
+	data, err := os.ReadFile(tmpThumb)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/thumb/"+id, bytes.NewReader(data))
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-Auth-Token", token)
+	resp, err := p.httpClient.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// FetchThumb загружает JPEG-превью видео с сервера.
+func (p *P2PManager) FetchThumb(id string) ([]byte, error) {
+	base, token := p.apiBase()
+	if base == "" {
+		return nil, errors.New("no server")
+	}
+	req, err := http.NewRequest(http.MethodGet, base+"/api/thumb/"+id, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Auth-Token", token)
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 }

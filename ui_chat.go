@@ -53,7 +53,9 @@ type fileCardRuntime struct {
 	ErrMsg       string
 	Seeds        int
 	SeedsLoaded  bool
-	Meta         *FileMeta
+	Meta *FileMeta
+	ThumbRes fyne.Resource
+	ThumbTried bool
 	OpenWhenDone bool
 }
 
@@ -72,7 +74,9 @@ type chatMessageRow struct {
 
 	// Карточка файла/видео.
 	fileCard     *fyne.Container
-	fileIcon     *widget.Label
+	fileIcon *widget.Label
+	fileThumb *canvas.Image
+	fileLead *fyne.Container
 	fileName     *widget.Label
 	fileMeta     *widget.Label
 	fileStatus   *widget.Label
@@ -138,7 +142,12 @@ func newChatMessageRow(app *App) *chatMessageRow {
 
 	r.fileBtns = container.NewGridWithColumns(2, r.fileDlBtn, r.fileWatchBtn)
 
-	top := container.NewBorder(nil, nil, container.NewCenter(r.fileIcon), nil,
+	r.fileThumb = canvas.NewImageFromResource(nil)
+r.fileThumb.FillMode = canvas.ImageFillContain
+r.fileThumb.SetMinSize(fyne.NewSize(116, 66))
+r.fileThumb.Hide()
+r.fileLead = container.NewStack(container.NewCenter(r.fileIcon), r.fileThumb)
+top := container.NewBorder(nil, nil, r.fileLead, nil,
 		container.NewVBox(r.fileName, r.fileMeta))
 	r.wpTitle = widget.NewLabelWithStyle("Совместный просмотр", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	r.wpTitle.SizeName = theme.SizeNameCaptionText
@@ -230,6 +239,15 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		icon = "🖼"
 	}
 	r.fileIcon.SetText(icon)
+if kind == "video" && st.ThumbRes != nil {
+r.fileThumb.Resource = st.ThumbRes
+r.fileThumb.Show()
+r.fileIcon.Hide()
+r.fileThumb.Refresh()
+} else {
+r.fileThumb.Hide()
+r.fileIcon.Show()
+}
 
 	name := msg.FileName
 	if st.Meta != nil && st.Meta.Name != "" {
@@ -897,7 +915,20 @@ func (a *App) refreshFileSeeds(id string) {
 				s.SeedsLoaded = true
 				m := meta
 				s.Meta = &m
-			})
+})
+if !a.getFileCard(id).ThumbTried {
+a.updateFileCard(id, func(s *fileCardRuntime) { s.ThumbTried = true })
+go func(fid string) {
+if data, err := a.p2p.FetchThumb(fid); err == nil && len(data) > 0 && !a.closing.Load() {
+res := fyne.NewStaticResource(fid+"_thumb.jpg", data)
+fyne.Do(func() {
+if a.closing.Load() { return }
+a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbRes = res })
+a.refreshChatList(false)
+})
+}
+}(id)
+}
 			a.refreshChatList(false)
 		})
 	}()
@@ -1032,14 +1063,23 @@ func (a *App) startFileUpload(localPath string) {
 				return
 			}
 			a.setStatusNote("", false)
-			a.sendFileChatMessage(meta, fileKindForName(meta.Name))
+			kind := fileKindForName(meta.Name)
+if kind == "video" {
+go func(fid, lp string) {
+a.p2p.GenerateAndUploadThumb(context.Background(), fid, lp)
+a.refreshFileSeeds(fid)
+}(meta.ID, localPath)
+}
+a.sendFileChatMessage(meta, kind)
 		})
 	}()
 }
 
 // sendFileChatMessage отправляет в Mumble служебное сообщение [FILE:...]
 // и добавляет карточку файла в ленту текущего канала.
-func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
+func (a *App) sendFileChatMessage(Meta *FileMeta
+	ThumbRes fyne.Resource
+	ThumbTried bool, kind string) {
 	if meta == nil {
 		return
 	}
@@ -1057,7 +1097,20 @@ func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
 		s.ErrMsg = ""
 		m := *meta
 		s.Meta = &m
-	})
+})
+if !a.getFileCard(id).ThumbTried {
+a.updateFileCard(id, func(s *fileCardRuntime) { s.ThumbTried = true })
+go func(fid string) {
+if data, err := a.p2p.FetchThumb(fid); err == nil && len(data) > 0 && !a.closing.Load() {
+res := fyne.NewStaticResource(fid+"_thumb.jpg", data)
+fyne.Do(func() {
+if a.closing.Load() { return }
+a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbRes = res })
+a.refreshChatList(false)
+})
+}
+}(id)
+}
 	_, chID, _, _ := a.mumble.SelfInfo()
 	msg := ChatMessage{
 		ID:        nextChatMessageID(),

@@ -171,6 +171,8 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleChunk(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/thumb/"):
+		s.handleThumb(w, r)
 	case r.URL.Path == "/api/announce":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -703,4 +705,36 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+func (s *fileServer) handleThumb(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/thumb/")
+	if !validID(id) {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	thumbPath := filepath.Join(s.uploadsDir, id+"_thumb.jpg")
+	switch r.Method {
+	case http.MethodPost:
+		data, err := io.ReadAll(io.LimitReader(r.Body, 512*1024))
+		if err != nil || len(data) == 0 {
+			http.Error(w, "bad thumb", http.StatusBadRequest)
+			return
+		}
+		if err := os.WriteFile(thumbPath, data, 0o644); err != nil {
+			http.Error(w, "write error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	case http.MethodGet:
+		data, err := os.ReadFile(thumbPath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(data)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
