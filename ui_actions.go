@@ -103,6 +103,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 	a.updateStatus()
 	a.updateStreamUI()
 	a.updateRoomButtons()
+	a.updateChatInputState()
 
 	if !connected && reconnect && !a.closing.Load() {
 		a.startConnect()

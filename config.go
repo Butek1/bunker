@@ -58,6 +58,7 @@ type Config struct {
 	// Положение разделителей и размер окна настроек.
 	SidebarOffset   float64 `json:"SidebarOffset"`   // 0.12..0.60, по умолчанию 0.24
 	UserPanelOffset float64 `json:"UserPanelOffset"` // 0.50..0.92, по умолчанию 0.82
+	ChatSplitOffset float64 `json:"ChatSplitOffset"` // 0.35..0.85, по умолчанию 0.68 (чат / правая панель)
 	SettingsWinW    int     `json:"SettingsWinW"`    // по умолчанию 780
 	SettingsWinH    int     `json:"SettingsWinH"`    // по умолчанию 520
 }
@@ -93,6 +94,7 @@ func DefaultConfig() *Config {
 
 		SidebarOffset:   0.24,
 		UserPanelOffset: 0.82,
+		ChatSplitOffset: 0.68,
 		SettingsWinW:    780,
 		SettingsWinH:    520,
 	}
@@ -296,6 +298,9 @@ func normalizeConfig(c *Config) {
 	}
 	if c.UserPanelOffset < 0.50 || c.UserPanelOffset > 0.92 {
 		c.UserPanelOffset = def.UserPanelOffset
+	}
+	if c.ChatSplitOffset < 0.35 || c.ChatSplitOffset > 0.85 {
+		c.ChatSplitOffset = def.ChatSplitOffset
 	}
 	if c.SettingsWinW < 400 {
 		c.SettingsWinW = def.SettingsWinW

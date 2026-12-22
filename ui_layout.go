@@ -24,13 +24,16 @@ func (a *App) buildUI() {
 
 	rail := container.New(fixedWidthLayout{railWidth}, a.buildServerRail())
 	sidebar := a.buildSidebar()
+	chatPanel := a.buildChatPanel()
 	workspace := a.buildWorkspace()
 
-	// HSplit позволяет мышкой менять ширину колонки с каналами и участниками.
-	a.mainSplit = container.NewHSplit(sidebar, workspace)
+	// Вложенные HSplit: чат | правая панель действий, затем каналы | (чат + действия).
+	a.chatSplit = container.NewHSplit(chatPanel, workspace)
+	a.chatSplit.SetOffset(a.cfg.ChatSplitOffset)
+	a.mainSplit = container.NewHSplit(sidebar, a.chatSplit)
 	a.mainSplit.SetOffset(a.cfg.SidebarOffset)
 
-	// Зоны слева направо: (A) фиксированная панель серверов, (B+C) растягиваемые каналы и рабочая область.
+	// Зоны слева направо: (A) панель серверов | (B) каналы и профиль | (C) чат комнаты | (D) действия и стримы.
 	root := container.NewBorder(nil, nil, rail, nil, a.mainSplit)
 	a.win.SetContent(root)
 
@@ -151,12 +154,15 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 	a.selTitle.SizeName = theme.SizeNameHeadingText
 	a.selTitle.Truncation = fyne.TextTruncateEllipsis
 	a.selSubtitle = mutedLabel("")
+	a.selSubtitle.Truncation = fyne.TextTruncateEllipsis
 	header := container.NewBorder(nil, hLine(discordCardBorder), nil, nil,
 		container.NewPadded(container.NewVBox(a.selTitle, a.selSubtitle)))
 
 	// Карточка сервера: имя, адреса, подключение, авто-вход.
 	a.serverNameLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	a.serverNameLabel.Truncation = fyne.TextTruncateEllipsis
 	a.serverAddrLabel = mutedLabel("")
+	a.serverAddrLabel.Truncation = fyne.TextTruncateEllipsis
 	a.autoCheck = widget.NewCheck("Авто-вход", func(checked bool) {
 		a.cfg.AutoOnline = checked
 		a.saveConfig()
@@ -180,7 +186,8 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 	streamCard := makeCard(container.NewVBox(
 		cardTitle("Трансляция экрана"),
 		a.streamStatusLabel,
-		container.NewHBox(a.streamBtn, a.streamSettingsBtn),
+		a.streamBtn,
+		a.streamSettingsBtn,
 	))
 
 	// Карточка действий для выбранной комнаты/участника.
@@ -189,7 +196,8 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 	a.leaveBtn = widget.NewButton("Выйти из комнаты", func() { a.leaveRoom() })
 	a.leaveBtn.Importance = widget.MediumImportance
 	a.roomDesc = mutedLabel("")
-	a.roomPanel = container.NewVBox(a.roomDesc, container.NewHBox(a.joinBtn, a.leaveBtn))
+	a.roomDesc.Wrapping = fyne.TextWrapWord
+	a.roomPanel = container.NewVBox(a.roomDesc, a.joinBtn, a.leaveBtn)
 
 	a.selAvatar = newAvatarWidget("?", 44, false)
 	a.selUserLabel = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
@@ -210,16 +218,20 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 	a.volSlider.OnChanged = a.onVolumeChanged
 	a.volSlider.OnChangeEnded = a.onVolumeChangeEnded
 
+	userHint := mutedLabel("Локальная громкость и мьют применяются сразу.")
+	userHint.Truncation = fyne.TextTruncateEllipsis
 	userHead := container.NewBorder(nil, nil, container.NewCenter(a.selAvatar), nil,
-		container.NewVBox(a.selUserLabel, mutedLabel("Локальная громкость и мьют применяются сразу.")))
+		container.NewVBox(a.selUserLabel, userHint))
 	a.userPanel = container.NewVBox(
 		userHead,
 		a.volLabel,
 		a.volSlider,
-		container.NewHBox(a.muteBtn, a.watchBtn),
+		a.muteBtn,
+		a.watchBtn,
 	)
 
 	a.selHint = mutedLabel("")
+	a.selHint.Wrapping = fyne.TextWrapWord
 	selStack := container.NewVBox(a.selHint, a.roomPanel, a.userPanel)
 	selectionCard := makeCard(container.NewVBox(cardTitle("Действия"), selStack))
 

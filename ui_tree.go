@@ -305,6 +305,14 @@ func (a *App) applyRoster(r *Roster) {
 	}
 	a.roster = r
 
+	// Чат показывает текущий канал пользователя: при переходе в другую комнату
+	// (или возврате в корневое лобби) заголовок и лента обновляются автоматически.
+	selfCh := uint32(0)
+	if u, ok := r.Users[r.SelfSession]; ok {
+		selfCh = u.ChannelID
+	}
+	a.setChatChannel(selfCh)
+
 	a.tree.Refresh()
 
 	// Новые ветки раскрываем по умолчанию; закрытые пользователем ветки не трогаем.

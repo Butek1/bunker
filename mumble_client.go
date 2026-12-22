@@ -10,13 +10,16 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"html"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"layeh.com/gumble/gumble"
@@ -57,6 +60,18 @@ type Roster struct {
 	Users       map[uint32]RosterUser
 }
 
+// ChatMessage — сообщение текстового чата Mumble.
+// Kind зарезервирован под будущие вложения: "text" сейчас, позже "file"/"video".
+type ChatMessage struct {
+	ID        string
+	ChannelID uint32 // 0 — корневое лобби «В сети»
+	Sender    string // ник отправителя; "Сервер" если e.Sender == nil
+	Kind      string // "text" по умолчанию
+	Text      string // текст, очищенный от HTML-тегов
+	Time      time.Time
+	IsSelf    bool
+}
+
 // MumbleCallbacks — обработчики событий Mumble. Вызываются из фоновых горутин!
 type MumbleCallbacks struct {
 	// OnConnectionChange: connected=true при успешном входе; connected=false при выходе/ошибке,
@@ -67,6 +82,9 @@ type MumbleCallbacks struct {
 	// OnStatusMessage вызывается при событиях комнат: успешное создание,
 	// отказ сервера (PermissionDenied) и т.п. Вызывается из фоновых горутин.
 	OnStatusMessage func(text string, isError bool)
+	// OnChatMessage вызывается при получении текстового сообщения чата.
+	// Вызывается из фоновой горутины gumble.
+	OnChatMessage func(msg ChatMessage)
 }
 
 // outgoingPipe — буфер между аудиопотоком захвата и gumble.AudioOutgoing().
@@ -233,6 +251,49 @@ func (m *MumbleClient) notifyStatus(text string, isError bool) {
 	}
 }
 
+var chatMsgSeq atomic.Uint64
+
+// nextChatMessageID возвращает уникальный идентификатор сообщения чата.
+func nextChatMessageID() string {
+	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), chatMsgSeq.Add(1))
+}
+
+// chatMessageMaxLen — максимальная длина текста сообщения чата (защита памяти).
+const chatMessageMaxLen = 4000
+
+var (
+	chatHTMLBreakRe = regexp.MustCompile(`(?i)<br\s*/?>`)
+	chatHTMLParaRe  = regexp.MustCompile(`(?i)</?p(?:\s[^>]*)?>`)
+	chatHTMLTagRe   = regexp.MustCompile(`<[^>]*>`)
+)
+
+// cleanChatHTML очищает текст сообщения Mumble от HTML-разметки:
+// <p>, </p>, <br>, <br/> заменяются на перенос строки, остальные теги удаляются,
+// HTML-сущности декодируются, длина ограничивается chatMessageMaxLen символами.
+func cleanChatHTML(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = chatHTMLBreakRe.ReplaceAllString(s, "\n")
+	s = chatHTMLParaRe.ReplaceAllString(s, "\n")
+	s = chatHTMLTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "\u00a0", " ")
+
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	s = strings.TrimSpace(strings.Join(lines, "\n"))
+
+	if runes := []rune(s); len(runes) > chatMessageMaxLen {
+		s = string(runes[:chatMessageMaxLen])
+	}
+	return s
+}
+
 // IsConnected сообщает, есть ли активное подключение к Mumble.
 func (m *MumbleClient) IsConnected() bool {
 	m.mu.Lock()
@@ -285,6 +346,9 @@ func (m *MumbleClient) Connect(addr, nick string) error {
 		},
 		PermissionDenied: func(e *gumble.PermissionDeniedEvent) {
 			m.handlePermissionDenied(e)
+		},
+		TextMessage: func(e *gumble.TextMessageEvent) {
+			m.handleTextMessage(e)
 		},
 	})
 
@@ -466,6 +530,40 @@ func (m *MumbleClient) LeaveChannel() error {
 			c.Self.Move(root)
 		}
 	})
+	return nil
+}
+
+// SendChannelMessage отправляет текстовое сообщение в текущий канал
+// пользователя (client.Self.Channel) через gumble.TextMessage.
+func (m *MumbleClient) SendChannelMessage(text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return errors.New("пустое сообщение")
+	}
+
+	m.mu.Lock()
+	c := m.client
+	ok := m.connected
+	m.mu.Unlock()
+	if !ok || c == nil {
+		return errors.New("вы не подключены к серверу")
+	}
+
+	sent := false
+	c.Do(func() {
+		if c.Self == nil || c.Self.Channel == nil {
+			return
+		}
+		ch := c.Self.Channel
+		c.Send(&gumble.TextMessage{
+			Channels: []*gumble.Channel{ch},
+			Message:  html.EscapeString(text),
+		})
+		sent = true
+	})
+	if !sent {
+		return errors.New("текущий канал недоступен")
+	}
 	return nil
 }
 
@@ -672,6 +770,54 @@ func (m *MumbleClient) handlePermissionDenied(e *gumble.PermissionDeniedEvent) {
 		m.notifyStatus(fmt.Sprintf("Не удалось создать комнату «%s»: %s", pending, reason), true)
 	} else {
 		m.notifyStatus("Сервер отклонил действие: "+reason, true)
+	}
+}
+
+// handleTextMessage обрабатывает входящее текстовое сообщение Mumble:
+// определяет канал, отправителя и признак «своё», очищает HTML и передаёт
+// ChatMessage в UI через колбэк OnChatMessage.
+func (m *MumbleClient) handleTextMessage(e *gumble.TextMessageEvent) {
+	if e == nil || e.Client == nil {
+		return
+	}
+	client := e.Client
+
+	text := cleanChatHTML(e.Message)
+	if text == "" {
+		return
+	}
+
+	sender := "Сервер"
+	isSelf := false
+	if e.Sender != nil {
+		sender = e.Sender.Name
+		if sender == "" {
+			sender = "Сервер"
+		}
+		if client.Self != nil && (e.Sender == client.Self || e.Sender.Session == client.Self.Session) {
+			isSelf = true
+		}
+	}
+
+	var channelID uint32
+	switch {
+	case len(e.Channels) > 0 && e.Channels[0] != nil:
+		channelID = e.Channels[0].ID
+	case client.Self != nil && client.Self.Channel != nil:
+		channelID = client.Self.Channel.ID
+	}
+
+	msg := ChatMessage{
+		ID:        nextChatMessageID(),
+		ChannelID: channelID,
+		Sender:    sender,
+		Kind:      "text",
+		Text:      text,
+		Time:      time.Now(),
+		IsSelf:    isSelf,
+	}
+	if cb := m.callbacks.OnChatMessage; cb != nil {
+		cb(msg)
 	}
 }
 

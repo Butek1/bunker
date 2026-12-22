@@ -36,9 +36,11 @@ type App struct {
 	audio    *AudioEngine
 	streamer *Streamer
 
-	// Разделители основного окна: ширина колонки каналов и высота панели профиля.
+	// Разделители основного окна: ширина колонки каналов, высота панели профиля
+	// и пропорция между чатом и правой панелью действий.
 	mainSplit    *container.Split
 	sidebarSplit *container.Split
+	chatSplit    *container.Split
 
 	// Зона A: панель серверов.
 	railList      *fyne.Container
@@ -68,6 +70,18 @@ type App struct {
 	lastOnline      bool
 	lastSpeaking    bool
 	lastOnlineSet   bool
+
+	// Зона чата: история сообщений по каналам и элементы панели.
+	chatHistory   map[uint32][]ChatMessage
+	chatChannelID uint32
+	chatTitle     *widget.Label
+	chatList      *widget.List
+	chatEntry     *widget.Entry
+	chatSendBtn   *widget.Button
+	chatPlusBtn   *widget.Button
+	chatMeasurer  *widget.Label
+	chatWidth     float32
+	chatLastWidth float32
 
 	// Зона C: рабочая область.
 	selTitle          *widget.Label
@@ -154,6 +168,7 @@ func main() {
 		cfg:            cfg,
 		closedBranches: make(map[string]bool),
 		roster:         emptyRoster(),
+		chatHistory:    make(map[uint32][]ChatMessage),
 	}
 
 	// Fyne: тёмная тема в цветах Discord.
@@ -241,6 +256,17 @@ func main() {
 					return
 				}
 				a.setStatusNote(text, isError)
+			})
+		},
+		OnChatMessage: func(msg ChatMessage) {
+			if a.closing.Load() {
+				return
+			}
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.handleChatMessage(msg)
 			})
 		},
 	})
@@ -332,7 +358,7 @@ func (a *App) windowStateLoop() {
 }
 
 // saveWindowState сохраняет в config.json актуальные размеры основного окна
-// (в том числе компактные, от 400×400) и положения обоих разделителей.
+// (в том числе компактные, от 400×400) и положения всех разделителей.
 func (a *App) saveWindowState() bool {
 	changed := false
 	if a.win != nil {
@@ -356,6 +382,13 @@ func (a *App) saveWindowState() bool {
 		off := clampFloat(a.sidebarSplit.Offset, 0.50, 0.92)
 		if a.cfg.UserPanelOffset != off {
 			a.cfg.UserPanelOffset = off
+			changed = true
+		}
+	}
+	if a.chatSplit != nil {
+		off := clampFloat(a.chatSplit.Offset, 0.35, 0.85)
+		if a.cfg.ChatSplitOffset != off {
+			a.cfg.ChatSplitOffset = off
 			changed = true
 		}
 	}
