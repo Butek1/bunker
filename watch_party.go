@@ -422,6 +422,10 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 	}
 	playing := st.Playing
 	pos := st.Position
+	if playing && !st.UpdatedAt.IsZero() {
+		pos += time.Since(st.UpdatedAt).Seconds()
+	}
+	st.UpdatedAt = time.Now()
 	a.wpMu.Unlock()
 
 	go func() {
@@ -509,6 +513,10 @@ func (a *App) reportWatchPartyProgress(fileID string, pct int) {
 	chID := st.ChannelID
 	playing := st.Playing
 	pos := st.Position
+	if playing && !st.UpdatedAt.IsZero() {
+		pos += time.Since(st.UpdatedAt).Seconds()
+	}
+	st.UpdatedAt = time.Now()
 	a.wpMu.Unlock()
 
 	if shouldSend && a.connected {
@@ -534,17 +542,15 @@ func (a *App) handleWatchPartyEvent(ev WatchPartyEvent) {
 	a.wpMu.Lock()
 	if ev.Action == "leave" {
 		if st, exists := a.wpSessions[ev.FileID]; exists && st != nil {
-			if st.Host == ev.Sender || len(st.Members) <= 1 {
-				delete(a.wpSessions, ev.FileID)
-				if a.wpPlayer != nil && a.wpPlayer.fileID == ev.FileID {
-					p := a.wpPlayer
-					a.wpPlayer = nil
-					go p.Close()
-				}
-			} else if st.Members != nil {
+			if st.Members != nil {
 				delete(st.Members, ev.Sender)
-				if len(st.Members) == 0 {
-					delete(a.wpSessions, ev.FileID)
+			}
+			if len(st.Members) == 0 {
+				delete(a.wpSessions, ev.FileID)
+			} else if st.Host == ev.Sender {
+				for k := range st.Members {
+					st.Host = k
+					break
 				}
 			}
 		}
@@ -761,12 +767,20 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 	a.wpMu.Lock()
 	if a.wpSessions != nil {
 		if st := a.wpSessions[msg.FileID]; st != nil {
-			if st.Host == "" || st.Host == nick || len(st.Members) <= 1 {
+			if st.Members != nil {
+				delete(st.Members, nick)
+			}
+			if len(st.Members) == 0 {
 				delete(a.wpSessions, msg.FileID)
 			} else {
 				st.Joined = false
-				st.Active = false
-				delete(st.Members, nick)
+				st.Active = true
+				if st.Host == nick {
+					for k := range st.Members {
+						st.Host = k
+						break
+					}
+				}
 			}
 		}
 	}
