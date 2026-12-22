@@ -401,7 +401,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 
 	r.wpMembers = widget.NewLabel("Совместный просмотр: не запущен")
 	r.wpMembers.SizeName = theme.SizeNameCaptionText
-	r.wpMembers.Truncation = fyne.TextTruncateEllipsis
+	r.wpMembers.Truncation = fyne.TextTruncateOff
 
 	r.fileStatus = widget.NewLabel("Не скачано")
 	r.fileStatus.SizeName = theme.SizeNameCaptionText
@@ -596,7 +596,8 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			r.centerPlayBtn.SetWatchPartyMode(false)
 			r.centerPlayBtn.SetLabel("▶")
 		} else {
-			r.wpMembers.SetText("Зрители: " + formatWatchPartyMembers(wp.Members))
+			r.wpMembers.SetText("Зрители:
+" + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
 				r.wpActionBtn.SetIconAndTip("➕", "Присоединиться к просмотру")
 				r.wpActionBtn.SetDisabled(false)

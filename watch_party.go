@@ -715,7 +715,7 @@ func formatWatchPartyMembers(members map[string]WatchPartyMember) string {
 			parts = append(parts, fmt.Sprintf("%s [%d%%]", m.Nick, m.Progress))
 		}
 	}
-	return strings.Join(parts, ", ")
+	return strings.Join(parts, "\n")
 }
 
 // onWatchPartyLeave выходит из текущего совместного просмотра (или закрывает его).
