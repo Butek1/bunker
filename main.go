@@ -82,6 +82,11 @@ type App struct {
 	chatWidth     float32
 	chatLastWidth float32
 
+	// Зона файлов: P2P-менеджер и состояния карточек в чате.
+	p2p       *P2PManager
+	fileMu    sync.Mutex
+	fileCards map[string]*fileCardRuntime
+
 	// Зона C: рабочая область.
 	selTitle          *widget.Label
 	selSubtitle       *widget.Label
@@ -168,6 +173,7 @@ func main() {
 		closedBranches: make(map[string]bool),
 		roster:         emptyRoster(),
 		chatHistory:    make(map[uint32][]ChatMessage),
+		fileCards:      make(map[string]*fileCardRuntime),
 	}
 
 	// Fyne: тёмная тема в цветах Discord.
@@ -270,8 +276,16 @@ func main() {
 		},
 	})
 
+	// P2P-менеджер файлов: локальная раздача чанков и announce каждые 25 секунд.
+	a.p2p = NewP2PManager()
+	a.syncP2PConfig()
+	p2pStartErr := a.p2p.Start()
+
 	a.buildUI()
 	a.win.SetOnClosed(a.shutdown)
+	if p2pStartErr != nil {
+		a.notifyAfterStart("Файловый сервер", p2pStartErr)
+	}
 
 	// Запуск воспроизведения и захвата микрофона.
 	if err := a.audio.InitError(); err != nil {
@@ -287,6 +301,8 @@ func main() {
 	go a.uiTickerLoop()
 	// Периодическое сохранение размеров окна и положений разделителей.
 	go a.windowStateLoop()
+	// Периодическое обновление числа сидов у файлов в открытом чате.
+	go a.fileSeedsLoop()
 
 	// Авто-вход при старте, если включён в настройках.
 	if cfg.AutoOnline {
@@ -637,6 +653,10 @@ func (a *App) shutdown() {
 	if a.streamer != nil {
 		a.streamer.StopStream()
 		a.streamer.StopAllViewers()
+	}
+
+	if a.p2p != nil {
+		a.p2p.Stop()
 	}
 
 	if a.mumble != nil {

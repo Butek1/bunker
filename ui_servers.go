@@ -40,9 +40,10 @@ func (a *App) activeServer() ServerEntry {
 	idx := a.activeServerIndex()
 	if idx < 0 {
 		return ServerEntry{
-			Name:       "Сервер",
-			MumbleAddr: a.cfg.MumbleAddr,
-			MediaMTXIP: a.cfg.MediaMTXIP,
+			Name:           "Сервер",
+			MumbleAddr:     a.cfg.MumbleAddr,
+			MediaMTXIP:     a.cfg.MediaMTXIP,
+			FileServerPort: 8443,
 		}
 	}
 	return a.cfg.Servers[idx]
@@ -166,16 +167,27 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	mediaEntry.SetPlaceHolder("127.0.0.1")
 	authEntry := widget.NewEntry()
 	authEntry.SetPlaceHolder("user:pass (необязательно)")
+	filePortEntry := widget.NewEntry()
+	filePortEntry.SetPlaceHolder("8443")
+	fileTokenEntry := widget.NewEntry()
+	fileTokenEntry.SetPlaceHolder("X-Auth-Token")
 
 	if isEdit {
 		nameEntry.SetText(existing.Name)
 		addrEntry.SetText(existing.MumbleAddr)
 		mediaEntry.SetText(existing.MediaMTXIP)
 		authEntry.SetText(existing.MediaMTXAuth)
+		port := existing.FileServerPort
+		if port <= 0 {
+			port = 8443
+		}
+		filePortEntry.SetText(strconv.Itoa(port))
+		fileTokenEntry.SetText(existing.FileServerToken)
 	} else {
 		nameEntry.SetText(fmt.Sprintf("Сервер %d", len(a.cfg.Servers)+1))
 		addrEntry.SetText("127.0.0.1:64738")
 		mediaEntry.SetText("127.0.0.1")
+		filePortEntry.SetText("8443")
 	}
 
 	content := container.NewVBox(
@@ -187,6 +199,10 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		mediaEntry,
 		widget.NewLabel("MediaMTX (user:pass):"),
 		authEntry,
+		widget.NewLabel("Порт файлов (8443):"),
+		filePortEntry,
+		widget.NewLabel("Токен файлов (X-Auth-Token):"),
+		fileTokenEntry,
 	)
 
 	title := "Добавить сервер"
@@ -201,6 +217,8 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		}
 	}
 	authEntry.OnSubmitted = mediaEntry.OnSubmitted
+	filePortEntry.OnSubmitted = mediaEntry.OnSubmitted
+	fileTokenEntry.OnSubmitted = mediaEntry.OnSubmitted
 
 	// Кнопка удаления внутри диалога редактирования.
 	if isEdit {
@@ -226,6 +244,11 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		addr := strings.TrimSpace(addrEntry.Text)
 		media := strings.TrimSpace(mediaEntry.Text)
 		auth := strings.TrimSpace(authEntry.Text)
+		filePort, portErr := strconv.Atoi(strings.TrimSpace(filePortEntry.Text))
+		if portErr != nil || filePort < 1 || filePort > 65535 {
+			filePort = 8443
+		}
+		fileToken := strings.TrimSpace(fileTokenEntry.Text)
 		if addr == "" {
 			addr = "127.0.0.1:64738"
 		}
@@ -244,6 +267,8 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			a.cfg.Servers[idx].MumbleAddr = addr
 			a.cfg.Servers[idx].MediaMTXIP = media
 			a.cfg.Servers[idx].MediaMTXAuth = auth
+			a.cfg.Servers[idx].FileServerPort = filePort
+			a.cfg.Servers[idx].FileServerToken = fileToken
 			if a.cfg.ActiveServerID == existing.ID {
 				a.cfg.MumbleAddr = addr
 				a.cfg.MediaMTXIP = media
@@ -261,11 +286,13 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			name = fmt.Sprintf("Сервер %d", len(a.cfg.Servers)+1)
 		}
 		a.cfg.Servers = append(a.cfg.Servers, ServerEntry{
-			ID:           a.newServerID(),
-			Name:         name,
-			MumbleAddr:   addr,
-			MediaMTXIP:   media,
-			MediaMTXAuth: auth,
+			ID:              a.newServerID(),
+			Name:            name,
+			MumbleAddr:      addr,
+			MediaMTXIP:      media,
+			MediaMTXAuth:    auth,
+			FileServerPort:  filePort,
+			FileServerToken: fileToken,
 		})
 		a.saveConfig()
 		a.updateServerUI()

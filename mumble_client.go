@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,15 +62,21 @@ type Roster struct {
 }
 
 // ChatMessage — сообщение текстового чата Mumble.
-// Kind зарезервирован под будущие вложения: "text" сейчас, позже "file"/"video".
+// Kind: "text" — обычный текст, "file" — карточка файла/видео.
 type ChatMessage struct {
 	ID        string
 	ChannelID uint32 // 0 — корневое лобби «В сети»
 	Sender    string // ник отправителя; "Сервер" если e.Sender == nil
-	Kind      string // "text" по умолчанию
+	Kind      string // "text" по умолчанию, "file" — вложение
 	Text      string // текст, очищенный от HTML-тегов
 	Time      time.Time
 	IsSelf    bool
+
+	// Поля файлового вложения (Kind == "file").
+	FileID   string
+	FileKind string // "video" | "image" | "file"
+	FileSize int64
+	FileName string
 }
 
 // MumbleCallbacks — обработчики событий Mumble. Вызываются из фоновых горутин!
@@ -820,9 +827,82 @@ func (m *MumbleClient) handleTextMessage(e *gumble.TextMessageEvent) {
 		Time:      time.Now(),
 		IsSelf:    isSelf,
 	}
+	if id, kind, size, name, ok := parseFileChatPayload(text); ok {
+		msg.Kind = "file"
+		msg.Text = ""
+		msg.FileID = id
+		msg.FileKind = kind
+		msg.FileSize = size
+		msg.FileName = name
+	}
 	if cb := m.callbacks.OnChatMessage; cb != nil {
 		cb(msg)
 	}
+}
+
+// fileKindForName определяет тип вложения по расширению файла.
+func fileKindForName(name string) string {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
+	case ".mp4", ".mkv", ".webm", ".avi", ".mov":
+		return "video"
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		return "image"
+	default:
+		return "file"
+	}
+}
+
+// formatFileChatPayload формирует служебное сообщение карточки файла:
+// [FILE:<id>|<kind>|<size>|<name>].
+func formatFileChatPayload(id, kind string, size int64, name string) string {
+	if kind != "video" && kind != "image" {
+		kind = "file"
+	}
+	name = strings.Map(func(r rune) rune {
+		switch r {
+		case '|', '\n', '\r', '\t', '<', '>', '&':
+			return '_'
+		}
+		return r
+	}, name)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "file"
+	}
+	if rs := []rune(name); len(rs) > 120 {
+		name = string(rs[:120])
+	}
+	return fmt.Sprintf("[FILE:%s|%s|%d|%s]", id, kind, size, name)
+}
+
+// parseFileChatPayload разбирает служебное сообщение [FILE:...].
+func parseFileChatPayload(text string) (id, kind string, size int64, name string, ok bool) {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "[FILE:") || !strings.HasSuffix(text, "]") {
+		return "", "", 0, "", false
+	}
+	inner := text[len("[FILE:") : len(text)-1]
+	parts := strings.SplitN(inner, "|", 4)
+	if len(parts) != 4 {
+		return "", "", 0, "", false
+	}
+	id = strings.TrimSpace(parts[0])
+	if id == "" {
+		return "", "", 0, "", false
+	}
+	kind = strings.ToLower(strings.TrimSpace(parts[1]))
+	if kind != "video" && kind != "image" {
+		kind = "file"
+	}
+	parsedSize, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+	if err != nil || parsedSize < 0 {
+		return "", "", 0, "", false
+	}
+	name = strings.TrimSpace(parts[3])
+	if name == "" {
+		name = "file"
+	}
+	return id, kind, parsedSize, name, true
 }
 
 // describePermissionDenied превращает ответ PermissionDenied от сервера в понятный текст.

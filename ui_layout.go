@@ -247,6 +247,7 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 
 // updateServerUI обновляет заголовки, панель серверов и карточку сервера.
 func (a *App) updateServerUI() {
+	a.syncP2PConfig()
 	srv := a.activeServer()
 	name := srv.Name
 	if name == "" {

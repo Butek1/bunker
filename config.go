@@ -10,11 +10,13 @@ import (
 
 // ServerEntry — сохранённый сервер (Mumble + MediaMTX) для панели серверов.
 type ServerEntry struct {
-	ID           string `json:"ID"`
-	Name         string `json:"Name"`
-	MumbleAddr   string `json:"MumbleAddr"`
-	MediaMTXIP   string `json:"MediaMTXIP"`
-	MediaMTXAuth string `json:"MediaMTXAuth"` // "user:pass" для RTSP, пусто — без авторизации
+	ID              string `json:"ID"`
+	Name            string `json:"Name"`
+	MumbleAddr      string `json:"MumbleAddr"`
+	MediaMTXIP      string `json:"MediaMTXIP"`
+	MediaMTXAuth    string `json:"MediaMTXAuth"` // "user:pass" для RTSP, пусто — без авторизации
+	FileServerPort  int    `json:"FileServerPort"`
+	FileServerToken string `json:"FileServerToken"`
 }
 
 // Config хранит все пользовательские настройки MiniDiscord.
@@ -186,10 +188,11 @@ func normalizeConfig(c *Config) {
 	// создаём запись из текущих MumbleAddr/MediaMTXIP.
 	if len(c.Servers) == 0 {
 		c.Servers = []ServerEntry{{
-			ID:         "default",
-			Name:       "Mumble",
-			MumbleAddr: c.MumbleAddr,
-			MediaMTXIP: c.MediaMTXIP,
+			ID:             "default",
+			Name:           "Mumble",
+			MumbleAddr:     c.MumbleAddr,
+			MediaMTXIP:     c.MediaMTXIP,
+			FileServerPort: 8443,
 		}}
 	}
 	usedIDs := make(map[string]bool, len(c.Servers))
@@ -218,6 +221,10 @@ func normalizeConfig(c *Config) {
 			s.MediaMTXIP = def.MediaMTXIP
 		}
 		s.MediaMTXAuth = strings.TrimSpace(s.MediaMTXAuth)
+		if s.FileServerPort == 0 || s.FileServerPort < 1 || s.FileServerPort > 65535 {
+			s.FileServerPort = 8443
+		}
+		s.FileServerToken = strings.TrimSpace(s.FileServerToken)
 	}
 	c.ActiveServerID = strings.TrimSpace(c.ActiveServerID)
 	activeIdx := -1
