@@ -289,6 +289,17 @@ func newOverlayPlayBtn(onTap func()) *overlayPlayBtn {
 	return p
 }
 
+func (p *overlayPlayBtn) SetWatchPartyMode(active bool) {
+	if active {
+		p.bg.FillColor = color.NRGBA{R: 0x00, G: 0xB8, B: 0x9C, A: 0xDF}
+		p.bg.StrokeColor = color.NRGBA{R: 0x6E, G: 0xFF, B: 0xE8, A: 0xEE}
+	} else {
+		p.bg.FillColor = color.NRGBA{R: 0x11, G: 0x12, B: 0x14, A: 0x85}
+		p.bg.StrokeColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x55}
+	}
+	p.bg.Refresh()
+}
+
 func (p *overlayPlayBtn) SetLabel(s string) {
 	p.icon.Text = s
 	p.icon.Refresh()
@@ -573,26 +584,23 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			r.wpMembers.SetText("Совместный просмотр: не запущен")
 			r.wpActionBtn.SetIconAndTip("🍿", "Создать общий просмотр")
 			r.wpActionBtn.SetDisabled(false)
+			r.centerPlayBtn.SetWatchPartyMode(false)
 			r.centerPlayBtn.SetLabel("▶")
 		} else {
 			r.wpMembers.SetText("Зрители: " + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
 				r.wpActionBtn.SetIconAndTip("➕", "Присоединиться к просмотру")
 				r.wpActionBtn.SetDisabled(false)
+				r.centerPlayBtn.SetWatchPartyMode(false)
 				r.centerPlayBtn.SetLabel("▶")
 			} else {
+				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр (включён — нажмите, чтобы выйти)")
+				r.wpActionBtn.SetDisabled(false)
+				r.centerPlayBtn.SetWatchPartyMode(true)
 				if wp.Playing {
-					r.wpActionBtn.SetIconAndTip("⏸", "Пауза для всех")
 					r.centerPlayBtn.SetLabel("⏸")
 				} else {
-					r.wpActionBtn.SetIconAndTip("▶", "Старт для всех")
 					r.centerPlayBtn.SetLabel("▶")
-				}
-				if done {
-					r.wpActionBtn.SetDisabled(false)
-				} else {
-					r.wpActionBtn.SetIconAndTip("⏳", "Ждём 100% загрузки...")
-					r.wpActionBtn.SetDisabled(true)
 				}
 			}
 		}

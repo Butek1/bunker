@@ -717,3 +717,31 @@ func formatWatchPartyMembers(members map[string]WatchPartyMember) string {
 	}
 	return strings.Join(parts, ", ")
 }
+
+// onWatchPartyLeave выходит из текущего совместного просмотра (или закрывает его).
+func (a *App) onWatchPartyLeave(msg ChatMessage) {
+	if msg.FileID == "" {
+		return
+	}
+	nick := a.chatSelfNick()
+	a.wpMu.Lock()
+	if a.wpSessions != nil {
+		if st := a.wpSessions[msg.FileID]; st != nil {
+			if st.Host == nick {
+				delete(a.wpSessions, msg.FileID)
+			} else {
+				st.Joined = false
+				if st.Members != nil {
+					delete(st.Members, nick)
+				}
+			}
+		}
+	}
+	a.wpMu.Unlock()
+
+	if a.wpPlayer != nil && a.wpPlayer.fileID == msg.FileID {
+		a.stopWatchPartyPlayer()
+	}
+	a.sendWatchPartySignal(msg.ChannelID, msg.FileID, "leave", 0, 0)
+	a.refreshChatList(false)
+}
