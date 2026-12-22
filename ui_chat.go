@@ -596,8 +596,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			r.centerPlayBtn.SetWatchPartyMode(false)
 			r.centerPlayBtn.SetLabel("▶")
 		} else {
-			r.wpMembers.SetText("Зрители:
-" + formatWatchPartyMembers(wp.Members))
+			r.wpMembers.SetText("Зрители:\n" + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
 				r.wpActionBtn.SetIconAndTip("➕", "Присоединиться к просмотру")
 				r.wpActionBtn.SetDisabled(false)
