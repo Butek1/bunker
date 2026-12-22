@@ -517,7 +517,6 @@ func (a *App) reportWatchPartyProgress(fileID string, pct int) {
 		st.LastReported = pct
 	}
 	chID := st.ChannelID
-	othersCount := len(st.Members)
 	playing := st.Playing
 	pos := st.Position
 	if playing && !st.UpdatedAt.IsZero() {
@@ -599,7 +598,6 @@ func (a *App) handleWatchPartyEvent(ev WatchPartyEvent) {
 	}
 
 	joined := st.Joined
-	othersCount := len(st.Members)
 	playing := st.Playing
 	pos := st.Position
 	updatedAt := st.UpdatedAt
