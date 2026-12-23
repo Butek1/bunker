@@ -53,6 +53,7 @@ type watchPartyState struct {
 	Joined       bool
 	Playing      bool
 	Position     float64
+	Seq          int64
 	UpdatedAt    time.Time
 	LastReported int
 	Members      map[string]WatchPartyMember
@@ -737,6 +738,19 @@ func (a *App) setWatchPartyNetErr(fileID string, netErr bool) {
 	a.wpMu.Unlock()
 }
 
+func watchPartyMembersEqual(a, b map[string]WatchPartyMember) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for nick, ma := range a {
+		mb, ok := b[nick]
+		if !ok || ma.Nick != mb.Nick || ma.Progress != mb.Progress || ma.Ready != mb.Ready {
+			return false
+		}
+	}
+	return true
+}
+
 // applyWatchPartySnapshot применяет снимок сервера к локальному состоянию
 // (вызывается в UI-потоке) и при необходимости синхронизирует mpv.
 func (a *App) applyWatchPartySnapshot(fileID string, channelID uint32, fileName string, snap WatchPartySnapshot, reconcile bool) {
@@ -746,19 +760,25 @@ func (a *App) applyWatchPartySnapshot(fileID string, channelID uint32, fileName 
 	a.wpMu.Lock()
 	st := a.wpSessions[fileID]
 	if !snap.Active {
+		changed := false
 		if st != nil {
+			changed = st.Active || st.Host != "" || st.Playing || st.Position != 0 ||
+				len(st.Members) > 0 || st.Seq != snap.Seq
 			st.NetErr = false
 			st.Active = false
 			st.Host = ""
 			st.Playing = false
 			st.Position = 0
+			st.Seq = snap.Seq
 			st.Members = make(map[string]WatchPartyMember)
 			if !st.Joined && (a.wpPlayer == nil || a.wpPlayer.fileID != fileID) {
 				delete(a.wpSessions, fileID)
 			}
 		}
 		a.wpMu.Unlock()
-		a.refreshChatList(false)
+		if changed {
+			a.refreshChatList(false)
+		}
 		return
 	}
 
@@ -775,6 +795,12 @@ func (a *App) applyWatchPartySnapshot(fileID string, channelID uint32, fileName 
 		}
 		st = a.ensureWatchPartyLocked(fileID, channelID)
 	}
+	oldActive := st.Active
+	oldHost := st.Host
+	oldPlaying := st.Playing
+	oldSeq := st.Seq
+	oldMembers := st.Members
+
 	if channelID != 0 {
 		st.ChannelID = channelID
 	}
@@ -785,6 +811,7 @@ func (a *App) applyWatchPartySnapshot(fileID string, channelID uint32, fileName 
 	st.Host = snap.Host
 	st.Playing = snap.Playing
 	st.Position = snap.Position
+	st.Seq = snap.Seq
 	st.UpdatedAt = time.Now()
 	st.NetErr = false
 	st.Members = make(map[string]WatchPartyMember, len(snap.Members))
@@ -799,6 +826,8 @@ func (a *App) applyWatchPartySnapshot(fileID string, channelID uint32, fileName 
 			Ready:    m.Ready || m.Progress >= 100,
 		}
 	}
+	changed := !oldActive || oldHost != snap.Host || oldPlaying != snap.Playing ||
+		oldSeq != snap.Seq || !watchPartyMembersEqual(oldMembers, st.Members)
 	joined := st.Joined
 	chID := st.ChannelID
 	a.wpMu.Unlock()
@@ -806,7 +835,9 @@ func (a *App) applyWatchPartySnapshot(fileID string, channelID uint32, fileName 
 	if reconcile && joined {
 		a.reconcileWatchPartyWithSnapshot(fileID, chID, snap)
 	}
-	a.refreshChatList(false)
+	if changed {
+		a.refreshChatList(false)
+	}
 }
 
 // reconcileWatchPartyWithSnapshot сверяет серверное состояние с локальным mpv.

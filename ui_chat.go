@@ -361,6 +361,7 @@ type chatMessageRow struct {
 	// Карточка файла/видео.
 	fileCard      *fyne.Container
 	fileBgLayer   *fyne.Container
+	lastThumbRes  fyne.Resource
 	fileShade     *canvas.Rectangle
 	fileIcon      *widget.Label
 	fileName      *widget.Label
@@ -520,18 +521,34 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	}
 	r.fileIcon.SetText(icon)
 
-	// Фоновое превью для видео.
+	// Фоновое превью для видео. Не пересоздаём canvas.Image, пока ресурс
+	// миниатюры остаётся тем же, чтобы не плодить текстуры в кэше Fyne.
+	bgChanged := false
+	var shadeColor color.NRGBA
 	if kind == "video" && st.ThumbRes != nil {
-		img := canvas.NewImageFromResource(st.ThumbRes)
-		img.FillMode = canvas.ImageFillCover
-		r.fileBgLayer.Objects = []fyne.CanvasObject{img}
-		r.fileShade.FillColor = color.NRGBA{R: 0x10, G: 0x11, B: 0x14, A: 0x8F}
+		if r.lastThumbRes != st.ThumbRes {
+			img := canvas.NewImageFromResource(st.ThumbRes)
+			img.FillMode = canvas.ImageFillCover
+			r.fileBgLayer.Objects = []fyne.CanvasObject{img}
+			r.lastThumbRes = st.ThumbRes
+			bgChanged = true
+		}
+		shadeColor = color.NRGBA{R: 0x10, G: 0x11, B: 0x14, A: 0x8F}
 	} else {
-		r.fileBgLayer.Objects = nil
-		r.fileShade.FillColor = color.NRGBA{R: 0x1E, G: 0x1F, B: 0x23, A: 0x40}
+		if r.lastThumbRes != nil || len(r.fileBgLayer.Objects) > 0 {
+			r.fileBgLayer.Objects = nil
+			r.lastThumbRes = nil
+			bgChanged = true
+		}
+		shadeColor = color.NRGBA{R: 0x1E, G: 0x1F, B: 0x23, A: 0x40}
 	}
-	r.fileBgLayer.Refresh()
-	r.fileShade.Refresh()
+	if bgChanged {
+		r.fileBgLayer.Refresh()
+	}
+	if r.fileShade.FillColor != shadeColor {
+		r.fileShade.FillColor = shadeColor
+		r.fileShade.Refresh()
+	}
 
 	name := msg.FileName
 	if st.Meta != nil && st.Meta.Name != "" {
@@ -1177,12 +1194,16 @@ func (a *App) refreshFileSeeds(id string) {
 			if a.closing.Load() {
 				return
 			}
+			prevCard := a.getFileCard(id)
 			a.updateFileCard(id, func(s *fileCardRuntime) {
 				s.Seeds = len(seeds)
 				s.SeedsLoaded = true
 				m := meta
 				s.Meta = &m
 			})
+			if !prevCard.SeedsLoaded || prevCard.Seeds != len(seeds) {
+				a.refreshChatList(false)
+			}
 			stCard := a.getFileCard(id)
 			if stCard.ThumbRes == nil && !stCard.ThumbTried {
 				a.updateFileCard(id, func(s *fileCardRuntime) { s.ThumbTried = true })
@@ -1200,8 +1221,16 @@ func (a *App) refreshFileSeeds(id string) {
 								if a.closing.Load() {
 									return
 								}
-								a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbRes = res })
-								a.refreshChatList(false)
+								thumbChanged := false
+								a.updateFileCard(fid, func(s *fileCardRuntime) {
+									if s.ThumbRes != res {
+										s.ThumbRes = res
+										thumbChanged = true
+									}
+								})
+								if thumbChanged {
+									a.refreshChatList(false)
+								}
 							})
 							return
 						}
@@ -1209,7 +1238,6 @@ func (a *App) refreshFileSeeds(id string) {
 					a.updateFileCard(fid, func(s *fileCardRuntime) { s.ThumbTried = false })
 				}(id)
 			}
-			a.refreshChatList(false)
 		})
 	}()
 }

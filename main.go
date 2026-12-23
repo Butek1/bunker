@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os/exec"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -185,6 +186,8 @@ type App struct {
 }
 
 func main() {
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(120 * 1024 * 1024)
 	cfg := LoadConfig()
 
 	a := &App{
