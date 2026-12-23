@@ -154,7 +154,7 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 		"-bf", "0",
 		"-b:v", fmt.Sprintf("%dk", bitrate),
 		"-f", "rtsp",
-		"-rtsp_transport", "udp",
+		"-rtsp_transport", "tcp",
 		target,
 	)
 	return args, target, nil
@@ -171,7 +171,10 @@ func buildFFplayArgs(targetNick, mediaIP, mediaAuth string) ([]string, string) {
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 		"-framedrop",
-		"-rtsp_transport", "udp",
+		"-probesize", "32768",
+		"-analyzeduration", "0",
+		"-rw_timeout", "3000000",
+		"-rtsp_transport", "tcp",
 		"-window_title", "Экран: " + targetNick,
 		target,
 	}
@@ -328,7 +331,8 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth string) error {
 
 	args, _ := buildFFplayArgs(targetNick, mediaIP, mediaAuth)
 	cmd := exec.Command(ffplayPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	// Не скрываем окно ffplay: HideWindow (SW_HIDE) на Windows может скрыть
+	// SDL-окно, из-за чего видео не появляется на экране.
 	stderr := &limitedBuffer{max: 4096}
 	cmd.Stderr = stderr
 
@@ -369,6 +373,47 @@ func (s *Streamer) IsWatching(targetNick string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.viewers[targetNick] != nil
+}
+
+// StopViewer закрывает окно ffplay для указанного пользователя.
+func (s *Streamer) StopViewer(targetNick string) {
+	targetNick = strings.TrimSpace(targetNick)
+	if targetNick == "" {
+		return
+	}
+	s.mu.Lock()
+	p := s.viewers[targetNick]
+	if p != nil {
+		delete(s.viewers, targetNick)
+	}
+	s.mu.Unlock()
+	if p == nil {
+		return
+	}
+	p.intentional.Store(true)
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	select {
+	case <-p.done:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// SyncActiveStreams закрывает просмотрщики пользователей, у которых
+// трансляция больше не активна.
+func (s *Streamer) SyncActiveStreams(streamingNicks map[string]bool) {
+	s.mu.Lock()
+	var stale []string
+	for nick := range s.viewers {
+		if !streamingNicks[nick] {
+			stale = append(stale, nick)
+		}
+	}
+	s.mu.Unlock()
+	for _, nick := range stale {
+		s.StopViewer(nick)
+	}
 }
 
 // StopAllViewers закрывает все окна ffplay.

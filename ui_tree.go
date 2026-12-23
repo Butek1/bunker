@@ -305,6 +305,17 @@ func (a *App) applyRoster(r *Roster) {
 	}
 	a.roster = r
 
+	// Закрываем окна чужих стримов, которые уже завершились.
+	if a.streamer != nil {
+		streamingNicks := make(map[string]bool)
+		for _, u := range r.Users {
+			if u.Streaming {
+				streamingNicks[u.Name] = true
+			}
+		}
+		a.streamer.SyncActiveStreams(streamingNicks)
+	}
+
 	// Чат показывает текущий канал пользователя: при переходе в другую комнату
 	// (или возврате в корневое лобби) заголовок и лента обновляются автоматически.
 	selfCh := uint32(0)
