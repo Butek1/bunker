@@ -1,0 +1,378 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+const testWatchPartyToken = "test-wp-token"
+
+type watchPartyTestAPI struct {
+	t      *testing.T
+	base   string
+	client *http.Client
+	token  string
+}
+
+func newWatchPartyTestAPI(t *testing.T) *watchPartyTestAPI {
+	t.Helper()
+	uploads := filepath.Join(t.TempDir(), "uploads")
+	if err := os.MkdirAll(uploads, 0o755); err != nil {
+		t.Fatalf("не удалось создать uploads: %v", err)
+	}
+	srv := &fileServer{
+		token:        testWatchPartyToken,
+		uploadsDir:   uploads,
+		ttl:          time.Hour,
+		files:        make(map[string]*FileMeta),
+		seeds:        make(map[string]map[string]time.Time),
+		watchParties: make(map[string]*wpState),
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return &watchPartyTestAPI{
+		t:      t,
+		base:   ts.URL,
+		client: ts.Client(),
+		token:  testWatchPartyToken,
+	}
+}
+
+func (api *watchPartyTestAPI) request(method, path string, body any) (int, []byte) {
+	api.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			api.t.Fatalf("marshal body: %v", err)
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequest(method, api.base+path, reader)
+	if err != nil {
+		api.t.Fatalf("new request %s %s: %v", method, path, err)
+	}
+	req.Header.Set("X-Auth-Token", api.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := api.client.Do(req)
+	if err != nil {
+		api.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		api.t.Fatalf("read body %s %s: %v", method, path, err)
+	}
+	return resp.StatusCode, data
+}
+
+func (api *watchPartyTestAPI) upload(path string, data []byte) FileMeta {
+	api.t.Helper()
+	req, err := http.NewRequest(http.MethodPost, api.base+path, bytes.NewReader(data))
+	if err != nil {
+		api.t.Fatalf("new upload request: %v", err)
+	}
+	req.Header.Set("X-Auth-Token", api.token)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := api.client.Do(req)
+	if err != nil {
+		api.t.Fatalf("upload: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		api.t.Fatalf("read upload response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		api.t.Fatalf("upload status %d: %s", resp.StatusCode, body)
+	}
+	var meta FileMeta
+	if err := json.Unmarshal(body, &meta); err != nil {
+		api.t.Fatalf("decode FileMeta: %v (%s)", err, body)
+	}
+	return meta
+}
+
+func (api *watchPartyTestAPI) snapshot(method, path string, body any) wpSnapshot {
+	api.t.Helper()
+	status, data := api.request(method, path, body)
+	if status != http.StatusOK {
+		api.t.Fatalf("%s %s: status %d body=%s", method, path, status, data)
+	}
+	var snap wpSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		api.t.Fatalf("decode wpSnapshot: %v (%s)", err, data)
+	}
+	return snap
+}
+
+func approxEqual(got, want, tol float64) bool {
+	return math.Abs(got-want) <= tol
+}
+
+func requireApprox(t *testing.T, name string, got, want, tol float64) {
+	t.Helper()
+	if !approxEqual(got, want, tol) {
+		t.Fatalf("%s: получено %.4f, ожидалось %.4f (допуск %.4f)", name, got, want, tol)
+	}
+}
+
+func TestWatchPartyHTTPLifecycle(t *testing.T) {
+	api := newWatchPartyTestAPI(t)
+
+	// Без токена API недоступно.
+	unauthResp, err := api.client.Get(api.base + "/api/files?channel=7")
+	if err != nil {
+		t.Fatalf("unauthorized request: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("без токена ожидался 401, получен %d", unauthResp.StatusCode)
+	}
+
+	// 1. Загрузка видео и проверка ленты комнаты.
+	uploadPath := "/api/upload?name=" + url.QueryEscape("movie.mp4") +
+		"&channel=7&sender=" + url.QueryEscape("user1")
+	meta := api.upload(uploadPath, []byte("fake-mp4-payload-for-watch-party-test"))
+	if meta.ID == "" || meta.Name != "movie.mp4" || meta.ChannelID != 7 || meta.Sender != "user1" {
+		t.Fatalf("некорректные метаданные загрузки: %+v", meta)
+	}
+
+	status, data := api.request(http.MethodGet, "/api/files?channel=7", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/files status %d: %s", status, data)
+	}
+	var files []fileListEntry
+	if err := json.Unmarshal(data, &files); err != nil {
+		t.Fatalf("decode /api/files: %v (%s)", err, data)
+	}
+	if len(files) != 1 {
+		t.Fatalf("в ленте комнаты ожидался 1 файл, получено %d: %s", len(files), data)
+	}
+	if files[0].ID != meta.ID || files[0].Name != "movie.mp4" || files[0].Sender != "user1" || files[0].ChannelID != 7 {
+		t.Fatalf("некорректная запись ленты: %+v", files[0])
+	}
+	status, data = api.request(http.MethodGet, "/api/files?channel=8", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/files?channel=8 status %d: %s", status, data)
+	}
+	var otherFiles []fileListEntry
+	if err := json.Unmarshal(data, &otherFiles); err != nil {
+		t.Fatalf("decode /api/files?channel=8: %v (%s)", err, data)
+	}
+	if len(otherFiles) != 0 {
+		t.Fatalf("в чужой комнате не должно быть файлов: %+v", otherFiles)
+	}
+
+	id := meta.ID
+	wpPath := "/api/wp/" + id
+
+	// 2. user1 создаёт совместный просмотр.
+	createSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:     "user1",
+		Action:   "create",
+		Progress: 100,
+		Position: 0,
+	})
+	if !createSnap.Active || createSnap.Host != "user1" || createSnap.Playing {
+		t.Fatalf("некорректный снимок после create: %+v", createSnap)
+	}
+	requireApprox(t, "create position", createSnap.Position, 0, 1e-6)
+	if createSnap.Seq <= 0 {
+		t.Fatalf("после create ожидался положительный seq: %+v", createSnap)
+	}
+	if m := createSnap.Members["user1"]; m == nil || m.Progress != 100 || !m.Ready {
+		t.Fatalf("user1 должен быть готов после create: %+v", createSnap.Members)
+	}
+	lastSeq := createSnap.Seq
+
+	// 3. butek присоединяется и обновляет прогресс загрузки до 100%.
+	joinSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:     "butek",
+		Action:   "join",
+		Progress: 50,
+	})
+	if joinSnap.Seq <= lastSeq {
+		t.Fatalf("seq не увеличился после join: было %d, стало %d", lastSeq, joinSnap.Seq)
+	}
+	if joinSnap.Host != "user1" || !joinSnap.Active {
+		t.Fatalf("некорректный снимок после join: %+v", joinSnap)
+	}
+	if len(joinSnap.Members) != 2 {
+		t.Fatalf("ожидалось 2 участника, получено %+v", joinSnap.Members)
+	}
+	if m := joinSnap.Members["butek"]; m == nil || m.Progress != 50 || m.Ready {
+		t.Fatalf("некорректное состояние butek после join: %+v", joinSnap.Members["butek"])
+	}
+	lastSeq = joinSnap.Seq
+
+	progressSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:     "butek",
+		Action:   "progress",
+		Progress: 100,
+	})
+	if progressSnap.Seq <= lastSeq {
+		t.Fatalf("seq не увеличился после progress: было %d, стало %d", lastSeq, progressSnap.Seq)
+	}
+	if m := progressSnap.Members["butek"]; m == nil || m.Progress != 100 || !m.Ready {
+		t.Fatalf("butek должен получить 100%% после progress: %+v", progressSnap.Members["butek"])
+	}
+	lastSeq = progressSnap.Seq
+
+	// 4. user1 запускает воспроизведение; сервер увеличивает Position во времени.
+	const playStart = 12.5
+	playSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:     "user1",
+		Action:   "play",
+		Progress: 100,
+		Position: playStart,
+	})
+	if playSnap.Seq <= lastSeq {
+		t.Fatalf("seq не увеличился после play: было %d, стало %d", lastSeq, playSnap.Seq)
+	}
+	if !playSnap.Playing {
+		t.Fatalf("после play ожидалось playing=true: %+v", playSnap)
+	}
+	requireApprox(t, "play position", playSnap.Position, playStart, 0.25)
+	lastSeq = playSnap.Seq
+
+	startedAt := time.Now()
+	time.Sleep(1200 * time.Millisecond)
+	elapsed := time.Since(startedAt).Seconds()
+	getPlaying := api.snapshot(http.MethodGet, wpPath, nil)
+	if getPlaying.Seq != lastSeq {
+		t.Fatalf("GET не должен менять seq: ожидалось %d, получено %d", lastSeq, getPlaying.Seq)
+	}
+	if !getPlaying.Playing {
+		t.Fatalf("во время воспроизведения ожидалось playing=true: %+v", getPlaying)
+	}
+	if getPlaying.Position < playStart+1.0 {
+		t.Fatalf("Position не увеличилась за %.2f с: старт %.2f, сейчас %.2f", elapsed, playStart, getPlaying.Position)
+	}
+	if getPlaying.Position > playStart+elapsed+1.0 {
+		t.Fatalf("Position увеличилась слишком сильно за %.2f с: старт %.2f, сейчас %.2f", elapsed, playStart, getPlaying.Position)
+	}
+	expectedPlayingPos := playStart + elapsed
+	requireApprox(t, "extrapolated position", getPlaying.Position, expectedPlayingPos, 0.75)
+
+	// 5. Пауза, перемотка на 42.5 с и проверка синхронизации состояния.
+	pausePos := getPlaying.Position
+	pauseSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:     "user1",
+		Action:   "pause",
+		Progress: 100,
+		Position: pausePos,
+	})
+	if pauseSnap.Seq <= lastSeq {
+		t.Fatalf("seq не увеличился после pause: было %d, стало %d", lastSeq, pauseSnap.Seq)
+	}
+	if pauseSnap.Playing {
+		t.Fatalf("после pause ожидалось playing=false: %+v", pauseSnap)
+	}
+	requireApprox(t, "pause position", pauseSnap.Position, pausePos, 0.25)
+	lastSeq = pauseSnap.Seq
+
+	time.Sleep(150 * time.Millisecond)
+	pausedGet := api.snapshot(http.MethodGet, wpPath, nil)
+	if pausedGet.Seq != lastSeq || pausedGet.Playing {
+		t.Fatalf("после паузы состояние должно оставаться неизменным: %+v", pausedGet)
+	}
+	requireApprox(t, "paused position stable", pausedGet.Position, pausePos, 0.25)
+
+	const seekPos = 42.5
+	seekSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:     "butek",
+		Action:   "seek",
+		Progress: 100,
+		Position: seekPos,
+	})
+	if seekSnap.Seq <= lastSeq {
+		t.Fatalf("seq не увеличился после seek: было %d, стало %d", lastSeq, seekSnap.Seq)
+	}
+	if seekSnap.Playing {
+		t.Fatalf("после seek на паузе ожидалось playing=false: %+v", seekSnap)
+	}
+	requireApprox(t, "seek position", seekSnap.Position, seekPos, 1e-6)
+	if seekSnap.Host != "user1" {
+		t.Fatalf("хост должен остаться user1: %+v", seekSnap)
+	}
+	lastSeq = seekSnap.Seq
+
+	syncSnap := api.snapshot(http.MethodGet, wpPath, nil)
+	if syncSnap.Seq != lastSeq || syncSnap.Playing {
+		t.Fatalf("состояние не синхронизировано после seek: %+v", syncSnap)
+	}
+	requireApprox(t, "synced seek position", syncSnap.Position, seekPos, 1e-6)
+	if len(syncSnap.Members) != 2 {
+		t.Fatalf("ожидались оба участника после seek: %+v", syncSnap.Members)
+	}
+
+	// 6. user1 выходит — сеанс остаётся активным, хост переходит к butek.
+	leaveSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:   "user1",
+		Action: "leave",
+	})
+	if leaveSnap.Seq <= lastSeq {
+		t.Fatalf("seq не увеличился после leave: было %d, стало %d", lastSeq, leaveSnap.Seq)
+	}
+	if !leaveSnap.Active {
+		t.Fatalf("сеанс должен оставаться активным для butek: %+v", leaveSnap)
+	}
+	if leaveSnap.Host != "butek" {
+		t.Fatalf("хост должен перейти к butek: %+v", leaveSnap)
+	}
+	if len(leaveSnap.Members) != 1 || leaveSnap.Members["butek"] == nil {
+		t.Fatalf("после выхода user1 должен остаться только butek: %+v", leaveSnap.Members)
+	}
+	if leaveSnap.Members["user1"] != nil {
+		t.Fatalf("user1 не должен присутствовать после leave: %+v", leaveSnap.Members)
+	}
+	if leaveSnap.Playing {
+		t.Fatalf("сеанс должен оставаться на паузе: %+v", leaveSnap)
+	}
+	requireApprox(t, "leave position", leaveSnap.Position, seekPos, 1e-6)
+	lastSeq = leaveSnap.Seq
+
+	// Повторный вход user1 получает актуальную позицию и состояние.
+	rejoinSnap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick:     "user1",
+		Action:   "join",
+		Progress: 100,
+	})
+	if rejoinSnap.Seq <= lastSeq {
+		t.Fatalf("seq не увеличился после повторного join: было %d, стало %d", lastSeq, rejoinSnap.Seq)
+	}
+	if !rejoinSnap.Active || rejoinSnap.Host != "butek" || rejoinSnap.Playing {
+		t.Fatalf("некорректное состояние после повторного входа user1: %+v", rejoinSnap)
+	}
+	requireApprox(t, "rejoin position", rejoinSnap.Position, seekPos, 1e-6)
+	if len(rejoinSnap.Members) != 2 || rejoinSnap.Members["user1"] == nil {
+		t.Fatalf("после повторного входа ожидались оба участника: %+v", rejoinSnap.Members)
+	}
+
+	finalSnap := api.snapshot(http.MethodGet, wpPath, nil)
+	if finalSnap.Seq != rejoinSnap.Seq || finalSnap.Host != "butek" || finalSnap.Playing {
+		t.Fatalf("GET после повторного входа вернул другое состояние: %+v", finalSnap)
+	}
+	requireApprox(t, "final position", finalSnap.Position, seekPos, 1e-6)
+	if len(finalSnap.Members) != 2 {
+		t.Fatalf("в финальном снимке ожидались оба участника: %+v", finalSnap.Members)
+	}
+	for _, nick := range []string{"user1", "butek"} {
+		if m := finalSnap.Members[nick]; m == nil || m.Progress != 100 || !m.Ready {
+			t.Fatalf("участник %s должен быть готов: %s", nick, fmt.Sprint(finalSnap.Members))
+		}
+	}
+}

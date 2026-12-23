@@ -175,6 +175,10 @@ type App struct {
 	reconnectActive  bool
 	reconnectGen     int
 
+	// Текущая попытка подключения фоновая (авто-вход или автопереподключение):
+	// ошибки показываются статусом, без модального окна.
+	connectBackground bool
+
 	// Сериализация смены микрофона.
 	micOpMu sync.Mutex
 	micReq  atomic.Int64
@@ -332,7 +336,7 @@ func main() {
 					return
 				}
 				if a.cfg.AutoOnline && !a.connected && !a.connecting {
-					a.startConnect()
+					a.startAutoConnect()
 				}
 			})
 		})

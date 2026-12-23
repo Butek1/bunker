@@ -17,6 +17,7 @@ func (a *App) onConnectClick() {
 	}
 	if a.connected {
 		a.cancelAutoReconnect()
+		a.connectBackground = false
 		a.pendingConnectAfterDisconnect = false
 		a.disconnecting = true
 		a.updateConnectButton()
@@ -28,6 +29,7 @@ func (a *App) onConnectClick() {
 		return
 	}
 	a.cancelAutoReconnect()
+	a.connectBackground = false
 	a.startConnect()
 }
 
@@ -60,9 +62,16 @@ func (a *App) scheduleAutoReconnect() {
 			if a.connected || a.connecting || a.disconnecting {
 				return
 			}
-			a.startConnect()
+			a.startAutoConnect()
 		})
 	})
+}
+
+// startAutoConnect запускает фоновое подключение (авто-вход или
+// автопереподключение). При неудаче показывается статус вместо диалога.
+func (a *App) startAutoConnect() {
+	a.connectBackground = true
+	a.startConnect()
 }
 
 // startConnect запускает подключение к активному серверу (вызывается в UI-потоке).
@@ -109,6 +118,10 @@ func (a *App) setStatusNote(text string, isError bool) {
 
 // handleConnectionChange вызывается в UI-потоке (через fyne.Do).
 func (a *App) handleConnectionChange(connected bool, reason string) {
+	wasConnected := a.connected
+	background := a.connectBackground || a.reconnectActive
+	autoOnline := a.cfg != nil && a.cfg.AutoOnline
+
 	a.connecting = false
 	a.disconnecting = false
 	a.statusNote = ""
@@ -120,6 +133,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 
 	if connected {
 		a.cancelAutoReconnect()
+		a.connectBackground = false
 		a.connected = true
 		// Сразу после подключения отправляем актуальный пользовательский статус
 		// и восстанавливаем/сбрасываем флаг стрима [STREAM] в комментарии профиля.
@@ -132,17 +146,21 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 	} else {
 		a.connected = false
 		if reason != "" && !a.closing.Load() {
-			// Неожиданный обрыв: показываем ошибку только при первом сбое,
-			// затем автоматически переподключаемся без спама диалогами.
-			if !a.reconnectActive {
+			// Фоновая попытка подключения, авто-вход, автопереподключение или
+			// неожиданный обрыв: не показываем модальное окно, а пишем статус
+			// и повторяем подключение в фоне.
+			shouldRetry := background || wasConnected || autoOnline
+			if shouldRetry {
+				if !reconnect {
+					a.scheduleAutoReconnect()
+				}
+				a.statusNote = "Не удалось подключиться к Mumble: сервер недоступен"
+				a.statusNoteErr = true
+			} else if !a.reconnectActive {
 				dialog.ShowError(errors.New(reason), a.win)
 			}
-			if !reconnect {
-				a.scheduleAutoReconnect()
-				a.statusNote = "Переподключение через 4 с…"
-				a.statusNoteErr = false
-			}
 		}
+		a.connectBackground = false
 	}
 
 	a.updateConnectButton()
@@ -155,7 +173,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 
 	if !connected && reconnect && !a.closing.Load() {
 		a.cancelAutoReconnect()
-		a.startConnect()
+		a.startAutoConnect()
 	}
 }
 

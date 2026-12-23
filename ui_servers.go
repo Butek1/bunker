@@ -119,6 +119,7 @@ func (a *App) selectServer(id string) {
 	if id == a.cfg.ActiveServerID {
 		if !a.connected && !a.connecting && !a.disconnecting {
 			a.cancelAutoReconnect()
+			a.connectBackground = false
 			a.startConnect()
 		}
 		return
@@ -154,6 +155,7 @@ func (a *App) selectServer(id string) {
 		}
 		return
 	}
+	a.connectBackground = false
 	a.startConnect()
 }
 
