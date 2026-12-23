@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const createNoWindow = 0x08000000 // CREATE_NO_WINDOW: без консоли, но SDL-окно ffplay видно
+
 // streamEncoders — список поддерживаемых кодировщиков для UI и настроек.
 var streamEncoders = []string{
 	"x264",
@@ -333,8 +335,9 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth string) error {
 
 	args, _ := buildFFplayArgs(targetNick, mediaIP, mediaAuth)
 	cmd := exec.Command(ffplayPath, args...)
-	// Не скрываем окно ffplay: HideWindow (SW_HIDE) на Windows может скрыть
-	// SDL-окно, из-за чего видео не появляется на экране.
+	// Не используем HideWindow (SW_HIDE скрывает и SDL-окно), но подавляем
+	// консольное окно ffplay через CREATE_NO_WINDOW.
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 	stderr := &limitedBuffer{max: 4096}
 	cmd.Stderr = stderr
 
