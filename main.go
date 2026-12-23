@@ -151,6 +151,7 @@ type App struct {
 	bufferLabel        *widget.Label
 	streamEncSelect    *widget.Select
 	streamPlayerSelect *widget.Select
+	streamResSelect    *widget.Select
 	streamFPSSlider    *widget.Slider
 	streamBitSlider    *widget.Slider
 	streamFPSLabel     *widget.Label

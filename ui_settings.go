@@ -496,6 +496,39 @@ func streamPlayerFromLabel(label string) string {
 	return StreamPlayerMPV
 }
 
+const (
+	streamResAutoLabel = "Весь экран (родное)"
+	streamRes1080Label = "1920x1080 (Full HD)"
+	streamRes900Label  = "1600x900"
+	streamRes720Label  = "1280x720 (HD)"
+)
+
+func streamResolutionLabel(resolution string) string {
+	switch normalizeStreamResolution(resolution) {
+	case StreamResolution1080p:
+		return streamRes1080Label
+	case StreamResolution900p:
+		return streamRes900Label
+	case StreamResolution720p:
+		return streamRes720Label
+	default:
+		return streamResAutoLabel
+	}
+}
+
+func streamResolutionFromLabel(label string) string {
+	switch label {
+	case streamRes1080Label:
+		return StreamResolution1080p
+	case streamRes900Label:
+		return StreamResolution900p
+	case streamRes720Label:
+		return StreamResolution720p
+	default:
+		return StreamResolutionAuto
+	}
+}
+
 func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 	enc := a.cfg.StreamEncoder
 	if !isSupportedEncoder(enc) {
@@ -512,6 +545,17 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 			return
 		}
 		a.cfg.StreamPlayer = streamPlayerFromLabel(label)
+		a.saveConfig()
+	}
+
+	a.streamResSelect = widget.NewSelect(
+		[]string{streamResAutoLabel, streamRes1080Label, streamRes900Label, streamRes720Label}, nil)
+	a.streamResSelect.SetSelected(streamResolutionLabel(a.cfg.StreamResolution))
+	a.streamResSelect.OnChanged = func(label string) {
+		if a.updatingUI || label == "" {
+			return
+		}
+		a.cfg.StreamResolution = streamResolutionFromLabel(label)
 		a.saveConfig()
 	}
 
@@ -565,9 +609,11 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 
 	content := container.NewVBox(
 		sectionTitle("Стрим экрана"),
-		mutedLabel("Кодировщик, частота кадров, битрейт трансляции и плеер просмотра."),
+		mutedLabel("Кодировщик, разрешение, частота кадров, битрейт трансляции и плеер просмотра."),
 		widget.NewLabel("Кодировщик"),
 		a.streamEncSelect,
+		widget.NewLabel("Разрешение стрима"),
+		a.streamResSelect,
 		widget.NewLabel("Плеер просмотра стрима"),
 		a.streamPlayerSelect,
 		a.streamFPSLabel,

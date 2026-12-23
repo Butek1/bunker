@@ -132,12 +132,27 @@ func clampInt(v, lo, hi int) int {
 
 // StreamSettings — параметры запуска трансляции экрана.
 type StreamSettings struct {
-	FPS       int
-	Bitrate   int
-	Encoder   string
-	MediaIP   string
-	MediaAuth string // "user:pass" для MediaMTX, пусто — без авторизации
-	Nick      string
+	FPS        int
+	Bitrate    int
+	Encoder    string
+	Resolution string // "auto" или "1920x1080"/"1600x900"/"1280x720"
+	MediaIP    string
+	MediaAuth  string // "user:pass" для MediaMTX, пусто — без авторизации
+	Nick       string
+}
+
+// streamScaleFilter возвращает фильтр масштабирования для выбранного разрешения.
+func streamScaleFilter(resolution string) string {
+	switch normalizeStreamResolution(resolution) {
+	case StreamResolution1080p:
+		return "scale=1920:1080:flags=fast_bilinear"
+	case StreamResolution900p:
+		return "scale=1600:900:flags=fast_bilinear"
+	case StreamResolution720p:
+		return "scale=1280:720:flags=fast_bilinear"
+	default:
+		return ""
+	}
 }
 
 // buildFFmpegArgs собирает аргументы ffmpeg для захвата экрана и отправки по RTSP.
@@ -153,13 +168,17 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	}
 	target = screenStreamURL(s.MediaIP, s.Nick, s.MediaAuth)
 
+	// Захватываем весь рабочий стол без жёсткого -video_size, чтобы не обрезать
+	// мониторы 2K/4K; при выбранном разрешении масштабируем фильтром.
 	args = []string{
 		"-f", "gdigrab",
 		"-framerate", strconv.Itoa(fps),
-		"-video_size", "1920x1080",
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 		"-i", "desktop",
+	}
+	if vf := streamScaleFilter(s.Resolution); vf != "" {
+		args = append(args, "-vf", vf)
 	}
 	args = append(args, codec...)
 	args = append(args,

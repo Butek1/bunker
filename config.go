@@ -22,15 +22,16 @@ type ServerEntry struct {
 // Config хранит все пользовательские настройки MiniDiscord.
 // Файл config.json лежит рядом с исполняемым файлом программы.
 type Config struct {
-	MumbleAddr    string `json:"MumbleAddr"`
-	MediaMTXIP    string `json:"MediaMTXIP"`
-	Nickname      string `json:"Nickname"`
-	SelectedMic   string `json:"SelectedMic"`
-	AutoOnline    bool   `json:"AutoOnline"`
-	StreamFPS     int    `json:"StreamFPS"`
-	StreamBitrate int    `json:"StreamBitrate"`
-	StreamEncoder string `json:"StreamEncoder"`
-	StreamPlayer  string `json:"StreamPlayer"` // "mpv" или "ffplay"
+	MumbleAddr       string `json:"MumbleAddr"`
+	MediaMTXIP       string `json:"MediaMTXIP"`
+	Nickname         string `json:"Nickname"`
+	SelectedMic      string `json:"SelectedMic"`
+	AutoOnline       bool   `json:"AutoOnline"`
+	StreamFPS        int    `json:"StreamFPS"`
+	StreamBitrate    int    `json:"StreamBitrate"`
+	StreamEncoder    string `json:"StreamEncoder"`
+	StreamPlayer     string `json:"StreamPlayer"`     // "mpv" или "ffplay"
+	StreamResolution string `json:"StreamResolution"` // "auto", "1920x1080", "1600x900", "1280x720"
 
 	// Серверы (панель серверов слева) и активный сервер.
 	Servers        []ServerEntry `json:"Servers"`
@@ -70,15 +71,16 @@ type Config struct {
 // DefaultConfig возвращает настройки по умолчанию.
 func DefaultConfig() *Config {
 	return &Config{
-		MumbleAddr:    "127.0.0.1:64738",
-		MediaMTXIP:    "127.0.0.1",
-		Nickname:      "user1",
-		SelectedMic:   "",
-		AutoOnline:    false,
-		StreamFPS:     30,
-		StreamBitrate: 4500,
-		StreamEncoder: "x264",
-		StreamPlayer:  StreamPlayerMPV,
+		MumbleAddr:       "127.0.0.1:64738",
+		MediaMTXIP:       "127.0.0.1",
+		Nickname:         "user1",
+		SelectedMic:      "",
+		AutoOnline:       false,
+		StreamFPS:        30,
+		StreamBitrate:    4500,
+		StreamEncoder:    "x264",
+		StreamPlayer:     StreamPlayerMPV,
+		StreamResolution: StreamResolutionAuto,
 
 		SelectedOutputDevice: "",
 		MasterOutputVolume:   100,
@@ -125,6 +127,29 @@ func normalizeStreamPlayer(player string) string {
 		return StreamPlayerFFplay
 	default:
 		return StreamPlayerMPV
+	}
+}
+
+// Разрешения трансляции экрана.
+const (
+	StreamResolutionAuto  = "auto"
+	StreamResolution1080p = "1920x1080"
+	StreamResolution900p  = "1600x900"
+	StreamResolution720p  = "1280x720"
+)
+
+// normalizeStreamResolution приводит значение к одному из допустимых разрешений
+// (по умолчанию "auto" — родное разрешение экрана).
+func normalizeStreamResolution(resolution string) string {
+	switch strings.ToLower(strings.TrimSpace(resolution)) {
+	case StreamResolution1080p:
+		return StreamResolution1080p
+	case StreamResolution900p:
+		return StreamResolution900p
+	case StreamResolution720p:
+		return StreamResolution720p
+	default:
+		return StreamResolutionAuto
 	}
 }
 
@@ -202,6 +227,7 @@ func normalizeConfig(c *Config) {
 		c.StreamEncoder = def.StreamEncoder
 	}
 	c.StreamPlayer = normalizeStreamPlayer(c.StreamPlayer)
+	c.StreamResolution = normalizeStreamResolution(c.StreamResolution)
 
 	// Серверы: при первом запуске (или миграции старого config.json)
 	// создаём запись из текущих MumbleAddr/MediaMTXIP.

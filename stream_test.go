@@ -87,6 +87,32 @@ func TestBuildFFmpegArgsUsesRTSPOverTCP(t *testing.T) {
 	if !containsArgPair(args, "-rtsp_transport", "tcp") {
 		t.Fatalf("ffmpeg должен использовать RTSP поверх TCP: %v", args)
 	}
+	if slices.Contains(args, "-video_size") {
+		t.Fatalf("gdigrab не должен получать жёсткий -video_size: %v", args)
+	}
+	if slices.Contains(args, "-vf") {
+		t.Fatalf("для auto-разрешения фильтр масштабирования не нужен: %v", args)
+	}
+}
+
+func TestBuildFFmpegArgsResolution(t *testing.T) {
+	args, _, err := buildFFmpegArgs(StreamSettings{
+		FPS:        30,
+		Bitrate:    2500,
+		Encoder:    "x264",
+		Resolution: "1600x900",
+		MediaIP:    "127.0.0.1",
+		Nick:       "user1",
+	})
+	if err != nil {
+		t.Fatalf("buildFFmpegArgs: %v", err)
+	}
+	if slices.Contains(args, "-video_size") {
+		t.Fatalf("не должно быть -video_size: %v", args)
+	}
+	if !containsArgPair(args, "-vf", "scale=1600:900:flags=fast_bilinear") {
+		t.Fatalf("нет фильтра масштабирования для 1600x900: %v", args)
+	}
 }
 
 func containsArgPair(args []string, name, value string) bool {
