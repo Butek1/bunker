@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -20,8 +21,9 @@ import (
 )
 
 var (
-	kernel32DLL      = syscall.NewLazyDLL("kernel32.dll")
-	procWaitNamedPip = kernel32DLL.NewProc("WaitNamedPipeW")
+	kernel32DLL       = syscall.NewLazyDLL("kernel32.dll")
+	procWaitNamedPipe = kernel32DLL.NewProc("WaitNamedPipeW")
+	procPeekNamedPipe = kernel32DLL.NewProc("PeekNamedPipe")
 )
 
 // waitNamedPipe ожидает появления именованного канала Windows до timeoutMs миллисекунд.
@@ -30,7 +32,7 @@ func waitNamedPipe(pipePath string, timeoutMs uint32) bool {
 	if err != nil {
 		return false
 	}
-	r, _, _ := procWaitNamedPip.Call(uintptr(unsafe.Pointer(ptr)), uintptr(timeoutMs))
+	r, _, _ := procWaitNamedPipe.Call(uintptr(unsafe.Pointer(ptr)), uintptr(timeoutMs))
 	return r != 0
 }
 
@@ -64,6 +66,7 @@ type mpvPartyPlayer = MPVController
 // MPVController управляет одним локальным окном mpv.exe через Windows Named Pipe (JSON IPC).
 type MPVController struct {
 	mu            sync.Mutex
+	sendMu        sync.Mutex
 	fileID        string
 	pipePath      string
 	cmd           *exec.Cmd
@@ -140,6 +143,48 @@ func StartMPVParty(fileID, localPath string, startPaused bool, startPos float64,
 	return ctrl, nil
 }
 
+// pipePollReader читает named pipe mpv, не оставляя в ядре Windows
+// блокирующийся ReadFile. На синхронном дескрипторе named pipe одновременные
+// ReadFile и WriteFile сериализуются: если висит ReadFile, а mpv на паузе
+// ничего не пишет, команда play/pause/seek зависает навсегда. Поэтому сначала
+// проверяем доступные байты через PeekNamedPipe и читаем только когда они есть.
+type pipePollReader struct {
+	f *os.File
+	c *MPVController
+}
+
+func (r *pipePollReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if r.c.isClosed() {
+			return 0, io.EOF
+		}
+		var avail uint32
+		ok, _, callErr := procPeekNamedPipe.Call(
+			r.f.Fd(), 0, 0, 0, uintptr(unsafe.Pointer(&avail)), 0,
+		)
+		if ok == 0 {
+			if r.c.isClosed() {
+				return 0, io.EOF
+			}
+			if callErr != nil {
+				return 0, callErr
+			}
+			return 0, io.EOF
+		}
+		if avail > 0 {
+			n := len(p)
+			if uint64(avail) < uint64(n) {
+				n = int(avail)
+			}
+			return r.f.Read(p[:n])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func (c *MPVController) connectAndLoop() {
 	var f *os.File
 	for i := 0; i < 40; i++ {
@@ -171,7 +216,7 @@ func (c *MPVController) connectAndLoop() {
 	c.sendRaw(`{"command":["observe_property",1,"pause"]}`)
 	c.sendRaw(`{"command":["observe_property",2,"time-pos"]}`)
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(&pipePollReader{f: f, c: c})
 	scanner.Buffer(make([]byte, 64*1024), 256*1024)
 	for scanner.Scan() {
 		if c.isClosed() {
@@ -222,11 +267,14 @@ func (c *MPVController) connectAndLoop() {
 					c.mu.Lock()
 					changed := c.paused != paused
 					c.paused = paused
-					suppressed := time.Now().Before(c.suppressUntil)
 					pos := c.lastPos
 					c.mu.Unlock()
 
-					if changed && !suppressed && c.OnLocalAction != nil {
+					// Эхо собственной удалённой команды не проходит проверку
+					// changed (c.paused уже обновлён оптимистично), поэтому
+					// локальный пользователь может ставить паузу/плей сразу
+					// после синхронизации — событие не подавляем.
+					if changed && c.OnLocalAction != nil {
 						act := "play"
 						if paused {
 							act = "pause"
@@ -239,26 +287,48 @@ func (c *MPVController) connectAndLoop() {
 	}
 }
 
-func (c *MPVController) sendRaw(jsonLine string) {
+func (c *MPVController) sendRaw(jsonLine string) bool {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	c.mu.Lock()
 	f := c.pipe
+	closed := c.closed
 	c.mu.Unlock()
-	if f == nil {
-		return
+	if f == nil || closed {
+		return false
 	}
-	_, _ = f.Write([]byte(jsonLine + "\n"))
+	_, err := f.Write([]byte(jsonLine + "\n"))
+	return err == nil
 }
 
 // ApplyRemoteCommand применяет команду от другого участника (play/pause/seek),
 // временно подавляя обратную отправку (suppressUntil), чтобы избежать эха.
 func (c *MPVController) ApplyRemoteCommand(action string, position float64) {
 	c.mu.Lock()
+	// Канал ещё не готов (mpv только запускается) — не меняем оптимистично
+	// состояние, чтобы следующий опрос повторил команду после подключения.
+	if c.pipe == nil || c.closed {
+		c.mu.Unlock()
+		return
+	}
 	c.suppressUntil = time.Now().Add(900 * time.Millisecond)
 	diff := position - c.lastPos
 	if diff < 0 {
 		diff = -diff
 	}
-	needSeek := position >= 0 && (action == "seek" || diff > 1.5)
+	needSeek := false
+	if position >= 0 {
+		switch action {
+		case "seek":
+			needSeek = true
+		case "play", "pause":
+			// Синхронизируем точку старта/паузы, чтобы у всех была одна
+			// позиция, а не расхождение до 1.5 с.
+			needSeek = diff > 0.25
+		default:
+			needSeek = diff > 1.5
+		}
+	}
 	if needSeek {
 		c.lastPos = position
 	}
@@ -270,13 +340,17 @@ func (c *MPVController) ApplyRemoteCommand(action string, position float64) {
 	}
 	c.mu.Unlock()
 
+	if action == "pause" {
+		c.sendRaw(`{"command":["set_property","pause",true]}`)
+		if needSeek {
+			c.sendRaw(fmt.Sprintf(`{"command":["seek",%.3f,"absolute"]}`, position))
+		}
+		return
+	}
 	if needSeek {
 		c.sendRaw(fmt.Sprintf(`{"command":["seek",%.3f,"absolute"]}`, position))
 	}
-	switch action {
-	case "pause":
-		c.sendRaw(`{"command":["set_property","pause",true]}`)
-	case "play":
+	if action == "play" {
 		c.sendRaw(`{"command":["set_property","pause",false]}`)
 	}
 }
@@ -682,7 +756,7 @@ func (a *App) reconcileWatchPartyWithSnapshot(fileID string, channelID uint32, s
 		localPlaying := !paused
 		stateChanged := snap.Playing != localPlaying
 		diff := math.Abs(snap.Position - localPos)
-		if stateChanged || diff > 1.5 {
+		if stateChanged || diff > 0.75 {
 			action := "pause"
 			if snap.Playing {
 				action = "play"
@@ -713,10 +787,10 @@ type wpPollTarget struct {
 	pct       int
 }
 
-// watchPartyPollLoop опрашивает FileServer: активный просмотр каждые 450 мс,
-// видеокарточки открытой комнаты — раз в ~2.25 с.
+// watchPartyPollLoop опрашивает FileServer: активный просмотр каждые 250 мс,
+// видеокарточки открытой комнаты — раз в ~1.75 с.
 func (a *App) watchPartyPollLoop() {
-	ticker := time.NewTicker(450 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	tick := 0
 	for range ticker.C {
@@ -724,7 +798,7 @@ func (a *App) watchPartyPollLoop() {
 			return
 		}
 		tick++
-		a.pollWatchPartiesOnce(tick%5 == 1)
+		a.pollWatchPartiesOnce(tick%7 == 1)
 	}
 }
 
