@@ -173,7 +173,9 @@ func buildFFplayArgs(targetNick, mediaIP, mediaAuth string) ([]string, string) {
 		"-framedrop",
 		"-probesize", "32768",
 		"-analyzeduration", "0",
-		"-rw_timeout", "3000000",
+		// RTSP-демультиплексор ffplay понимает -timeout (мкс), а не -rw_timeout:
+		// последний приводит к ошибке «Option rw_timeout not found» и мгновенному выходу.
+		"-timeout", "3000000",
 		"-rtsp_transport", "tcp",
 		"-window_title", "Экран: " + targetNick,
 		target,
