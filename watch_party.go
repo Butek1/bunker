@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +54,8 @@ type watchPartyState struct {
 	UpdatedAt    time.Time
 	LastReported int
 	Members      map[string]WatchPartyMember
+	SelfNick     string
+	NetErr       bool
 }
 
 // mpvPartyPlayer оборачивает MPVController для активного сеанса Watch Party.
@@ -284,6 +287,13 @@ func (c *MPVController) isClosed() bool {
 	return c.closed
 }
 
+// getState возвращает последнюю известную позицию и состояние паузы mpv.
+func (c *MPVController) getState() (pos float64, paused bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastPos, c.paused
+}
+
 // Close закрывает IPC-канал и завершает процесс mpv.exe.
 func (c *MPVController) Close() {
 	c.mu.Lock()
@@ -374,7 +384,7 @@ func (a *App) findChatFileMessage(fileID string) (ChatMessage, bool) {
 
 // onWatchPartyCreate — кнопка «🍿 Создать общий просмотр» на карточке видео.
 func (a *App) onWatchPartyCreate(msg ChatMessage) {
-	if !a.connected || msg.FileID == "" {
+	if msg.FileID == "" || a.p2p == nil {
 		return
 	}
 	selfNick := a.chatSelfNick()
@@ -387,8 +397,11 @@ func (a *App) onWatchPartyCreate(msg ChatMessage) {
 	st.Joined = true
 	st.Playing = false
 	st.Position = 0
+	st.UpdatedAt = time.Now()
 	st.FileName = msg.FileName
 	st.LastReported = pct
+	st.SelfNick = selfNick
+	st.NetErr = false
 	st.Members[selfNick] = WatchPartyMember{
 		Nick:     selfNick,
 		Progress: pct,
@@ -396,9 +409,7 @@ func (a *App) onWatchPartyCreate(msg ChatMessage) {
 	}
 	a.wpMu.Unlock()
 
-	go func() {
-		_ = a.mumble.SendWatchPartyEvent(msg.ChannelID, msg.FileID, "create", pct, 0)
-	}()
+	a.postWatchPartyAction(msg.FileID, selfNick, "create", pct, 0, false, msg.ChannelID, msg.FileName)
 
 	if pct < 100 {
 		a.startFileDownload(msg, false)
@@ -408,7 +419,7 @@ func (a *App) onWatchPartyCreate(msg ChatMessage) {
 
 // onWatchPartyJoin — кнопка «➕ Присоединиться» на карточке видео.
 func (a *App) onWatchPartyJoin(msg ChatMessage) {
-	if !a.connected || msg.FileID == "" {
+	if msg.FileID == "" || a.p2p == nil {
 		return
 	}
 	selfNick := a.chatSelfNick()
@@ -420,6 +431,8 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 	st.Joined = true
 	st.FileName = msg.FileName
 	st.LastReported = pct
+	st.SelfNick = selfNick
+	st.NetErr = false
 	st.Members[selfNick] = WatchPartyMember{
 		Nick:     selfNick,
 		Progress: pct,
@@ -434,9 +447,7 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 	st.UpdatedAt = time.Now()
 	a.wpMu.Unlock()
 
-	go func() {
-		_ = a.mumble.SendWatchPartyEvent(msg.ChannelID, msg.FileID, "join", pct, 0)
-	}()
+	a.postWatchPartyAction(msg.FileID, selfNick, "join", pct, 0, true, msg.ChannelID, msg.FileName)
 
 	if pct < 100 {
 		a.startFileDownload(msg, false)
@@ -448,7 +459,7 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 
 // onWatchPartyTogglePlay — кнопка «▶ Старт для всех» / «⏸ Пауза для всех».
 func (a *App) onWatchPartyTogglePlay(msg ChatMessage) {
-	if !a.connected || msg.FileID == "" {
+	if msg.FileID == "" || a.p2p == nil {
 		return
 	}
 	pct := a.localFileProgressPct(msg.FileID)
@@ -456,13 +467,16 @@ func (a *App) onWatchPartyTogglePlay(msg ChatMessage) {
 		dialog.ShowInformation("Совместный просмотр", "Сначала дождитесь загрузки видео до 100%.", a.win)
 		return
 	}
+	selfNick := a.chatSelfNick()
 
 	a.wpMu.Lock()
 	st := a.ensureWatchPartyLocked(msg.FileID, msg.ChannelID)
 	st.Active = true
 	st.Joined = true
+	st.SelfNick = selfNick
 	newPlaying := !st.Playing
 	st.Playing = newPlaying
+	st.UpdatedAt = time.Now()
 	pos := st.Position
 	player := a.wpPlayer
 	if player != nil && player.fileID == msg.FileID {
@@ -484,9 +498,7 @@ func (a *App) onWatchPartyTogglePlay(msg ChatMessage) {
 		player.ApplyRemoteCommand("pause", pos)
 	}
 
-	go func() {
-		_ = a.mumble.SendWatchPartyEvent(msg.ChannelID, msg.FileID, action, 100, pos)
-	}()
+	a.postWatchPartyAction(msg.FileID, selfNick, action, 100, pos, false, msg.ChannelID, msg.FileName)
 	a.refreshChatList(false)
 }
 
@@ -506,6 +518,9 @@ func (a *App) reportWatchPartyProgress(fileID string, pct int) {
 		a.wpMu.Unlock()
 		return
 	}
+	if st.SelfNick == "" {
+		st.SelfNick = selfNick
+	}
 	st.Members[selfNick] = WatchPartyMember{
 		Nick:     selfNick,
 		Progress: pct,
@@ -517,18 +532,16 @@ func (a *App) reportWatchPartyProgress(fileID string, pct int) {
 		st.LastReported = pct
 	}
 	chID := st.ChannelID
+	nick := st.SelfNick
 	playing := st.Playing
 	pos := st.Position
 	if playing && !st.UpdatedAt.IsZero() {
 		pos += time.Since(st.UpdatedAt).Seconds()
 	}
-	st.UpdatedAt = time.Now()
 	a.wpMu.Unlock()
 
-	if shouldSend && a.connected {
-		go func() {
-			_ = a.mumble.SendWatchPartyEvent(chID, fileID, "progress", pct, 0)
-		}()
+	if shouldSend && a.p2p != nil {
+		a.postWatchPartyAction(fileID, nick, "progress", pct, 0, false, chID, "")
 	}
 
 	// Если просмотр уже запущен, а мы только что докачали 100% — сразу открываем mpv.
@@ -539,116 +552,298 @@ func (a *App) reportWatchPartyProgress(fileID string, pct int) {
 	}
 }
 
-// handleWatchPartyEvent обрабатывает входящие команды синхронизации [WP:...] в UI-потоке.
-func (a *App) handleWatchPartyEvent(ev WatchPartyEvent) {
-	if ev.FileID == "" || ev.IsSelf {
+// postWatchPartyAction отправляет действие Watch Party на FileServer.
+// Сетевые ошибки не закрывают mpv и не сбрасывают Joined — состояние
+// восстановится автоматическим join при следующем успешном опросе.
+func (a *App) postWatchPartyAction(fileID, nick, action string, progress int, position float64, reconcile bool, channelID uint32, fileName string) {
+	if a.p2p == nil || fileID == "" {
 		return
 	}
-
-	a.wpMu.Lock()
-	if ev.Action == "leave" {
-		if st, exists := a.wpSessions[ev.FileID]; exists && st != nil {
-			if st.Members != nil {
-				delete(st.Members, ev.Sender)
+	if strings.TrimSpace(nick) == "" {
+		nick = "Вы"
+	}
+	go func() {
+		snap, err := a.p2p.PostWatchParty(fileID, WatchPartyRequest{
+			Nick:     nick,
+			Action:   action,
+			Progress: progress,
+			Position: position,
+		})
+		if err != nil {
+			a.setWatchPartyNetErr(fileID, true)
+			return
+		}
+		a.setWatchPartyNetErr(fileID, false)
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
 			}
-			if len(st.Members) == 0 {
-				delete(a.wpSessions, ev.FileID)
-			} else if st.Host == ev.Sender {
-				for k := range st.Members {
-					st.Host = k
-					break
-				}
+			a.applyWatchPartySnapshot(fileID, channelID, fileName, snap, reconcile)
+		})
+	}()
+}
+
+func (a *App) setWatchPartyNetErr(fileID string, netErr bool) {
+	a.wpMu.Lock()
+	if st := a.wpSessions[fileID]; st != nil {
+		st.NetErr = netErr
+	}
+	a.wpMu.Unlock()
+}
+
+// applyWatchPartySnapshot применяет снимок сервера к локальному состоянию
+// (вызывается в UI-потоке) и при необходимости синхронизирует mpv.
+func (a *App) applyWatchPartySnapshot(fileID string, channelID uint32, fileName string, snap WatchPartySnapshot, reconcile bool) {
+	if fileID == "" {
+		return
+	}
+	a.wpMu.Lock()
+	st := a.wpSessions[fileID]
+	if !snap.Active {
+		if st != nil {
+			st.NetErr = false
+			st.Active = false
+			st.Host = ""
+			st.Playing = false
+			st.Position = 0
+			st.Members = make(map[string]WatchPartyMember)
+			if !st.Joined && (a.wpPlayer == nil || a.wpPlayer.fileID != fileID) {
+				delete(a.wpSessions, fileID)
 			}
 		}
 		a.wpMu.Unlock()
 		a.refreshChatList(false)
 		return
 	}
-	st := a.ensureWatchPartyLocked(ev.FileID, ev.ChannelID)
-	st.Active = true
-	st.UpdatedAt = time.Now()
 
-	switch ev.Action {
-	case "create":
-		st.Host = ev.Sender
-		st.Playing = false
-		st.Position = 0
-		st.Members[ev.Sender] = WatchPartyMember{
-			Nick:     ev.Sender,
-			Progress: ev.Progress,
-			Ready:    ev.Progress >= 100,
-		}
-	case "join", "progress":
-		st.Members[ev.Sender] = WatchPartyMember{
-			Nick:     ev.Sender,
-			Progress: ev.Progress,
-			Ready:    ev.Progress >= 100,
-		}
-	case "play", "sync_play":
-		st.Playing = true
-		st.Position = ev.Position
-		st.UpdatedAt = time.Now()
-	case "pause", "sync_pause":
-		st.Playing = false
-		st.Position = ev.Position
-		st.UpdatedAt = time.Now()
-	case "seek":
-		st.Position = ev.Position
-		st.UpdatedAt = time.Now()
-	}
-
-	joined := st.Joined
-	playing := st.Playing
-	pos := st.Position
-	updatedAt := st.UpdatedAt
-	chID := st.ChannelID
-	player := a.wpPlayer
-	a.wpMu.Unlock()
-
-	// Если к просмотру присоединился (или вернулся) участник, а у нас уже открыт mpv —
-	// отправляем ему точную текущую позицию и состояние (play/pause).
-	if ev.Action == "join" && joined && player != nil && player.fileID == ev.FileID {
-		curPos := pos
-		syncAction := "sync_pause"
-		if playing {
-			syncAction = "sync_play"
-			if !updatedAt.IsZero() {
-				curPos += time.Since(updatedAt).Seconds()
-			}
-		}
-		go func() {
-			_ = a.mumble.SendWatchPartyEvent(chID, ev.FileID, syncAction, 100, curPos)
-		}()
-	}
-
-	if joined && a.localFileProgressPct(ev.FileID) >= 100 {
-		switch ev.Action {
-		case "play", "sync_play":
-			if msg, found := a.findChatFileMessage(ev.FileID); found {
-				a.ensureWatchPartyMPV(msg, false, pos)
-			}
-		case "pause":
-			if player != nil && player.fileID == ev.FileID {
-				player.ApplyRemoteCommand("pause", pos)
-			}
-		case "sync_pause":
-			if player != nil && player.fileID == ev.FileID {
-				player.ApplyRemoteCommand("pause", pos)
-			} else if msg, found := a.findChatFileMessage(ev.FileID); found {
-				a.ensureWatchPartyMPV(msg, true, pos)
-			}
-		case "seek":
-			if player != nil && player.fileID == ev.FileID {
-				player.ApplyRemoteCommand("seek", pos)
-			} else if playing {
-				if msg, found := a.findChatFileMessage(ev.FileID); found {
-					a.ensureWatchPartyMPV(msg, false, pos)
+	if st == nil {
+		if channelID == 0 || fileName == "" {
+			if msg, found := a.findChatFileMessage(fileID); found {
+				if channelID == 0 {
+					channelID = msg.ChannelID
+				}
+				if fileName == "" {
+					fileName = msg.FileName
 				}
 			}
 		}
+		st = a.ensureWatchPartyLocked(fileID, channelID)
+	}
+	if channelID != 0 {
+		st.ChannelID = channelID
+	}
+	if fileName != "" && st.FileName == "" {
+		st.FileName = fileName
+	}
+	st.Active = true
+	st.Host = snap.Host
+	st.Playing = snap.Playing
+	st.Position = snap.Position
+	st.UpdatedAt = time.Now()
+	st.NetErr = false
+	st.Members = make(map[string]WatchPartyMember, len(snap.Members))
+	for key, m := range snap.Members {
+		nick := m.Nick
+		if nick == "" {
+			nick = key
+		}
+		st.Members[nick] = WatchPartyMember{
+			Nick:     nick,
+			Progress: m.Progress,
+			Ready:    m.Ready || m.Progress >= 100,
+		}
+	}
+	joined := st.Joined
+	chID := st.ChannelID
+	a.wpMu.Unlock()
+
+	if reconcile && joined {
+		a.reconcileWatchPartyWithSnapshot(fileID, chID, snap)
+	}
+	a.refreshChatList(false)
+}
+
+// reconcileWatchPartyWithSnapshot сверяет серверное состояние с локальным mpv.
+// Если состояние воспроизведения совпадает и позиции отличаются не более чем
+// на 1.5 секунды, плеер не трогается.
+func (a *App) reconcileWatchPartyWithSnapshot(fileID string, channelID uint32, snap WatchPartySnapshot) {
+	if a.localFileProgressPct(fileID) < 100 {
+		return
+	}
+	a.wpMu.Lock()
+	player := a.wpPlayer
+	a.wpMu.Unlock()
+
+	if player != nil && player.fileID == fileID && !player.isClosed() {
+		localPos, paused := player.getState()
+		localPlaying := !paused
+		stateChanged := snap.Playing != localPlaying
+		diff := math.Abs(snap.Position - localPos)
+		if stateChanged || diff > 1.5 {
+			action := "pause"
+			if snap.Playing {
+				action = "play"
+			}
+			player.ApplyRemoteCommand(action, snap.Position)
+		}
+		return
 	}
 
-	a.refreshChatList(false)
+	if snap.Active && (snap.Playing || len(snap.Members) > 1) {
+		msg, found := a.findChatFileMessage(fileID)
+		if !found && channelID != 0 {
+			msg = ChatMessage{FileID: fileID, ChannelID: channelID}
+			found = true
+		}
+		if found {
+			a.ensureWatchPartyMPV(msg, !snap.Playing, snap.Position)
+		}
+	}
+}
+
+type wpPollTarget struct {
+	fileID    string
+	channelID uint32
+	fileName  string
+	joined    bool
+	nick      string
+	pct       int
+}
+
+// watchPartyPollLoop опрашивает FileServer: активный просмотр каждые 450 мс,
+// видеокарточки открытой комнаты — раз в ~2.25 с.
+func (a *App) watchPartyPollLoop() {
+	ticker := time.NewTicker(450 * time.Millisecond)
+	defer ticker.Stop()
+	tick := 0
+	for range ticker.C {
+		if a.closing.Load() {
+			return
+		}
+		tick++
+		a.pollWatchPartiesOnce(tick%5 == 1)
+	}
+}
+
+func (a *App) pollWatchPartiesOnce(scanRoom bool) {
+	if a.p2p == nil {
+		return
+	}
+	var targets []wpPollTarget
+	seen := make(map[string]bool)
+
+	a.wpMu.Lock()
+	for id, st := range a.wpSessions {
+		if st == nil {
+			continue
+		}
+		activeViewing := st.Joined || (a.wpPlayer != nil && a.wpPlayer.fileID == id)
+		if !activeViewing {
+			continue
+		}
+		targets = append(targets, wpPollTarget{
+			fileID:    id,
+			channelID: st.ChannelID,
+			fileName:  st.FileName,
+			joined:    st.Joined,
+			nick:      st.SelfNick,
+		})
+		seen[id] = true
+	}
+	a.wpMu.Unlock()
+
+	if scanRoom {
+		a.wpRoomMu.Lock()
+		room := append([]ChatMessage(nil), a.wpRoomVideos...)
+		a.wpRoomMu.Unlock()
+		for _, msg := range room {
+			if msg.FileID == "" || seen[msg.FileID] {
+				continue
+			}
+			seen[msg.FileID] = true
+			targets = append(targets, wpPollTarget{
+				fileID:    msg.FileID,
+				channelID: msg.ChannelID,
+				fileName:  msg.FileName,
+			})
+		}
+	}
+
+	for _, t := range targets {
+		if a.closing.Load() {
+			return
+		}
+		if t.joined {
+			t.pct = a.localFileProgressPct(t.fileID)
+		}
+		snap, err := a.pollWatchPartyTarget(t)
+		if err != nil || a.closing.Load() {
+			continue
+		}
+		target := t
+		snapshot := snap
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.applyWatchPartySnapshot(target.fileID, target.channelID, target.fileName, snapshot, true)
+		})
+	}
+}
+
+func (a *App) pollWatchPartyTarget(t wpPollTarget) (WatchPartySnapshot, error) {
+	var zero WatchPartySnapshot
+	if t.joined {
+		a.wpMu.Lock()
+		st := a.wpSessions[t.fileID]
+		joined := st != nil && st.Joined
+		netErr := st != nil && st.NetErr
+		nick := t.nick
+		if st != nil && st.SelfNick != "" {
+			nick = st.SelfNick
+		}
+		a.wpMu.Unlock()
+		if strings.TrimSpace(nick) == "" {
+			nick = "Вы"
+		}
+		if joined && netErr {
+			// Связь с FileServer восстановилась — заново вступаем в просмотр.
+			snap, err := a.p2p.PostWatchParty(t.fileID, WatchPartyRequest{
+				Nick:     nick,
+				Action:   "join",
+				Progress: t.pct,
+			})
+			if err != nil {
+				a.setWatchPartyNetErr(t.fileID, true)
+				return zero, err
+			}
+			a.setWatchPartyNetErr(t.fileID, false)
+			return snap, nil
+		}
+		snap, err := a.p2p.FetchWatchParty(t.fileID)
+		if err != nil {
+			a.setWatchPartyNetErr(t.fileID, true)
+			return zero, err
+		}
+		a.setWatchPartyNetErr(t.fileID, false)
+		if joined && !snap.Active {
+			snap, err = a.p2p.PostWatchParty(t.fileID, WatchPartyRequest{
+				Nick:     nick,
+				Action:   "join",
+				Progress: t.pct,
+			})
+			if err != nil {
+				a.setWatchPartyNetErr(t.fileID, true)
+				return zero, err
+			}
+			a.setWatchPartyNetErr(t.fileID, false)
+		}
+		return snap, nil
+	}
+	return a.p2p.FetchWatchParty(t.fileID)
 }
 
 // ensureWatchPartyMPV открывает или синхронизирует локальный mpv.exe для активного просмотра.
@@ -751,13 +946,13 @@ func (a *App) onLocalMPVAction(fileID, action string, pos float64) {
 		st.UpdatedAt = time.Now()
 	}
 	chID := st.ChannelID
+	nick := st.SelfNick
+	if strings.TrimSpace(nick) == "" {
+		nick = a.chatSelfNick()
+	}
 	a.wpMu.Unlock()
 
-	if a.connected {
-		go func() {
-			_ = a.mumble.SendWatchPartyEvent(chID, fileID, action, 100, pos)
-		}()
-	}
+	a.postWatchPartyAction(fileID, nick, action, 100, pos, false, chID, "")
 	a.refreshChatList(false)
 }
 
@@ -826,7 +1021,12 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 	if a.wpPlayer != nil && a.wpPlayer.fileID == msg.FileID {
 		a.stopWatchPartyPlayer()
 	}
-	go func() { _ = a.mumble.SendWatchPartyEvent(msg.ChannelID, msg.FileID, "leave", 0, 0) }()
+	if a.p2p != nil && msg.FileID != "" {
+		p2p := a.p2p
+		go func() {
+			_, _ = p2p.PostWatchParty(msg.FileID, WatchPartyRequest{Nick: nick, Action: "leave"})
+		}()
+	}
 	a.refreshChatList(false)
 }
 

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -869,8 +870,10 @@ func (a *App) setChatChannel(channelID uint32) {
 		return
 	}
 	a.chatChannelID = channelID
+	a.chatChannelIDAtomic.Store(channelID)
 	a.updateChatHeader()
 	a.refreshChatList(true)
+	go a.pollRoomFeedOnce()
 }
 
 // onChatWidthChanged вызывается при изменении ширины ленты чата.
@@ -961,6 +964,7 @@ func (a *App) recalcChatHeights() {
 
 // refreshChatList обновляет ленту сообщений и при необходимости прокручивает вниз.
 func (a *App) refreshChatList(scrollBottom bool) {
+	a.cacheWPRoomVideos()
 	if a.chatList == nil {
 		return
 	}
@@ -969,6 +973,21 @@ func (a *App) refreshChatList(scrollBottom bool) {
 	if scrollBottom {
 		a.chatList.ScrollToBottom()
 	}
+}
+
+// cacheWPRoomVideos сохраняет список видеокарточек открытой комнаты для
+// фонового опроса Watch Party (без обращения к UI из фоновых горутин).
+func (a *App) cacheWPRoomVideos() {
+	hist := a.chatHistory[a.chatChannelID]
+	var videos []ChatMessage
+	for _, msg := range hist {
+		if msg.Kind == "file" && msg.FileKind == "video" && msg.FileID != "" {
+			videos = append(videos, msg)
+		}
+	}
+	a.wpRoomMu.Lock()
+	a.wpRoomVideos = videos
+	a.wpRoomMu.Unlock()
 }
 
 // ---------- История и отправка ----------
@@ -1032,13 +1051,14 @@ func (a *App) updateChatInputState() {
 	if a.connected {
 		a.chatEntry.Enable()
 		a.chatSendBtn.Enable()
-		if a.chatPlusBtn != nil {
-			a.chatPlusBtn.Enable()
-		}
 	} else {
 		a.chatEntry.Disable()
 		a.chatSendBtn.Disable()
-		if a.chatPlusBtn != nil {
+	}
+	if a.chatPlusBtn != nil {
+		if a.p2p != nil {
+			a.chatPlusBtn.Enable()
+		} else {
 			a.chatPlusBtn.Disable()
 		}
 	}
@@ -1229,10 +1249,153 @@ func (a *App) refreshCurrentChatFileSeeds() {
 	}
 }
 
+// roomFeedLoop опрашивает ленту файлов открытой комнаты на FileServer
+// и добавляет новые карточки в чат в хронологическом порядке.
+func (a *App) roomFeedLoop() {
+	ticker := time.NewTicker(1800 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		if a.closing.Load() {
+			return
+		}
+		a.pollRoomFeedOnce()
+	}
+}
+
+func (a *App) pollRoomFeedOnce() {
+	if a.p2p == nil || a.closing.Load() {
+		return
+	}
+	chID := a.chatChannelIDAtomic.Load()
+	files, err := a.p2p.FetchFiles(chID)
+	if err != nil || a.closing.Load() {
+		return
+	}
+	fyne.Do(func() {
+		if a.closing.Load() {
+			return
+		}
+		a.mergeFeedFiles(chID, files)
+	})
+}
+
+// mergeFeedFiles объединяет файлы комнаты с историей чата: обновляет карточки
+// по FileID и вставляет новые так, чтобы текст и файлы шли по времени.
+func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) {
+	if a.chatHistory == nil {
+		a.chatHistory = make(map[uint32][]ChatMessage)
+	}
+	hist := a.chatHistory[channelID]
+	selfNick := a.chatSelfNick()
+	existing := make(map[string]int)
+	for i := range hist {
+		if hist[i].Kind == "file" && hist[i].FileID != "" {
+			existing[hist[i].FileID] = i
+		}
+	}
+
+	changed := false
+	added := false
+	for i := range files {
+		meta := files[i]
+		if meta.ID == "" {
+			continue
+		}
+		if meta.ChannelID == 0 && channelID != 0 {
+			meta.ChannelID = channelID
+		}
+		if meta.CreatedAt.IsZero() {
+			meta.CreatedAt = time.Now().UTC()
+		}
+		sender := strings.TrimSpace(meta.Sender)
+		if sender == "" {
+			sender = "Пользователь"
+		}
+		when := meta.CreatedAt.Local()
+		kind := fileKindForName(meta.Name)
+
+		a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
+			if s.Meta == nil {
+				m := meta
+				s.Meta = &m
+				return
+			}
+			if s.Meta.Name == "" {
+				s.Meta.Name = meta.Name
+			}
+			if s.Meta.Size == 0 {
+				s.Meta.Size = meta.Size
+			}
+			if s.Meta.ChannelID == 0 {
+				s.Meta.ChannelID = meta.ChannelID
+			}
+			if s.Meta.Sender == "" {
+				s.Meta.Sender = meta.Sender
+			}
+			if s.Meta.CreatedAt.IsZero() {
+				s.Meta.CreatedAt = meta.CreatedAt
+			}
+		})
+
+		if idx, ok := existing[meta.ID]; ok {
+			old := hist[idx]
+			isSelf := old.IsSelf || (selfNick != "" && strings.EqualFold(sender, selfNick))
+			if old.Sender != sender || old.FileKind != kind || old.FileSize != meta.Size ||
+				old.FileName != meta.Name || !old.Time.Equal(when) || old.IsSelf != isSelf {
+				old.Sender = sender
+				old.IsSelf = isSelf
+				old.FileKind = kind
+				old.FileSize = meta.Size
+				old.FileName = meta.Name
+				old.Time = when
+				hist[idx] = old
+				changed = true
+			}
+			continue
+		}
+
+		hist = append(hist, ChatMessage{
+			ID:        nextChatMessageID(),
+			ChannelID: channelID,
+			Sender:    sender,
+			Kind:      "file",
+			Time:      when,
+			IsSelf:    selfNick != "" && strings.EqualFold(sender, selfNick),
+			FileID:    meta.ID,
+			FileKind:  kind,
+			FileSize:  meta.Size,
+			FileName:  meta.Name,
+		})
+		existing[meta.ID] = len(hist) - 1
+		added = true
+		changed = true
+		go a.refreshFileSeeds(meta.ID)
+	}
+
+	if changed {
+		sort.SliceStable(hist, func(i, j int) bool {
+			return hist[i].Time.Before(hist[j].Time)
+		})
+		if len(hist) > chatHistoryLimit {
+			trimmed := make([]ChatMessage, chatHistoryLimit)
+			copy(trimmed, hist[len(hist)-chatHistoryLimit:])
+			hist = trimmed
+		}
+		a.chatHistory[channelID] = hist
+	}
+	if channelID == a.chatChannelID {
+		if added {
+			a.refreshChatList(true)
+		} else if changed {
+			a.refreshChatList(false)
+		}
+	}
+}
+
 // chooseAndUploadFile открывает системный диалог выбора файла для отправки.
 func (a *App) chooseAndUploadFile() {
-	if !a.connected {
-		a.setStatusNote("Для отправки файла подключитесь к серверу", true)
+	if a.p2p == nil {
+		a.setStatusNote("Файловый сервер недоступен", true)
 		return
 	}
 	dialog.ShowFileOpen(func(rc fyne.URIReadCloser, err error) {
@@ -1285,9 +1448,11 @@ func (a *App) startFileUpload(localPath string) {
 	}
 	name := filepath.Base(localPath)
 	a.setStatusNote(fmt.Sprintf("Загрузка «%s»: 0%%", name), false)
+	chID := a.chatChannelID
+	sender := a.chatSelfNick()
 
 	go func() {
-		meta, uploadErr := a.p2p.UploadFile(context.Background(), localPath, func(sent, total int64) {
+		meta, uploadErr := a.p2p.UploadFile(context.Background(), localPath, chID, sender, func(sent, total int64) {
 			pct := 0.0
 			if total > 0 {
 				pct = float64(sent) / float64(total) * 100
@@ -1323,6 +1488,18 @@ func (a *App) startFileUpload(localPath string) {
 				return
 			}
 			a.setStatusNote("", false)
+			if meta == nil {
+				return
+			}
+			if meta.ChannelID == 0 {
+				meta.ChannelID = chID
+			}
+			if strings.TrimSpace(meta.Sender) == "" {
+				meta.Sender = sender
+			}
+			if meta.CreatedAt.IsZero() {
+				meta.CreatedAt = time.Now().UTC()
+			}
 			kind := fileKindForName(meta.Name)
 			if kind == "video" {
 				go func(fid, lp string) {
@@ -1330,55 +1507,22 @@ func (a *App) startFileUpload(localPath string) {
 					a.refreshFileSeeds(fid)
 				}(meta.ID, localPath)
 			}
-			a.sendFileChatMessage(meta, kind)
+			a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
+				s.Done = true
+				s.Progress = 1
+				s.Downloading = false
+				s.SpeedMBps = 0
+				s.ErrMsg = ""
+				m := *meta
+				s.Meta = &m
+			})
+			a.mergeFeedFiles(chID, []FileMeta{*meta})
+			go a.refreshFileSeeds(meta.ID)
+			if chID == a.chatChannelID && a.win != nil && a.chatEntry != nil {
+				a.win.Canvas().Focus(a.chatEntry)
+			}
 		})
 	}()
-}
-
-// sendFileChatMessage отправляет в Mumble служебное сообщение [FILE:...]
-// и добавляет карточку файла в ленту текущего канала.
-func (a *App) sendFileChatMessage(meta *FileMeta, kind string) {
-	if meta == nil {
-		return
-	}
-	text := formatFileChatPayload(meta.ID, kind, meta.Size, meta.Name)
-	if err := a.mumble.SendChannelMessage(text); err != nil {
-		a.setStatusNote("Ошибка чата: "+err.Error(), true)
-		dialog.ShowError(fmt.Errorf("Файл загружен, но сообщение не отправлено: %w", err), a.win)
-		return
-	}
-	a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
-		s.Done = true
-		s.Progress = 1
-		s.Downloading = false
-		s.SpeedMBps = 0
-		s.ErrMsg = ""
-		m := *meta
-		s.Meta = &m
-	})
-	_, chID, _, _ := a.mumble.SelfInfo()
-	msg := ChatMessage{
-		ID:        nextChatMessageID(),
-		ChannelID: chID,
-		Sender:    a.chatSelfNick(),
-		Kind:      "file",
-		Time:      time.Now(),
-		IsSelf:    true,
-		FileID:    meta.ID,
-		FileKind:  kind,
-		FileSize:  meta.Size,
-		FileName:  meta.Name,
-	}
-	a.appendChatMessage(msg)
-	if a.chatChannelID != chID {
-		a.setChatChannel(chID)
-	} else {
-		a.refreshChatList(true)
-	}
-	go a.refreshFileSeeds(meta.ID)
-	if a.win != nil {
-		a.win.Canvas().Focus(a.chatEntry)
-	}
 }
 
 // onFileCardDownload — клик по кнопке «⬇ Скачать» / «📂 Открыть папку».

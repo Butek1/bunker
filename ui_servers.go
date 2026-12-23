@@ -118,6 +118,7 @@ func (a *App) selectServer(id string) {
 	}
 	if id == a.cfg.ActiveServerID {
 		if !a.connected && !a.connecting && !a.disconnecting {
+			a.cancelAutoReconnect()
 			a.startConnect()
 		}
 		return
@@ -127,6 +128,7 @@ func (a *App) selectServer(id string) {
 		return
 	}
 
+	a.cancelAutoReconnect()
 	s := &a.cfg.Servers[idx]
 	a.cfg.ActiveServerID = s.ID
 	a.cfg.MumbleAddr = s.MumbleAddr
@@ -338,6 +340,7 @@ func (a *App) deleteServer(id string) {
 	a.updateServerUI()
 
 	if wasActive {
+		a.cancelAutoReconnect()
 		a.dropSelection()
 		if a.connected && !a.connecting && !a.disconnecting {
 			a.pendingConnectAfterDisconnect = true

@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"strings"
+	"time"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/dialog"
 )
 
@@ -14,6 +16,7 @@ func (a *App) onConnectClick() {
 		return
 	}
 	if a.connected {
+		a.cancelAutoReconnect()
 		a.pendingConnectAfterDisconnect = false
 		a.disconnecting = true
 		a.updateConnectButton()
@@ -24,7 +27,42 @@ func (a *App) onConnectClick() {
 		}
 		return
 	}
+	a.cancelAutoReconnect()
 	a.startConnect()
+}
+
+// cancelAutoReconnect отменяет запланированное автоматическое переподключение.
+func (a *App) cancelAutoReconnect() {
+	a.reconnectGen++
+	a.reconnectPending = false
+	a.reconnectActive = false
+}
+
+// scheduleAutoReconnect планирует повторное подключение через 4 секунды.
+func (a *App) scheduleAutoReconnect() {
+	if a.closing.Load() {
+		return
+	}
+	a.reconnectGen++
+	gen := a.reconnectGen
+	a.reconnectPending = true
+	a.reconnectActive = true
+	delay := 4 * time.Second
+	time.AfterFunc(delay, func() {
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() || gen != a.reconnectGen || !a.reconnectPending {
+				return
+			}
+			a.reconnectPending = false
+			if a.connected || a.connecting || a.disconnecting {
+				return
+			}
+			a.startConnect()
+		})
+	})
 }
 
 // startConnect запускает подключение к активному серверу (вызывается в UI-потоке).
@@ -81,6 +119,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 	a.pendingConnectAfterDisconnect = false
 
 	if connected {
+		a.cancelAutoReconnect()
 		a.connected = true
 		// Сразу после подключения отправляем актуальный пользовательский статус
 		// и восстанавливаем/сбрасываем флаг стрима [STREAM] в комментарии профиля.
@@ -92,8 +131,17 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		}()
 	} else {
 		a.connected = false
-		if reason != "" {
-			dialog.ShowError(errors.New(reason), a.win)
+		if reason != "" && !a.closing.Load() {
+			// Неожиданный обрыв: показываем ошибку только при первом сбое,
+			// затем автоматически переподключаемся без спама диалогами.
+			if !a.reconnectActive {
+				dialog.ShowError(errors.New(reason), a.win)
+			}
+			if !reconnect {
+				a.scheduleAutoReconnect()
+				a.statusNote = "Переподключение через 4 с…"
+				a.statusNoteErr = false
+			}
 		}
 	}
 
@@ -106,6 +154,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 	a.updateChatInputState()
 
 	if !connected && reconnect && !a.closing.Load() {
+		a.cancelAutoReconnect()
 		a.startConnect()
 	}
 }

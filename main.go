@@ -72,16 +72,17 @@ type App struct {
 	lastOnlineSet   bool
 
 	// Зона чата: история сообщений по каналам и элементы панели.
-	chatHistory   map[uint32][]ChatMessage
-	chatChannelID uint32
-	chatTitle     *widget.Label
-	chatList      *widget.List
-	chatEntry     *widget.Entry
-	chatSendBtn   *widget.Button
-	chatPlusBtn   *widget.Button
-	chatMeasurer  *widget.Label
-	chatWidth     float32
-	chatLastWidth float32
+	chatHistory         map[uint32][]ChatMessage
+	chatChannelID       uint32
+	chatChannelIDAtomic atomic.Uint32
+	chatTitle           *widget.Label
+	chatList            *widget.List
+	chatEntry           *widget.Entry
+	chatSendBtn         *widget.Button
+	chatPlusBtn         *widget.Button
+	chatMeasurer        *widget.Label
+	chatWidth           float32
+	chatLastWidth       float32
 
 	// Зона файлов и Watch Party: P2P-менеджер, состояния карточек и плеер mpv.
 	p2p        *P2PManager
@@ -91,6 +92,10 @@ type App struct {
 	wpSessions map[string]*watchPartyState
 	wpPlayer   *mpvPartyPlayer
 	soloMPVCmd *exec.Cmd
+
+	// Кэш видеофайлов открытой комнаты для фонового опроса Watch Party.
+	wpRoomMu     sync.Mutex
+	wpRoomVideos []ChatMessage
 
 	// Зона C: рабочая область.
 	selTitle          *widget.Label
@@ -164,6 +169,11 @@ type App struct {
 
 	// Переподключение к новому активному серверу после отключения.
 	pendingConnectAfterDisconnect bool
+
+	// Автоматическое переподключение при неожиданном обрыве связи с Mumble.
+	reconnectPending bool
+	reconnectActive  bool
+	reconnectGen     int
 
 	// Сериализация смены микрофона.
 	micOpMu sync.Mutex
@@ -280,17 +290,6 @@ func main() {
 				a.handleChatMessage(msg)
 			})
 		},
-		OnWatchPartyEvent: func(ev WatchPartyEvent) {
-			if a.closing.Load() {
-				return
-			}
-			fyne.Do(func() {
-				if a.closing.Load() {
-					return
-				}
-				a.handleWatchPartyEvent(ev)
-			})
-		},
 	})
 
 	// P2P-менеджер файлов: локальная раздача чанков и announce каждые 25 секунд.
@@ -320,6 +319,10 @@ func main() {
 	go a.windowStateLoop()
 	// Периодическое обновление числа сидов у файлов в открытом чате.
 	go a.fileSeedsLoop()
+	// Фоновая лента файлов комнаты с FileServer.
+	go a.roomFeedLoop()
+	// Фоновая синхронизация Watch Party через FileServer.
+	go a.watchPartyPollLoop()
 
 	// Авто-вход при старте, если включён в настройках.
 	if cfg.AutoOnline {
@@ -666,6 +669,7 @@ func (a *App) shutdown() {
 	}
 
 	a.saveWindowState()
+	a.cancelAutoReconnect()
 
 	a.stopAllVideoPlayers("")
 

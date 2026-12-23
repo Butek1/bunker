@@ -28,6 +28,7 @@ import (
 	"hash"
 	"io"
 	"log"
+	"math"
 	"math/big"
 	"mime"
 	"net"
@@ -47,6 +48,7 @@ const (
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
 	copyBuffer = 64 * 1024
+	wpIdleTTL  = 3 * time.Hour
 )
 
 // FileMeta — метаданные загруженного файла (хранятся в uploads/<id>.json).
@@ -58,6 +60,55 @@ type FileMeta struct {
 	ChunkHashes []string  `json:"ChunkHashes"`
 	CreatedAt   time.Time `json:"CreatedAt"`
 	DiskName    string    `json:"DiskName"`
+	ChannelID   uint32    `json:"ChannelID"`
+	Sender      string    `json:"Sender"`
+}
+
+// fileListEntry — элемент ответа GET /api/files?channel=<id>.
+type fileListEntry struct {
+	ID        string    `json:"ID"`
+	Name      string    `json:"Name"`
+	Size      int64     `json:"Size"`
+	Sender    string    `json:"Sender"`
+	ChannelID uint32    `json:"ChannelID"`
+	CreatedAt time.Time `json:"CreatedAt"`
+}
+
+// wpMember — состояние участника совместного просмотра на сервере.
+type wpMember struct {
+	Nick     string `json:"nick"`
+	Progress int    `json:"progress"`
+	Ready    bool   `json:"ready"`
+}
+
+// wpState — серверное состояние Watch Party для одного файла.
+type wpState struct {
+	Active    bool
+	Host      string
+	Playing   bool
+	Position  float64
+	UpdatedAt time.Time
+	LastSeen  time.Time
+	Seq       int64
+	Members   map[string]*wpMember
+}
+
+// wpSnapshot — ответ GET/POST /api/wp/{id}.
+type wpSnapshot struct {
+	Active   bool                 `json:"active"`
+	Host     string               `json:"host"`
+	Playing  bool                 `json:"playing"`
+	Position float64              `json:"position"`
+	Seq      int64                `json:"seq"`
+	Members  map[string]*wpMember `json:"members"`
+}
+
+// wpRequest — тело POST /api/wp/{id}.
+type wpRequest struct {
+	Nick     string  `json:"nick"`
+	Action   string  `json:"action"`
+	Progress int     `json:"progress"`
+	Position float64 `json:"position"`
 }
 
 // metaResponse — ответ /api/meta/{id}: метаданные плюс живые P2P-сиды.
@@ -75,6 +126,9 @@ type fileServer struct {
 	mu    sync.Mutex
 	files map[string]*FileMeta
 	seeds map[string]map[string]time.Time
+
+	wpMu         sync.Mutex
+	watchParties map[string]*wpState
 }
 
 func main() {
@@ -109,11 +163,12 @@ func main() {
 	}
 
 	s := &fileServer{
-		token:      token,
-		uploadsDir: uploadsDir,
-		ttl:        *ttl,
-		files:      make(map[string]*FileMeta),
-		seeds:      make(map[string]map[string]time.Time),
+		token:        token,
+		uploadsDir:   uploadsDir,
+		ttl:          *ttl,
+		files:        make(map[string]*FileMeta),
+		seeds:        make(map[string]map[string]time.Time),
+		watchParties: make(map[string]*wpState),
 	}
 	s.loadMeta()
 
@@ -159,6 +214,14 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleUpload(w, r)
+	case r.URL.Path == "/api/files":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleFiles(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/wp/"):
+		s.handleWatchParty(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/meta/"):
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -232,6 +295,20 @@ func (s *fileServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		name = "file"
 	}
 
+	channelID := uint32(0)
+	if raw := strings.TrimSpace(r.URL.Query().Get("channel")); raw != "" {
+		parsed, parseErr := strconv.ParseUint(raw, 10, 32)
+		if parseErr != nil {
+			http.Error(w, "bad channel", http.StatusBadRequest)
+			return
+		}
+		channelID = uint32(parsed)
+	}
+	sender := strings.TrimSpace(r.URL.Query().Get("sender"))
+	if rs := []rune(sender); len(rs) > 64 {
+		sender = string(rs[:64])
+	}
+
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	if id == "" {
 		id = randomID()
@@ -281,6 +358,8 @@ func (s *fileServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		ChunkHashes: hasher.Finish(),
 		CreatedAt:   time.Now().UTC(),
 		DiskName:    diskName,
+		ChannelID:   channelID,
+		Sender:      sender,
 	}
 	if err := s.saveMeta(meta); err != nil {
 		_ = os.Remove(finalPath)
@@ -290,6 +369,264 @@ func (s *fileServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("upload: %s (%s, %d байт, чанков: %d) от %s", id, name, size, len(meta.ChunkHashes), remoteIP(r))
 	writeJSON(w, http.StatusOK, meta)
+}
+
+// handleFiles отдаёт список файлов комнаты для ленты чата.
+// GET /api/files?channel=<id> возвращает JSON-массив, отсортированный по CreatedAt.
+func (s *fileServer) handleFiles(w http.ResponseWriter, r *http.Request) {
+	channelID := uint32(0)
+	if raw := strings.TrimSpace(r.URL.Query().Get("channel")); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			http.Error(w, "bad channel", http.StatusBadRequest)
+			return
+		}
+		channelID = uint32(parsed)
+	}
+
+	s.mu.Lock()
+	list := make([]fileListEntry, 0)
+	for _, meta := range s.files {
+		if meta == nil || meta.ChannelID != channelID {
+			continue
+		}
+		list = append(list, fileListEntry{
+			ID:        meta.ID,
+			Name:      meta.Name,
+			Size:      meta.Size,
+			Sender:    meta.Sender,
+			ChannelID: meta.ChannelID,
+			CreatedAt: meta.CreatedAt,
+		})
+	}
+	s.mu.Unlock()
+
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].CreatedAt.Equal(list[j].CreatedAt) {
+			return list[i].ID < list[j].ID
+		}
+		return list[i].CreatedAt.Before(list[j].CreatedAt)
+	})
+	writeJSON(w, http.StatusOK, list)
+}
+
+// handleWatchParty обслуживает GET/POST /api/wp/{id}.
+func (s *fileServer) handleWatchParty(w http.ResponseWriter, r *http.Request) {
+	fileID := strings.TrimPrefix(r.URL.Path, "/api/wp/")
+	if !validID(fileID) {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		s.wpMu.Lock()
+		st := s.watchParties[fileID]
+		if st != nil && st.Active && len(st.Members) > 0 {
+			st.LastSeen = time.Now()
+		}
+		snap := watchPartySnapshotLocked(st)
+		s.wpMu.Unlock()
+		writeJSON(w, http.StatusOK, snap)
+	case http.MethodPost:
+		var req wpRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		req.Nick = strings.TrimSpace(req.Nick)
+		if rs := []rune(req.Nick); len(rs) > 64 {
+			req.Nick = string(rs[:64])
+		}
+		req.Action = strings.ToLower(strings.TrimSpace(req.Action))
+		if req.Nick == "" || req.Action == "" {
+			http.Error(w, "nick and action required", http.StatusBadRequest)
+			return
+		}
+		if math.IsNaN(req.Position) || math.IsInf(req.Position, 0) || req.Position < 0 {
+			req.Position = 0
+		}
+		if req.Progress < 0 {
+			req.Progress = 0
+		}
+		if req.Progress > 100 {
+			req.Progress = 100
+		}
+
+		s.wpMu.Lock()
+		st, status, errMsg := s.applyWatchPartyActionLocked(fileID, req)
+		var snap wpSnapshot
+		if errMsg == "" {
+			snap = watchPartySnapshotLocked(st)
+		}
+		s.wpMu.Unlock()
+
+		if errMsg != "" {
+			http.Error(w, errMsg, status)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (*wpState, int, string) {
+	st := s.watchParties[fileID]
+	now := time.Now()
+
+	ensureState := func() *wpState {
+		if st == nil {
+			st = &wpState{Members: make(map[string]*wpMember)}
+			s.watchParties[fileID] = st
+		}
+		if st.Members == nil {
+			st.Members = make(map[string]*wpMember)
+		}
+		return st
+	}
+	ensureMember := func(progress int) *wpMember {
+		m := st.Members[req.Nick]
+		if m == nil {
+			m = &wpMember{Nick: req.Nick}
+			st.Members[req.Nick] = m
+		}
+		m.Nick = req.Nick
+		m.Progress = progress
+		m.Ready = progress >= 100
+		return m
+	}
+
+	switch req.Action {
+	case "create":
+		st = ensureState()
+		st.Active = true
+		st.Host = req.Nick
+		st.Playing = false
+		st.Position = 0
+		st.UpdatedAt = now
+		st.LastSeen = now
+		st.Members = make(map[string]*wpMember)
+		ensureMember(req.Progress)
+		st.Seq++
+	case "join":
+		st = ensureState()
+		if !st.Active || len(st.Members) == 0 {
+			st.Active = true
+			st.Playing = false
+			st.Position = 0
+			st.UpdatedAt = now
+		}
+		if st.Host == "" {
+			st.Host = req.Nick
+		}
+		ensureMember(req.Progress)
+		st.LastSeen = now
+		st.Seq++
+	case "progress":
+		if st == nil || !st.Active {
+			st = ensureState()
+			st.Seq++
+			return st, http.StatusOK, ""
+		}
+		ensureMember(req.Progress)
+		st.LastSeen = now
+		st.Seq++
+	case "leave":
+		if st == nil {
+			return &wpState{Members: make(map[string]*wpMember)}, http.StatusOK, ""
+		}
+		if st.Members != nil {
+			delete(st.Members, req.Nick)
+		}
+		st.LastSeen = now
+		if len(st.Members) == 0 {
+			st.Active = false
+			st.Host = ""
+			st.Playing = false
+			st.Position = 0
+			st.UpdatedAt = now
+		} else if st.Host == req.Nick {
+			names := make([]string, 0, len(st.Members))
+			for nick := range st.Members {
+				names = append(names, nick)
+			}
+			sort.Strings(names)
+			st.Host = names[0]
+		}
+		st.Seq++
+	case "play":
+		st = ensureState()
+		st.Active = true
+		if st.Host == "" {
+			st.Host = req.Nick
+		}
+		ensureMember(req.Progress)
+		st.Playing = true
+		st.Position = req.Position
+		st.UpdatedAt = now
+		st.LastSeen = now
+		st.Seq++
+	case "pause":
+		st = ensureState()
+		st.Active = true
+		if st.Host == "" {
+			st.Host = req.Nick
+		}
+		ensureMember(req.Progress)
+		st.Playing = false
+		st.Position = req.Position
+		st.UpdatedAt = now
+		st.LastSeen = now
+		st.Seq++
+	case "seek":
+		st = ensureState()
+		st.Active = true
+		if st.Host == "" {
+			st.Host = req.Nick
+		}
+		ensureMember(req.Progress)
+		st.Position = req.Position
+		st.UpdatedAt = now
+		st.LastSeen = now
+		st.Seq++
+	default:
+		return st, http.StatusBadRequest, "unknown action"
+	}
+	return st, http.StatusOK, ""
+}
+
+func watchPartySnapshotLocked(st *wpState) wpSnapshot {
+	snap := wpSnapshot{
+		Members: make(map[string]*wpMember),
+	}
+	if st == nil {
+		return snap
+	}
+	snap.Seq = st.Seq
+	if !st.Active || len(st.Members) == 0 {
+		return snap
+	}
+	snap.Active = true
+	snap.Host = st.Host
+	snap.Playing = st.Playing
+	pos := st.Position
+	if st.Playing && !st.UpdatedAt.IsZero() {
+		pos += time.Since(st.UpdatedAt).Seconds()
+	}
+	if pos < 0 || math.IsNaN(pos) || math.IsInf(pos, 0) {
+		pos = 0
+	}
+	snap.Position = pos
+	for nick, m := range st.Members {
+		if m == nil {
+			continue
+		}
+		cp := *m
+		cp.Nick = nick
+		snap.Members[nick] = &cp
+	}
+	return snap
 }
 
 // handleMeta отдаёт метаданные файла и список активных P2P-сидов.
@@ -503,6 +840,23 @@ func (s *fileServer) cleanup() {
 		}
 	}
 	s.mu.Unlock()
+
+	qNow := time.Now()
+	s.wpMu.Lock()
+	for id, st := range s.watchParties {
+		if st == nil {
+			delete(s.watchParties, id)
+			continue
+		}
+		last := st.UpdatedAt
+		if st.LastSeen.After(last) {
+			last = st.LastSeen
+		}
+		if last.IsZero() || qNow.Sub(last) > wpIdleTTL {
+			delete(s.watchParties, id)
+		}
+	}
+	s.wpMu.Unlock()
 
 	for _, meta := range expired {
 		_ = os.Remove(filepath.Join(s.uploadsDir, filepath.Base(meta.DiskName)))

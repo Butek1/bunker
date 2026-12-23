@@ -43,6 +43,8 @@ type FileMeta struct {
 	ChunkSize   int       `json:"ChunkSize"`
 	ChunkHashes []string  `json:"ChunkHashes"`
 	CreatedAt   time.Time `json:"CreatedAt,omitempty"`
+	ChannelID   uint32    `json:"ChannelID"`
+	Sender      string    `json:"Sender"`
 }
 
 // fileMetaResponse — ответ /api/meta/{id}: метаданные и список живых P2P-сидов.
@@ -513,6 +515,128 @@ func (p *P2PManager) handleSeedChunk(w http.ResponseWriter, r *http.Request) {
 
 // ---------- API FileServer ----------
 
+// WatchPartyMemberInfo — состояние участника Watch Party в ответе сервера.
+type WatchPartyMemberInfo struct {
+	Nick     string `json:"nick"`
+	Progress int    `json:"progress"`
+	Ready    bool   `json:"ready"`
+}
+
+// WatchPartySnapshot — снимок состояния Watch Party с FileServer.
+type WatchPartySnapshot struct {
+	Active   bool                            `json:"active"`
+	Host     string                          `json:"host"`
+	Playing  bool                            `json:"playing"`
+	Position float64                         `json:"position"`
+	Seq      int64                           `json:"seq"`
+	Members  map[string]WatchPartyMemberInfo `json:"members"`
+}
+
+// WatchPartyRequest — тело POST /api/wp/{id}.
+type WatchPartyRequest struct {
+	Nick     string  `json:"nick"`
+	Action   string  `json:"action"`
+	Progress int     `json:"progress"`
+	Position float64 `json:"position"`
+}
+
+func (p *P2PManager) watchPartyRequest(method, fileID string, body *WatchPartyRequest) (WatchPartySnapshot, error) {
+	var snap WatchPartySnapshot
+	base, token := p.apiBase()
+	if base == "" {
+		return snap, errors.New("не настроен адрес файлового сервера")
+	}
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" || strings.ContainsAny(fileID, "/\\") {
+		return snap, errors.New("некорректный ID файла")
+	}
+
+	var reqBody io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return snap, err
+		}
+		reqBody = bytes.NewReader(data)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, base+"/api/wp/"+url.PathEscape(fileID), reqBody)
+	if err != nil {
+		return snap, err
+	}
+	req.Header.Set("X-Auth-Token", token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return snap, fmt.Errorf("сервер файлов недоступен: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return snap, fmt.Errorf("сервер файлов ответил %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&snap); err != nil {
+		return snap, fmt.Errorf("некорректный ответ Watch Party: %w", err)
+	}
+	if snap.Members == nil {
+		snap.Members = make(map[string]WatchPartyMemberInfo)
+	}
+	return snap, nil
+}
+
+// FetchWatchParty запрашивает актуальное состояние Watch Party.
+func (p *P2PManager) FetchWatchParty(fileID string) (WatchPartySnapshot, error) {
+	return p.watchPartyRequest(http.MethodGet, fileID, nil)
+}
+
+// PostWatchParty отправляет действие Watch Party и возвращает обновлённый снимок.
+func (p *P2PManager) PostWatchParty(fileID string, req WatchPartyRequest) (WatchPartySnapshot, error) {
+	return p.watchPartyRequest(http.MethodPost, fileID, &req)
+}
+
+// FetchFiles запрашивает список файлов комнаты для ленты чата.
+func (p *P2PManager) FetchFiles(channelID uint32) ([]FileMeta, error) {
+	base, token := p.apiBase()
+	if base == "" {
+		return nil, errors.New("не настроен адрес файлового сервера")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	rawURL := base + "/api/files?channel=" + strconv.FormatUint(uint64(channelID), 10)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Auth-Token", token)
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("сервер файлов недоступен: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("сервер файлов ответил %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	var files []FileMeta
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&files); err != nil {
+		return nil, fmt.Errorf("некорректный ответ сервера файлов: %w", err)
+	}
+	sort.SliceStable(files, func(i, j int) bool {
+		if files[i].CreatedAt.Equal(files[j].CreatedAt) {
+			return files[i].ID < files[j].ID
+		}
+		return files[i].CreatedAt.Before(files[j].CreatedAt)
+	})
+	return files, nil
+}
+
 // FetchMeta запрашивает метаданные файла и список живых P2P-сидов.
 func (p *P2PManager) FetchMeta(id string) (FileMeta, []string, error) {
 	base, token := p.apiBase()
@@ -578,7 +702,7 @@ func (pr *progressReader) Read(p []byte) (int, error) {
 
 // UploadFile потоково отправляет файл на FileServer, сообщая прогресс 0–100%,
 // а затем сохраняет копию в ./downloads/<id>_<Name> и начинает раздавать его.
-func (p *P2PManager) UploadFile(ctx context.Context, localPath string, onProgress func(sent, total int64)) (*FileMeta, error) {
+func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID uint32, sender string, onProgress func(sent, total int64)) (*FileMeta, error) {
 	base, token := p.apiBase()
 	if base == "" {
 		return nil, errors.New("не настроен адрес файлового сервера")
@@ -598,8 +722,12 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, onProgres
 	total := info.Size()
 	name := filepath.Base(localPath)
 
+	q := url.Values{}
+	q.Set("name", name)
+	q.Set("channel", strconv.FormatUint(uint64(channelID), 10))
+	q.Set("sender", strings.TrimSpace(sender))
 	pr := &progressReader{r: f, total: total, onProgress: onProgress}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/upload?name="+url.QueryEscape(name), pr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/upload?"+q.Encode(), pr)
 	if err != nil {
 		return nil, err
 	}

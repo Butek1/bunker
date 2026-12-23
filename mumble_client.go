@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,18 +78,6 @@ type ChatMessage struct {
 	FileName string
 }
 
-// WatchPartyEvent Р Р†Р вЂљРІР‚Сњ Р РЋР С“Р В РЎвЂќР РЋР вЂљР РЋРІР‚в„–Р РЋРІР‚С™Р В РЎвЂўР В Р’Вµ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р В РЎвЂўР В Р’Вµ Р РЋР С“Р В РЎвЂўР В Р’В±Р РЋРІР‚в„–Р РЋРІР‚С™Р В РЎвЂР В Р’Вµ Р РЋР С“Р В РЎвЂР В Р вЂ¦Р РЋРІР‚В¦Р РЋР вЂљР В РЎвЂўР В Р вЂ¦Р В РЎвЂР В Р’В·Р В Р’В°Р РЋРІР‚В Р В РЎвЂР В РЎвЂ Р РЋР С“Р В РЎвЂўР В Р вЂ Р В РЎВР В Р’ВµР РЋР С“Р РЋРІР‚С™Р В Р вЂ¦Р В РЎвЂўР В РЎвЂ“Р В РЎвЂў Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР РЋР С“Р В РЎВР В РЎвЂўР РЋРІР‚С™Р РЋР вЂљР В Р’В°
-// Р В РўвЂР В Р’В»Р РЋР РЏ Р В РЎвЂќР В РЎвЂўР В Р вЂ¦Р В РЎвЂќР РЋР вЂљР В Р’ВµР РЋРІР‚С™Р В Р вЂ¦Р В РЎвЂўР В РІвЂћвЂ“ Р В РЎвЂќР В Р’В°Р РЋР вЂљР РЋРІР‚С™Р В РЎвЂўР РЋРІР‚РЋР В РЎвЂќР В РЎвЂ Р В Р вЂ Р В РЎвЂР В РўвЂР В Р’ВµР В РЎвЂў (Р В РЎвЂ”Р В Р’ВµР РЋР вЂљР В Р’ВµР В РўвЂР В Р’В°Р РЋРІР‚ВР РЋРІР‚С™Р РЋР С“Р РЋР РЏ Р РЋРІР‚РЋР В Р’ВµР РЋР вЂљР В Р’ВµР В Р’В· Mumble TextMessage Р РЋР С“ Р В РЎвЂ”Р РЋР вЂљР В Р’ВµР РЋРІР‚С›Р В РЎвЂР В РЎвЂќР РЋР С“Р В РЎвЂўР В РЎВ [WP:...]).
-type WatchPartyEvent struct {
-	ChannelID uint32
-	Sender    string
-	IsSelf    bool
-	FileID    string
-	Action    string  // "create" | "join" | "leave" | "progress" | "play" | "pause" | "seek"
-	Progress  int     // Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР РЋРІР‚В Р В Р’ВµР В Р вЂ¦Р РЋРІР‚С™ Р РЋР С“Р В РЎвЂќР В Р’В°Р РЋРІР‚РЋР В РЎвЂР В Р вЂ Р В Р’В°Р В Р вЂ¦Р В РЎвЂР РЋР РЏ (0..100) Р В РўвЂР В Р’В»Р РЋР РЏ Action == "progress"
-	Position  float64 // Р В РЎвЂ”Р В РЎвЂўР В Р’В·Р В РЎвЂР РЋРІР‚В Р В РЎвЂР РЋР РЏ Р В Р вЂ  Р РЋР С“Р В Р’ВµР В РЎвЂќР РЋРЎвЂњР В Р вЂ¦Р В РўвЂР В Р’В°Р РЋРІР‚В¦ Р В РўвЂР В Р’В»Р РЋР РЏ play/pause/seek
-}
-
 // MumbleCallbacks Р Р†Р вЂљРІР‚Сњ Р В РЎвЂўР В Р’В±Р РЋР вЂљР В Р’В°Р В Р’В±Р В РЎвЂўР РЋРІР‚С™Р РЋРІР‚РЋР В РЎвЂР В РЎвЂќР В РЎвЂ Р РЋР С“Р В РЎвЂўР В Р’В±Р РЋРІР‚в„–Р РЋРІР‚С™Р В РЎвЂР В РІвЂћвЂ“ Mumble. Р В РІР‚в„ўР РЋРІР‚в„–Р В Р’В·Р РЋРІР‚в„–Р В Р вЂ Р В Р’В°Р РЋР вЂ№Р РЋРІР‚С™Р РЋР С“Р РЋР РЏ Р В РЎвЂР В Р’В· Р РЋРІР‚С›Р В РЎвЂўР В Р вЂ¦Р В РЎвЂўР В Р вЂ Р РЋРІР‚в„–Р РЋРІР‚В¦ Р В РЎвЂ“Р В РЎвЂўР РЋР вЂљР РЋРЎвЂњР РЋРІР‚С™Р В РЎвЂР В Р вЂ¦!
 type MumbleCallbacks struct {
 	// OnConnectionChange: connected=true Р В РЎвЂ”Р РЋР вЂљР В РЎвЂ Р РЋРЎвЂњР РЋР С“Р В РЎвЂ”Р В Р’ВµР РЋРІвЂљВ¬Р В Р вЂ¦Р В РЎвЂўР В РЎВ Р В Р вЂ Р РЋРІР‚В¦Р В РЎвЂўР В РўвЂР В Р’Вµ; connected=false Р В РЎвЂ”Р РЋР вЂљР В РЎвЂ Р В Р вЂ Р РЋРІР‚в„–Р РЋРІР‚В¦Р В РЎвЂўР В РўвЂР В Р’Вµ/Р В РЎвЂўР РЋРІвЂљВ¬Р В РЎвЂР В Р’В±Р В РЎвЂќР В Р’Вµ,
@@ -104,8 +91,6 @@ type MumbleCallbacks struct {
 	// OnChatMessage Р В Р вЂ Р РЋРІР‚в„–Р В Р’В·Р РЋРІР‚в„–Р В Р вЂ Р В Р’В°Р В Р’ВµР РЋРІР‚С™Р РЋР С“Р РЋР РЏ Р В РЎвЂ”Р РЋР вЂљР В РЎвЂ Р В РЎвЂ”Р В РЎвЂўР В Р’В»Р РЋРЎвЂњР РЋРІР‚РЋР В Р’ВµР В Р вЂ¦Р В РЎвЂР В РЎвЂ Р РЋРІР‚С™Р В Р’ВµР В РЎвЂќР РЋР С“Р РЋРІР‚С™Р В РЎвЂўР В Р вЂ Р В РЎвЂўР В РЎвЂ“Р В РЎвЂў Р РЋР С“Р В РЎвЂўР В РЎвЂўР В Р’В±Р РЋРІР‚В°Р В Р’ВµР В Р вЂ¦Р В РЎвЂР РЋР РЏ Р РЋРІР‚РЋР В Р’В°Р РЋРІР‚С™Р В Р’В°.
 	// Р В РІР‚в„ўР РЋРІР‚в„–Р В Р’В·Р РЋРІР‚в„–Р В Р вЂ Р В Р’В°Р В Р’ВµР РЋРІР‚С™Р РЋР С“Р РЋР РЏ Р В РЎвЂР В Р’В· Р РЋРІР‚С›Р В РЎвЂўР В Р вЂ¦Р В РЎвЂўР В Р вЂ Р В РЎвЂўР В РІвЂћвЂ“ Р В РЎвЂ“Р В РЎвЂўР РЋР вЂљР РЋРЎвЂњР РЋРІР‚С™Р В РЎвЂР В Р вЂ¦Р РЋРІР‚в„– gumble.
 	OnChatMessage func(msg ChatMessage)
-	// OnWatchPartyEvent Р В Р вЂ Р РЋРІР‚в„–Р В Р’В·Р РЋРІР‚в„–Р В Р вЂ Р В Р’В°Р В Р’ВµР РЋРІР‚С™Р РЋР С“Р РЋР РЏ Р В РЎвЂ”Р РЋР вЂљР В РЎвЂ Р В РЎвЂ”Р В РЎвЂўР В Р’В»Р РЋРЎвЂњР РЋРІР‚РЋР В Р’ВµР В Р вЂ¦Р В РЎвЂР В РЎвЂ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р В РЎвЂўР В РЎвЂ“Р В РЎвЂў Р В РЎвЂ”Р В Р’В°Р В РЎвЂќР В Р’ВµР РЋРІР‚С™Р В Р’В° Watch Party.
-	OnWatchPartyEvent func(ev WatchPartyEvent)
 }
 
 // outgoingPipe Р Р†Р вЂљРІР‚Сњ Р В Р’В±Р РЋРЎвЂњР РЋРІР‚С›Р В Р’ВµР РЋР вЂљ Р В РЎВР В Р’ВµР В Р’В¶Р В РўвЂР РЋРЎвЂњ Р В Р’В°Р РЋРЎвЂњР В РўвЂР В РЎвЂР В РЎвЂўР В РЎвЂ”Р В РЎвЂўР РЋРІР‚С™Р В РЎвЂўР В РЎвЂќР В РЎвЂўР В РЎВ Р В Р’В·Р В Р’В°Р РЋРІР‚В¦Р В Р вЂ Р В Р’В°Р РЋРІР‚С™Р В Р’В° Р В РЎвЂ gumble.AudioOutgoing().
@@ -592,40 +577,6 @@ func (m *MumbleClient) SendChannelMessage(text string) error {
 	return nil
 }
 
-// SendWatchPartyEvent Р В РЎвЂўР РЋРІР‚С™Р В РЎвЂ”Р РЋР вЂљР В Р’В°Р В Р вЂ Р В Р’В»Р РЋР РЏР В Р’ВµР РЋРІР‚С™ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р РЋРІР‚в„–Р В РІвЂћвЂ“ Р В РЎвЂ”Р В Р’В°Р В РЎвЂќР В Р’ВµР РЋРІР‚С™ Р РЋР С“Р В РЎвЂР В Р вЂ¦Р РЋРІР‚В¦Р РЋР вЂљР В РЎвЂўР В Р вЂ¦Р В РЎвЂР В Р’В·Р В Р’В°Р РЋРІР‚В Р В РЎвЂР В РЎвЂ Р РЋР С“Р В РЎвЂўР В Р вЂ Р В РЎВР В Р’ВµР РЋР С“Р РЋРІР‚С™Р В Р вЂ¦Р В РЎвЂўР В РЎвЂ“Р В РЎвЂў Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР РЋР С“Р В РЎВР В РЎвЂўР РЋРІР‚С™Р РЋР вЂљР В Р’В°
-// Р В Р вЂ  Р РЋРЎвЂњР В РЎвЂќР В Р’В°Р В Р’В·Р В Р’В°Р В Р вЂ¦Р В Р вЂ¦Р РЋРІР‚в„–Р В РІвЂћвЂ“ Р В РЎвЂќР В Р’В°Р В Р вЂ¦Р В Р’В°Р В Р’В» (Р В РЎвЂР В Р’В»Р В РЎвЂ Р РЋРІР‚С™Р В Р’ВµР В РЎвЂќР РЋРЎвЂњР РЋРІР‚В°Р В РЎвЂР В РІвЂћвЂ“ Р В РЎвЂќР В Р’В°Р В Р вЂ¦Р В Р’В°Р В Р’В» Р В РЎвЂ”Р В РЎвЂўР В Р’В»Р РЋР Р‰Р В Р’В·Р В РЎвЂўР В Р вЂ Р В Р’В°Р РЋРІР‚С™Р В Р’ВµР В Р’В»Р РЋР РЏ, Р В Р’ВµР РЋР С“Р В Р’В»Р В РЎвЂ channelID == 0 Р В РЎвЂ Р В РЎвЂўР В Р вЂ¦ Р В Р вЂ  Р В Р’В»Р В РЎвЂўР В Р’В±Р В Р’В±Р В РЎвЂ).
-func (m *MumbleClient) SendWatchPartyEvent(channelID uint32, fileID, action string, progress int, position float64) error {
-	payload := formatWatchPartyPayload(fileID, action, progress, position)
-
-	m.mu.Lock()
-	c := m.client
-	ok := m.connected
-	m.mu.Unlock()
-	if !ok || c == nil {
-		return errors.New("Р В Р вЂ Р РЋРІР‚в„– Р В Р вЂ¦Р В Р’Вµ Р В РЎвЂ”Р В РЎвЂўР В РўвЂР В РЎвЂќР В Р’В»Р РЋР вЂ№Р РЋРІР‚РЋР В Р’ВµР В Р вЂ¦Р РЋРІР‚в„– Р В РЎвЂќ Р РЋР С“Р В Р’ВµР РЋР вЂљР В Р вЂ Р В Р’ВµР РЋР вЂљР РЋРЎвЂњ")
-	}
-
-	sent := false
-	c.Do(func() {
-		ch := c.Channels[channelID]
-		if ch == nil && c.Self != nil {
-			ch = c.Self.Channel
-		}
-		if ch == nil {
-			return
-		}
-		c.Send(&gumble.TextMessage{
-			Channels: []*gumble.Channel{ch},
-			Message:  html.EscapeString(payload),
-		})
-		sent = true
-	})
-	if !sent {
-		return errors.New("Р В РЎвЂќР В Р’В°Р В Р вЂ¦Р В Р’В°Р В Р’В» Р В Р вЂ¦Р В Р’ВµР В РўвЂР В РЎвЂўР РЋР С“Р РЋРІР‚С™Р РЋРЎвЂњР В РЎвЂ”Р В Р’ВµР В Р вЂ¦")
-	}
-	return nil
-}
-
 // selfComment Р РЋРІР‚С›Р В РЎвЂўР РЋР вЂљР В РЎВР В РЎвЂР РЋР вЂљР РЋРЎвЂњР В Р’ВµР РЋРІР‚С™ Р В РЎвЂќР В РЎвЂўР В РЎВР В РЎВР В Р’ВµР В Р вЂ¦Р РЋРІР‚С™Р В Р’В°Р РЋР вЂљР В РЎвЂР В РІвЂћвЂ“ Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР РЋРІР‚С›Р В РЎвЂР В Р’В»Р РЋР РЏ: "[STATUS:ONLINE]" / "[STATUS:AFK]" /
 // "[STATUS:DND]", Р В Р’В° Р В РЎвЂ”Р РЋР вЂљР В РЎвЂ Р В Р’В°Р В РЎвЂќР РЋРІР‚С™Р В РЎвЂР В Р вЂ Р В Р вЂ¦Р В РЎвЂўР В РЎВ Р РЋР С“Р РЋРІР‚С™Р РЋР вЂљР В РЎвЂР В РЎВР В Р’Вµ Р В РўвЂР В РЎвЂўР В Р’В±Р В Р’В°Р В Р вЂ Р В Р’В»Р РЋР РЏР В Р’ВµР РЋРІР‚С™ Р РЋРІР‚РЋР В Р’ВµР РЋР вЂљР В Р’ВµР В Р’В· Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР В Р’В±Р В Р’ВµР В Р’В» " [STREAM]".
 func selfComment(status string, streaming bool) string {
@@ -834,7 +785,7 @@ func (m *MumbleClient) handlePermissionDenied(e *gumble.PermissionDeniedEvent) {
 
 // handleTextMessage Р В РЎвЂўР В Р’В±Р РЋР вЂљР В Р’В°Р В Р’В±Р В Р’В°Р РЋРІР‚С™Р РЋРІР‚в„–Р В Р вЂ Р В Р’В°Р В Р’ВµР РЋРІР‚С™ Р В Р вЂ Р РЋРІР‚В¦Р В РЎвЂўР В РўвЂР РЋР РЏР РЋРІР‚В°Р В Р’ВµР В Р’Вµ Р РЋРІР‚С™Р В Р’ВµР В РЎвЂќР РЋР С“Р РЋРІР‚С™Р В РЎвЂўР В Р вЂ Р В РЎвЂўР В Р’Вµ Р РЋР С“Р В РЎвЂўР В РЎвЂўР В Р’В±Р РЋРІР‚В°Р В Р’ВµР В Р вЂ¦Р В РЎвЂР В Р’Вµ Mumble:
 // Р В РЎвЂўР В РЎвЂ”Р РЋР вЂљР В Р’ВµР В РўвЂР В Р’ВµР В Р’В»Р РЋР РЏР В Р’ВµР РЋРІР‚С™ Р В РЎвЂќР В Р’В°Р В Р вЂ¦Р В Р’В°Р В Р’В», Р В РЎвЂўР РЋРІР‚С™Р В РЎвЂ”Р РЋР вЂљР В Р’В°Р В Р вЂ Р В РЎвЂР РЋРІР‚С™Р В Р’ВµР В Р’В»Р РЋР РЏ Р В РЎвЂ Р В РЎвЂ”Р РЋР вЂљР В РЎвЂР В Р’В·Р В Р вЂ¦Р В Р’В°Р В РЎвЂќ Р вЂ™Р’В«Р РЋР С“Р В Р вЂ Р В РЎвЂўР РЋРІР‚ВР вЂ™Р’В», Р В РЎвЂўР РЋРІР‚РЋР В РЎвЂР РЋРІР‚В°Р В Р’В°Р В Р’ВµР РЋРІР‚С™ HTML Р В РЎвЂ Р В РЎвЂ”Р В Р’ВµР РЋР вЂљР В Р’ВµР В РўвЂР В Р’В°Р РЋРІР‚ВР РЋРІР‚С™
-// ChatMessage Р В Р вЂ  UI Р РЋРІР‚РЋР В Р’ВµР РЋР вЂљР В Р’ВµР В Р’В· Р В РЎвЂќР В РЎвЂўР В Р’В»Р В Р’В±Р РЋР РЉР В РЎвЂќ OnChatMessage (Р В РЎвЂР В Р’В»Р В РЎвЂ WatchPartyEvent Р В РЎвЂ”Р РЋР вЂљР В РЎвЂ [WP:...]).
+// ChatMessage — сообщение чата для UI (передаётся в OnChatMessage).
 func (m *MumbleClient) handleTextMessage(e *gumble.TextMessageEvent) {
 	if e == nil || e.Client == nil {
 		return
@@ -866,22 +817,6 @@ func (m *MumbleClient) handleTextMessage(e *gumble.TextMessageEvent) {
 		channelID = client.Self.Channel.ID
 	}
 
-	// Р В Р Р‹Р В РЎвЂќР РЋР вЂљР РЋРІР‚в„–Р РЋРІР‚С™Р РЋРІР‚в„–Р В Р’Вµ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р РЋРІР‚в„–Р В Р’Вµ Р В РЎвЂ”Р В Р’В°Р В РЎвЂќР В Р’ВµР РЋРІР‚С™Р РЋРІР‚в„– Р РЋР С“Р В РЎвЂўР В Р вЂ Р В РЎВР В Р’ВµР РЋР С“Р РЋРІР‚С™Р В Р вЂ¦Р В РЎвЂўР В РЎвЂ“Р В РЎвЂў Р В РЎвЂ”Р РЋР вЂљР В РЎвЂўР РЋР С“Р В РЎВР В РЎвЂўР РЋРІР‚С™Р РЋР вЂљР В Р’В° [WP:...] Р В Р вЂ¦Р В Р’Вµ Р В РЎвЂ”Р В РЎвЂўР В РЎвЂ”Р В Р’В°Р В РўвЂР В Р’В°Р РЋР вЂ№Р РЋРІР‚С™ Р В Р вЂ  Р РЋРІР‚РЋР В Р’В°Р РЋРІР‚С™.
-	if fileID, action, progress, pos, ok := parseWatchPartyPayload(text); ok {
-		if cb := m.callbacks.OnWatchPartyEvent; cb != nil {
-			cb(WatchPartyEvent{
-				ChannelID: channelID,
-				Sender:    sender,
-				IsSelf:    isSelf,
-				FileID:    fileID,
-				Action:    action,
-				Progress:  progress,
-				Position:  pos,
-			})
-		}
-		return
-	}
-
 	msg := ChatMessage{
 		ID:        nextChatMessageID(),
 		ChannelID: channelID,
@@ -891,44 +826,9 @@ func (m *MumbleClient) handleTextMessage(e *gumble.TextMessageEvent) {
 		Time:      time.Now(),
 		IsSelf:    isSelf,
 	}
-	if id, kind, size, name, ok := parseFileChatPayload(text); ok {
-		msg.Kind = "file"
-		msg.Text = ""
-		msg.FileID = id
-		msg.FileKind = kind
-		msg.FileSize = size
-		msg.FileName = name
-	}
 	if cb := m.callbacks.OnChatMessage; cb != nil {
 		cb(msg)
 	}
-}
-
-// formatWatchPartyPayload Р РЋРІР‚С›Р В РЎвЂўР РЋР вЂљР В РЎВР В РЎвЂР РЋР вЂљР РЋРЎвЂњР В Р’ВµР РЋРІР‚С™ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р В РЎвЂўР В Р’Вµ Р РЋР С“Р В РЎвЂўР В РЎвЂўР В Р’В±Р РЋРІР‚В°Р В Р’ВµР В Р вЂ¦Р В РЎвЂР В Р’Вµ Watch Party:
-// [WP:<fileID>|<action>|<progress>|<posSec>].
-func formatWatchPartyPayload(fileID, action string, progress int, position float64) string {
-	return fmt.Sprintf("[WP:%s|%s|%d|%.3f]", strings.TrimSpace(fileID), strings.TrimSpace(action), progress, position)
-}
-
-// parseWatchPartyPayload Р РЋР вЂљР В Р’В°Р В Р’В·Р В Р’В±Р В РЎвЂР РЋР вЂљР В Р’В°Р В Р’ВµР РЋРІР‚С™ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р В РЎвЂўР В Р’Вµ Р РЋР С“Р В РЎвЂўР В РЎвЂўР В Р’В±Р РЋРІР‚В°Р В Р’ВµР В Р вЂ¦Р В РЎвЂР В Р’Вµ [WP:...].
-func parseWatchPartyPayload(text string) (fileID, action string, progress int, position float64, ok bool) {
-	text = strings.TrimSpace(text)
-	if !strings.HasPrefix(text, "[WP:") || !strings.HasSuffix(text, "]") {
-		return "", "", 0, 0, false
-	}
-	inner := text[len("[WP:") : len(text)-1]
-	parts := strings.SplitN(inner, "|", 4)
-	if len(parts) != 4 {
-		return "", "", 0, 0, false
-	}
-	fileID = strings.TrimSpace(parts[0])
-	action = strings.TrimSpace(parts[1])
-	if fileID == "" || action == "" {
-		return "", "", 0, 0, false
-	}
-	progress, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
-	position, _ = strconv.ParseFloat(strings.TrimSpace(parts[3]), 64)
-	return fileID, action, progress, position, true
 }
 
 // fileKindForName Р В РЎвЂўР В РЎвЂ”Р РЋР вЂљР В Р’ВµР В РўвЂР В Р’ВµР В Р’В»Р РЋР РЏР В Р’ВµР РЋРІР‚С™ Р РЋРІР‚С™Р В РЎвЂР В РЎвЂ” Р В Р вЂ Р В Р’В»Р В РЎвЂўР В Р’В¶Р В Р’ВµР В Р вЂ¦Р В РЎвЂР РЋР РЏ Р В РЎвЂ”Р В РЎвЂў Р РЋР вЂљР В Р’В°Р РЋР С“Р РЋРІвЂљВ¬Р В РЎвЂР РЋР вЂљР В Р’ВµР В Р вЂ¦Р В РЎвЂР РЋР вЂ№ Р РЋРІР‚С›Р В Р’В°Р В РІвЂћвЂ“Р В Р’В»Р В Р’В°.
@@ -941,59 +841,6 @@ func fileKindForName(name string) string {
 	default:
 		return "file"
 	}
-}
-
-// formatFileChatPayload Р РЋРІР‚С›Р В РЎвЂўР РЋР вЂљР В РЎВР В РЎвЂР РЋР вЂљР РЋРЎвЂњР В Р’ВµР РЋРІР‚С™ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р В РЎвЂўР В Р’Вµ Р РЋР С“Р В РЎвЂўР В РЎвЂўР В Р’В±Р РЋРІР‚В°Р В Р’ВµР В Р вЂ¦Р В РЎвЂР В Р’Вµ Р В РЎвЂќР В Р’В°Р РЋР вЂљР РЋРІР‚С™Р В РЎвЂўР РЋРІР‚РЋР В РЎвЂќР В РЎвЂ Р РЋРІР‚С›Р В Р’В°Р В РІвЂћвЂ“Р В Р’В»Р В Р’В°:
-// [FILE:<id>|<kind>|<size>|<name>].
-func formatFileChatPayload(id, kind string, size int64, name string) string {
-	if kind != "video" && kind != "image" {
-		kind = "file"
-	}
-	name = strings.Map(func(r rune) rune {
-		switch r {
-		case '|', '\n', '\r', '\t', '<', '>', '&':
-			return '_'
-		}
-		return r
-	}, name)
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "file"
-	}
-	if rs := []rune(name); len(rs) > 120 {
-		name = string(rs[:120])
-	}
-	return fmt.Sprintf("[FILE:%s|%s|%d|%s]", id, kind, size, name)
-}
-
-// parseFileChatPayload Р РЋР вЂљР В Р’В°Р В Р’В·Р В Р’В±Р В РЎвЂР РЋР вЂљР В Р’В°Р В Р’ВµР РЋРІР‚С™ Р РЋР С“Р В Р’В»Р РЋРЎвЂњР В Р’В¶Р В Р’ВµР В Р’В±Р В Р вЂ¦Р В РЎвЂўР В Р’Вµ Р РЋР С“Р В РЎвЂўР В РЎвЂўР В Р’В±Р РЋРІР‚В°Р В Р’ВµР В Р вЂ¦Р В РЎвЂР В Р’Вµ [FILE:...].
-func parseFileChatPayload(text string) (id, kind string, size int64, name string, ok bool) {
-	text = strings.TrimSpace(text)
-	if !strings.HasPrefix(text, "[FILE:") || !strings.HasSuffix(text, "]") {
-		return "", "", 0, "", false
-	}
-	inner := text[len("[FILE:") : len(text)-1]
-	parts := strings.SplitN(inner, "|", 4)
-	if len(parts) != 4 {
-		return "", "", 0, "", false
-	}
-	id = strings.TrimSpace(parts[0])
-	if id == "" {
-		return "", "", 0, "", false
-	}
-	kind = strings.ToLower(strings.TrimSpace(parts[1]))
-	if kind != "video" && kind != "image" {
-		kind = "file"
-	}
-	parsedSize, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
-	if err != nil || parsedSize < 0 {
-		return "", "", 0, "", false
-	}
-	name = strings.TrimSpace(parts[3])
-	if name == "" {
-		name = "file"
-	}
-	return id, kind, parsedSize, name, true
 }
 
 // describePermissionDenied Р В РЎвЂ”Р РЋР вЂљР В Р’ВµР В Р вЂ Р РЋР вЂљР В Р’В°Р РЋРІР‚В°Р В Р’В°Р В Р’ВµР РЋРІР‚С™ Р В РЎвЂўР РЋРІР‚С™Р В Р вЂ Р В Р’ВµР РЋРІР‚С™ PermissionDenied Р В РЎвЂўР РЋРІР‚С™ Р РЋР С“Р В Р’ВµР РЋР вЂљР В Р вЂ Р В Р’ВµР РЋР вЂљР В Р’В° Р В Р вЂ  Р В РЎвЂ”Р В РЎвЂўР В Р вЂ¦Р РЋР РЏР РЋРІР‚С™Р В Р вЂ¦Р РЋРІР‚в„–Р В РІвЂћвЂ“ Р РЋРІР‚С™Р В Р’ВµР В РЎвЂќР РЋР С“Р РЋРІР‚С™.
