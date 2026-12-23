@@ -10,6 +10,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -117,11 +118,19 @@ type metaResponse struct {
 	Seeds []string `json:"Seeds"`
 }
 
+// serverConfig — настройки fileserver.json.
+type serverConfig struct {
+	Token        string `json:"token"`
+	MaxStorageMB int64  `json:"max_storage_mb"`
+}
+
 // fileServer хранит метаданные и сидов в памяти, а файлы — на диске.
 type fileServer struct {
-	token      string
-	uploadsDir string
-	ttl        time.Duration
+	token        string
+	uploadsDir   string
+	ttl          time.Duration
+	configPath   string
+	maxStorageMB int64
 
 	mu    sync.Mutex
 	files map[string]*FileMeta
@@ -138,7 +147,17 @@ func main() {
 	dir := flag.String("dir", ".", "рабочая папка (uploads, сертификаты)")
 	tokenFlag := flag.String("token", "", "токен X-Auth-Token (иначе fileserver.json или случайный)")
 	ttl := flag.Duration("ttl", 48*time.Hour, "срок хранения файлов")
+	maxStorageFlag := flag.Int64("max-storage-mb", 0, "лимит хранилища в МБ (0 — без лимита; иначе из fileserver.json)")
 	flag.Parse()
+	maxStorageSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "max-storage-mb" {
+			maxStorageSet = true
+		}
+	})
+	if maxStorageSet && *maxStorageFlag < 0 {
+		log.Fatalf("лимит хранилища не может быть отрицательным")
+	}
 
 	base, err := filepath.Abs(*dir)
 	if err != nil {
@@ -162,18 +181,42 @@ func main() {
 		log.Printf("токен взят из %s: %s", source, token)
 	}
 
+	cfgPath := filepath.Join(base, "fileserver.json")
+	srvCfg := loadServerConfig(cfgPath)
+	maxStorageMB := srvCfg.MaxStorageMB
+	if maxStorageSet {
+		maxStorageMB = *maxStorageFlag
+	}
+	if maxStorageMB < 0 {
+		maxStorageMB = 0
+	}
+	srvCfg.Token = token
+	srvCfg.MaxStorageMB = maxStorageMB
+	if err := saveServerConfig(cfgPath, srvCfg); err != nil {
+		log.Printf("не удалось сохранить %s: %v", cfgPath, err)
+	}
+	if maxStorageMB > 0 {
+		log.Printf("лимит хранилища: %d МБ", maxStorageMB)
+	} else {
+		log.Printf("лимит хранилища: без лимита")
+	}
+
 	s := &fileServer{
 		token:        token,
 		uploadsDir:   uploadsDir,
 		ttl:          *ttl,
+		configPath:   cfgPath,
+		maxStorageMB: maxStorageMB,
 		files:        make(map[string]*FileMeta),
 		seeds:        make(map[string]map[string]time.Time),
 		watchParties: make(map[string]*wpState),
 	}
 	s.loadMeta()
+	s.enforceStorageLimit()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go s.runConsole(ctx)
 	go s.cleanupLoop(ctx)
 
 	srv := &http.Server{
@@ -366,6 +409,7 @@ func (s *fileServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot save metadata", http.StatusInternalServerError)
 		return
 	}
+	s.enforceStorageLimit()
 
 	log.Printf("upload: %s (%s, %d байт, чанков: %d) от %s", id, name, size, len(meta.ChunkHashes), remoteIP(r))
 	writeJSON(w, http.StatusOK, meta)
@@ -888,10 +932,361 @@ func (s *fileServer) cleanup() {
 	s.wpMu.Unlock()
 
 	for _, meta := range expired {
-		_ = os.Remove(filepath.Join(s.uploadsDir, filepath.Base(meta.DiskName)))
-		_ = os.Remove(filepath.Join(s.uploadsDir, meta.ID+".json"))
+		s.removeFileArtifacts(meta.ID, meta.DiskName)
 		log.Printf("cleanup: удалён %s (%s)", meta.ID, meta.Name)
 	}
+	s.enforceStorageLimit()
+}
+
+// removeFileArtifacts удаляет основной файл, метаданные и превью с диска.
+func (s *fileServer) removeFileArtifacts(id, diskName string) {
+	if diskName != "" {
+		_ = os.Remove(filepath.Join(s.uploadsDir, filepath.Base(diskName)))
+	}
+	_ = os.Remove(filepath.Join(s.uploadsDir, id+".json"))
+	_ = os.Remove(filepath.Join(s.uploadsDir, id+"_thumb.jpg"))
+}
+
+// enforceStorageLimit удаляет самые старые файлы, пока суммарный размер
+// хранилища не уложится в maxStorageMB (если лимит задан).
+func (s *fileServer) enforceStorageLimit() {
+	s.mu.Lock()
+	limitMB := s.maxStorageMB
+	if limitMB <= 0 {
+		s.mu.Unlock()
+		return
+	}
+	limit := limitMB * 1024 * 1024
+
+	type storageEntry struct {
+		id        string
+		name      string
+		diskName  string
+		size      int64
+		createdAt time.Time
+	}
+	entries := make([]storageEntry, 0, len(s.files))
+	var total int64
+	for id, meta := range s.files {
+		if meta == nil {
+			continue
+		}
+		entries = append(entries, storageEntry{
+			id:        id,
+			name:      meta.Name,
+			diskName:  meta.DiskName,
+			size:      meta.Size,
+			createdAt: meta.CreatedAt,
+		})
+		total += meta.Size
+	}
+	if total <= limit {
+		s.mu.Unlock()
+		return
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].createdAt.Equal(entries[j].createdAt) {
+			return entries[i].id < entries[j].id
+		}
+		return entries[i].createdAt.Before(entries[j].createdAt)
+	})
+	var removed []storageEntry
+	for _, entry := range entries {
+		if total <= limit {
+			break
+		}
+		delete(s.files, entry.id)
+		delete(s.seeds, entry.id)
+		total -= entry.size
+		removed = append(removed, entry)
+	}
+	s.mu.Unlock()
+
+	for _, entry := range removed {
+		s.removeFileArtifacts(entry.id, entry.diskName)
+		log.Printf("storage limit: удалён %s (%s, %.2f МБ)", entry.id, entry.name, float64(entry.size)/(1024*1024))
+	}
+}
+
+// deleteFileByID удаляет конкретный файл и все связанные с ним данные.
+func (s *fileServer) deleteFileByID(id string) bool {
+	if !validID(id) {
+		return false
+	}
+	s.mu.Lock()
+	meta := s.files[id]
+	if meta != nil {
+		delete(s.files, id)
+		delete(s.seeds, id)
+	}
+	s.mu.Unlock()
+	if meta == nil {
+		return false
+	}
+	s.removeFileArtifacts(id, meta.DiskName)
+	s.wpMu.Lock()
+	delete(s.watchParties, id)
+	s.wpMu.Unlock()
+	log.Printf("удалён файл %s (%s)", meta.ID, meta.Name)
+	return true
+}
+
+// clearStorage удаляет все файлы из uploads/ и очищает состояние в памяти.
+func (s *fileServer) clearStorage() int {
+	s.mu.Lock()
+	count := len(s.files)
+	s.files = make(map[string]*FileMeta)
+	s.seeds = make(map[string]map[string]time.Time)
+	s.mu.Unlock()
+
+	s.wpMu.Lock()
+	s.watchParties = make(map[string]*wpState)
+	s.wpMu.Unlock()
+
+	entries, err := os.ReadDir(s.uploadsDir)
+	if err != nil {
+		log.Printf("clear: не удалось прочитать %s: %v", s.uploadsDir, err)
+		return count
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.uploadsDir, entry.Name())); err != nil && !os.IsNotExist(err) {
+			log.Printf("clear: не удалось удалить %s: %v", entry.Name(), err)
+		}
+	}
+	log.Printf("clear: удалено файлов: %d", count)
+	return count
+}
+
+// ---------- Консольное управление ----------
+
+func (s *fileServer) runConsole(ctx context.Context) {
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			select {
+			case lines <- line:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case line, ok := <-lines:
+			if !ok {
+				return
+			}
+			s.executeConsoleCommand(line, os.Stdout)
+		}
+	}
+}
+
+func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return
+	}
+	cmd := strings.ToLower(fields[0])
+	switch cmd {
+	case "stats", "s":
+		_, _ = io.WriteString(out, s.formatStats())
+	case "limit", "max":
+		if len(fields) != 2 {
+			fmt.Fprintln(out, "Использование: limit <МБ> (0 — без лимита)")
+			return
+		}
+		mb, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || mb < 0 {
+			fmt.Fprintln(out, "Ошибка: укажите целое число МБ >= 0")
+			return
+		}
+		saveErr := s.setStorageLimit(mb)
+		if mb > 0 {
+			fmt.Fprintf(out, "Лимит хранения установлен: %d МБ\n", mb)
+		} else {
+			fmt.Fprintln(out, "Лимит хранения установлен: без лимита")
+		}
+		if saveErr != nil {
+			fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
+		}
+	case "clear":
+		count := s.clearStorage()
+		fmt.Fprintf(out, "Хранилище очищено. Удалено файлов: %d\n", count)
+	case "del":
+		if len(fields) != 2 {
+			fmt.Fprintln(out, "Использование: del <ID>")
+			return
+		}
+		id := fields[1]
+		if !validID(id) {
+			fmt.Fprintln(out, "Ошибка: некорректный ID")
+			return
+		}
+		if s.deleteFileByID(id) {
+			fmt.Fprintf(out, "Файл %s удалён.\n", id)
+		} else {
+			fmt.Fprintf(out, "Файл %s не найден.\n", id)
+		}
+	case "help", "?":
+		_, _ = io.WriteString(out, consoleHelp())
+	default:
+		fmt.Fprintf(out, "Неизвестная команда %q. Введите help.\n", fields[0])
+	}
+}
+
+func consoleHelp() string {
+	return "Команды fileserver:\n" +
+		"  stats, s             — онлайн, активные просмотры и хранилище\n" +
+		"  limit <МБ>, max <МБ> — установить лимит хранения (0 — без лимита)\n" +
+		"  clear                — удалить все файлы и очистить хранилище\n" +
+		"  del <ID>             — удалить файл по ID\n" +
+		"  help, ?              — справка\n"
+}
+
+func (s *fileServer) setStorageLimit(mb int64) error {
+	if mb < 0 {
+		mb = 0
+	}
+	s.mu.Lock()
+	s.maxStorageMB = mb
+	s.mu.Unlock()
+
+	var saveErr error
+	if strings.TrimSpace(s.configPath) != "" {
+		saveErr = saveServerConfig(s.configPath, serverConfig{
+			Token:        s.token,
+			MaxStorageMB: mb,
+		})
+	}
+	s.enforceStorageLimit()
+	return saveErr
+}
+
+func (s *fileServer) formatStats() string {
+	now := time.Now()
+
+	type wpView struct {
+		fileID  string
+		host    string
+		playing bool
+		members []string
+	}
+	var views []wpView
+	s.wpMu.Lock()
+	for id, st := range s.watchParties {
+		if st == nil || !st.Active || len(st.Members) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(st.Members))
+		for nick := range st.Members {
+			names = append(names, nick)
+		}
+		sort.Strings(names)
+		views = append(views, wpView{
+			fileID:  id,
+			host:    st.Host,
+			playing: st.Playing,
+			members: names,
+		})
+	}
+	s.wpMu.Unlock()
+	sort.Slice(views, func(i, j int) bool { return views[i].fileID < views[j].fileID })
+
+	s.mu.Lock()
+	limitMB := s.maxStorageMB
+	files := make([]FileMeta, 0, len(s.files))
+	var total int64
+	for _, meta := range s.files {
+		if meta == nil {
+			continue
+		}
+		files = append(files, *meta)
+		total += meta.Size
+	}
+	activeSeeds := make(map[string]bool)
+	for _, seedMap := range s.seeds {
+		for addr, seen := range seedMap {
+			if now.Sub(seen) <= seedTTL {
+				activeSeeds[addr] = true
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	sort.SliceStable(files, func(i, j int) bool {
+		if files[i].CreatedAt.Equal(files[j].CreatedAt) {
+			return files[i].ID < files[j].ID
+		}
+		return files[i].CreatedAt.Before(files[j].CreatedAt)
+	})
+
+	users := make(map[string]bool)
+	for addr := range activeSeeds {
+		users["seed:"+addr] = true
+	}
+	fileNames := make(map[string]string, len(files))
+	for _, meta := range files {
+		fileNames[meta.ID] = meta.Name
+	}
+	for _, view := range views {
+		for _, nick := range view.members {
+			users["wp:"+nick] = true
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Онлайн на сервере: %d\n", len(users))
+	if len(views) == 0 {
+		b.WriteString("Активные просмотры: нет\n")
+	} else {
+		b.WriteString("Активные просмотры:\n")
+		for _, view := range views {
+			name := fileNames[view.fileID]
+			if name == "" {
+				name = "файл удалён"
+			}
+			state := "пауза"
+			if view.playing {
+				state = "играет"
+			}
+			host := view.host
+			if host == "" {
+				host = "—"
+			}
+			fmt.Fprintf(&b, "  - %s (%s): %s, хост %s, участники: %s\n",
+				view.fileID, name, state, host, strings.Join(view.members, ", "))
+		}
+	}
+
+	limitText := "без лимита"
+	if limitMB > 0 {
+		limitText = fmt.Sprintf("%d МБ", limitMB)
+	}
+	fmt.Fprintf(&b, "Хранилище: файлов %d, занято %.2f МБ, лимит: %s\n",
+		len(files), float64(total)/(1024*1024), limitText)
+	if len(files) == 0 {
+		b.WriteString("Файлы: нет\n")
+	} else {
+		b.WriteString("Файлы:\n")
+		for _, meta := range files {
+			fmt.Fprintf(&b, "  - %s | %s | %.2f МБ | %s | %s\n",
+				meta.ID, meta.Name, float64(meta.Size)/(1024*1024), meta.Sender,
+				meta.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+		}
+	}
+	return b.String()
 }
 
 // ---------- Чанки ----------
@@ -998,6 +1393,39 @@ func ensureCert(certPath, keyPath string) error {
 		return err
 	}
 	log.Printf("создан самоподписанный сертификат: %s", certPath)
+	return nil
+}
+
+// loadServerConfig читает fileserver.json (при отсутствии/ошибке возвращает пустые настройки).
+func loadServerConfig(path string) serverConfig {
+	var cfg serverConfig
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return serverConfig{}
+	}
+	if cfg.MaxStorageMB < 0 {
+		cfg.MaxStorageMB = 0
+	}
+	return cfg
+}
+
+// saveServerConfig сохраняет настройки в fileserver.json атомарно.
+func saveServerConfig(path string, cfg serverConfig) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	return nil
 }
 

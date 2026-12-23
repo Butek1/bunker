@@ -22,6 +22,7 @@ type watchPartyTestAPI struct {
 	base   string
 	client *http.Client
 	token  string
+	srv    *fileServer
 }
 
 func newWatchPartyTestAPI(t *testing.T) *watchPartyTestAPI {
@@ -45,6 +46,7 @@ func newWatchPartyTestAPI(t *testing.T) *watchPartyTestAPI {
 		base:   ts.URL,
 		client: ts.Client(),
 		token:  testWatchPartyToken,
+		srv:    srv,
 	}
 }
 
@@ -438,5 +440,89 @@ func TestWatchPartySingleParticipationOnServer(t *testing.T) {
 	}
 	if snapCFinal.Members["user1"] == nil || snapCFinal.Members["butek"] == nil || snapCFinal.Members["user3"] == nil {
 		t.Fatalf("в C должны быть все три участника: %+v", snapCFinal.Members)
+	}
+}
+
+func TestStorageLimitAndClear(t *testing.T) {
+	api := newWatchPartyTestAPI(t)
+	srv := api.srv
+	payload := bytes.Repeat([]byte("s"), 400*1024)
+
+	oldMeta := api.upload("/api/upload?name=old.mp4&channel=7&sender=user1", payload)
+	midMeta := api.upload("/api/upload?name=mid.mp4&channel=7&sender=user1", payload)
+
+	now := time.Now().UTC()
+	srv.mu.Lock()
+	srv.files[oldMeta.ID].CreatedAt = now.Add(-2 * time.Hour)
+	srv.files[midMeta.ID].CreatedAt = now.Add(-time.Hour)
+	srv.maxStorageMB = 1
+	srv.mu.Unlock()
+
+	oldThumb := filepath.Join(srv.uploadsDir, oldMeta.ID+"_thumb.jpg")
+	if err := os.WriteFile(oldThumb, []byte("thumb"), 0o644); err != nil {
+		t.Fatalf("не удалось создать превью: %v", err)
+	}
+
+	// Третья загрузка превышает лимит 1 МБ и запускает enforceStorageLimit().
+	newMeta := api.upload("/api/upload?name=new.mp4&channel=7&sender=user1", payload)
+
+	srv.mu.Lock()
+	_, oldExists := srv.files[oldMeta.ID]
+	_, midExists := srv.files[midMeta.ID]
+	_, newExists := srv.files[newMeta.ID]
+	srv.mu.Unlock()
+	if oldExists {
+		t.Fatal("самый старый файл должен быть удалён при превышении лимита")
+	}
+	if !midExists || !newExists {
+		t.Fatalf("свежие файлы должны остаться: mid=%v new=%v", midExists, newExists)
+	}
+
+	oldMain := filepath.Join(srv.uploadsDir, oldMeta.DiskName)
+	for _, path := range []string{oldMain, filepath.Join(srv.uploadsDir, oldMeta.ID+".json"), oldThumb} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("артефакт старого файла должен быть удалён: %s (err=%v)", path, err)
+		}
+	}
+	for _, meta := range []FileMeta{midMeta, newMeta} {
+		if _, err := os.Stat(filepath.Join(srv.uploadsDir, meta.DiskName)); err != nil {
+			t.Fatalf("файл %s должен остаться на диске: %v", meta.ID, err)
+		}
+		if _, err := os.Stat(filepath.Join(srv.uploadsDir, meta.ID+".json")); err != nil {
+			t.Fatalf("метаданные %s должны остаться: %v", meta.ID, err)
+		}
+	}
+
+	srv.mu.Lock()
+	srv.seeds[midMeta.ID] = map[string]time.Time{"127.0.0.1:12345": time.Now()}
+	srv.mu.Unlock()
+	srv.wpMu.Lock()
+	srv.watchParties[midMeta.ID] = &wpState{
+		Active:  true,
+		Members: map[string]*wpMember{"user1": {Nick: "user1"}},
+	}
+	srv.wpMu.Unlock()
+
+	if removed := srv.clearStorage(); removed != 2 {
+		t.Fatalf("clearStorage должен вернуть 2 удалённых файла, получено %d", removed)
+	}
+	srv.mu.Lock()
+	if len(srv.files) != 0 || len(srv.seeds) != 0 {
+		srv.mu.Unlock()
+		t.Fatalf("карты files/seeds должны быть очищены")
+	}
+	srv.mu.Unlock()
+	srv.wpMu.Lock()
+	if len(srv.watchParties) != 0 {
+		srv.wpMu.Unlock()
+		t.Fatalf("карта watchParties должна быть очищена")
+	}
+	srv.wpMu.Unlock()
+	entries, err := os.ReadDir(srv.uploadsDir)
+	if err != nil {
+		t.Fatalf("ReadDir uploads: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("uploads должен быть пуст, осталось файлов: %d", len(entries))
 	}
 }
