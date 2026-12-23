@@ -499,6 +499,9 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 
 	switch req.Action {
 	case "create":
+		// Пользователь может участвовать только в одном Watch Party:
+		// исключаем его из всех остальных активных комнат.
+		s.detachNickFromOtherWatchPartiesLocked(fileID, req.Nick, now)
 		st = ensureState()
 		st.Active = true
 		st.Host = req.Nick
@@ -510,6 +513,7 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		ensureMember(req.Progress)
 		st.Seq++
 	case "join":
+		s.detachNickFromOtherWatchPartiesLocked(fileID, req.Nick, now)
 		st = ensureState()
 		if !st.Active || len(st.Members) == 0 {
 			st.Active = true
@@ -536,25 +540,7 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		if st == nil {
 			return &wpState{Members: make(map[string]*wpMember)}, http.StatusOK, ""
 		}
-		if st.Members != nil {
-			delete(st.Members, req.Nick)
-		}
-		st.LastSeen = now
-		if len(st.Members) == 0 {
-			st.Active = false
-			st.Host = ""
-			st.Playing = false
-			st.Position = 0
-			st.UpdatedAt = now
-		} else if st.Host == req.Nick {
-			names := make([]string, 0, len(st.Members))
-			for nick := range st.Members {
-				names = append(names, nick)
-			}
-			sort.Strings(names)
-			st.Host = names[0]
-		}
-		st.Seq++
+		s.removeWatchPartyMemberLocked(fileID, st, req.Nick, now)
 	case "play":
 		st = ensureState()
 		st.Active = true
@@ -594,6 +580,49 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		return st, http.StatusBadRequest, "unknown action"
 	}
 	return st, http.StatusOK, ""
+}
+
+// removeWatchPartyMemberLocked удаляет участника из комнаты Watch Party:
+// при пустой комнате деактивирует и удаляет её, иначе при необходимости
+// передаёт роль хоста другому участнику.
+func (s *fileServer) removeWatchPartyMemberLocked(fileID string, st *wpState, nick string, now time.Time) {
+	if st == nil || st.Members == nil {
+		return
+	}
+	delete(st.Members, nick)
+	st.LastSeen = now
+	if len(st.Members) == 0 {
+		if cur, ok := s.watchParties[fileID]; ok && cur == st {
+			delete(s.watchParties, fileID)
+		}
+		st.Active = false
+		st.Host = ""
+		st.Playing = false
+		st.Position = 0
+		st.UpdatedAt = now
+	} else if st.Host == nick {
+		names := make([]string, 0, len(st.Members))
+		for name := range st.Members {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		st.Host = names[0]
+	}
+	st.Seq++
+}
+
+// detachNickFromOtherWatchPartiesLocked исключает пользователя из всех остальных
+// активных комнат Watch Party при создании/входе в новый совместный просмотр.
+func (s *fileServer) detachNickFromOtherWatchPartiesLocked(exceptFileID, nick string, now time.Time) {
+	for id, other := range s.watchParties {
+		if id == exceptFileID || other == nil || !other.Active || other.Members == nil {
+			continue
+		}
+		if _, ok := other.Members[nick]; !ok {
+			continue
+		}
+		s.removeWatchPartyMemberLocked(id, other, nick, now)
+	}
 }
 
 func watchPartySnapshotLocked(st *wpState) wpSnapshot {

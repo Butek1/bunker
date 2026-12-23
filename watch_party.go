@@ -456,11 +456,79 @@ func (a *App) findChatFileMessage(fileID string) (ChatMessage, bool) {
 	return ChatMessage{}, false
 }
 
+// primaryWatchPartyFileID возвращает файл текущего активного Watch Party,
+// который нужно оставить при очистке остальных сеансов после переподключения.
+func (a *App) primaryWatchPartyFileID() string {
+	a.wpMu.Lock()
+	defer a.wpMu.Unlock()
+	if a.wpPlayer != nil && a.wpPlayer.fileID != "" {
+		return a.wpPlayer.fileID
+	}
+	bestID := ""
+	var bestTime time.Time
+	for id, st := range a.wpSessions {
+		if id == "" || st == nil || !st.Active || !st.Joined {
+			continue
+		}
+		if bestID == "" || st.UpdatedAt.After(bestTime) {
+			bestID = id
+			bestTime = st.UpdatedAt
+		}
+	}
+	return bestID
+}
+
+// leaveOtherWatchParties автоматически завершает участие пользователя во всех
+// остальных сеансах Watch Party (кроме exceptFileID) и закрывает старый mpv,
+// чтобы одновременно активным был только один совместный просмотр.
+func (a *App) leaveOtherWatchParties(exceptFileID string) {
+	if a == nil {
+		return
+	}
+	selfNick := a.chatSelfNick()
+	var toLeave []string
+
+	a.wpMu.Lock()
+	for id, st := range a.wpSessions {
+		if id == "" || id == exceptFileID || st == nil {
+			continue
+		}
+		_, inMembers := st.Members[selfNick]
+		if st.SelfNick != "" && st.SelfNick != selfNick {
+			if _, ok := st.Members[st.SelfNick]; ok {
+				inMembers = true
+			}
+		}
+		if st.Joined || inMembers {
+			toLeave = append(toLeave, id)
+		}
+	}
+	a.wpMu.Unlock()
+
+	for _, id := range toLeave {
+		a.onWatchPartyLeave(ChatMessage{FileID: id})
+	}
+
+	// Если старый mpv был открыт для другого ролика без локального сеанса,
+	// закрываем его отдельно.
+	a.wpMu.Lock()
+	var oldPlayer *mpvPartyPlayer
+	if a.wpPlayer != nil && a.wpPlayer.fileID != "" && a.wpPlayer.fileID != exceptFileID {
+		oldPlayer = a.wpPlayer
+		a.wpPlayer = nil
+	}
+	a.wpMu.Unlock()
+	if oldPlayer != nil {
+		oldPlayer.Close()
+	}
+}
+
 // onWatchPartyCreate — кнопка «🍿 Создать общий просмотр» на карточке видео.
 func (a *App) onWatchPartyCreate(msg ChatMessage) {
 	if msg.FileID == "" || a.p2p == nil {
 		return
 	}
+	a.leaveOtherWatchParties(msg.FileID)
 	selfNick := a.chatSelfNick()
 	pct := a.localFileProgressPct(msg.FileID)
 
@@ -496,6 +564,7 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 	if msg.FileID == "" || a.p2p == nil {
 		return
 	}
+	a.leaveOtherWatchParties(msg.FileID)
 	selfNick := a.chatSelfNick()
 	pct := a.localFileProgressPct(msg.FileID)
 
@@ -895,6 +964,14 @@ func (a *App) pollWatchPartyTarget(t wpPollTarget) (WatchPartySnapshot, error) {
 				return zero, err
 			}
 			a.setWatchPartyNetErr(t.fileID, false)
+			// После авто-переподключения оставляем только этот Watch Party.
+			recoveredFileID := t.fileID
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.leaveOtherWatchParties(recoveredFileID)
+			})
 			return snap, nil
 		}
 		snap, err := a.p2p.FetchWatchParty(t.fileID)
@@ -1070,18 +1147,27 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 		return
 	}
 	nick := a.chatSelfNick()
+	sendNick := nick
+	var playerToClose *mpvPartyPlayer
 	a.wpMu.Lock()
 	if a.wpSessions != nil {
 		if st := a.wpSessions[msg.FileID]; st != nil {
+			leaveNick := nick
+			if strings.TrimSpace(st.SelfNick) != "" {
+				leaveNick = st.SelfNick
+				sendNick = leaveNick
+			}
 			if st.Members != nil {
+				delete(st.Members, leaveNick)
 				delete(st.Members, nick)
 			}
 			if len(st.Members) == 0 {
 				delete(a.wpSessions, msg.FileID)
+				st.Joined = false
 			} else {
 				st.Joined = false
 				st.Active = true
-				if st.Host == nick {
+				if st.Host == leaveNick || st.Host == nick {
 					for k := range st.Members {
 						st.Host = k
 						break
@@ -1090,15 +1176,19 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 			}
 		}
 	}
+	if a.wpPlayer != nil && a.wpPlayer.fileID == msg.FileID {
+		playerToClose = a.wpPlayer
+		a.wpPlayer = nil
+	}
 	a.wpMu.Unlock()
 
-	if a.wpPlayer != nil && a.wpPlayer.fileID == msg.FileID {
-		a.stopWatchPartyPlayer()
+	if playerToClose != nil {
+		playerToClose.Close()
 	}
-	if a.p2p != nil && msg.FileID != "" {
+	if a.p2p != nil {
 		p2p := a.p2p
 		go func() {
-			_, _ = p2p.PostWatchParty(msg.FileID, WatchPartyRequest{Nick: nick, Action: "leave"})
+			_, _ = p2p.PostWatchParty(msg.FileID, WatchPartyRequest{Nick: sendNick, Action: "leave"})
 		}()
 	}
 	a.refreshChatList(false)

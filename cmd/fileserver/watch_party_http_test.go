@@ -376,3 +376,67 @@ func TestWatchPartyHTTPLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchPartySingleParticipationOnServer(t *testing.T) {
+	api := newWatchPartyTestAPI(t)
+	ids := make([]string, 3)
+	for i := range ids {
+		path := fmt.Sprintf("/api/upload?name=movie%d.mp4&channel=7&sender=user1", i)
+		meta := api.upload(path, []byte(fmt.Sprintf("video-payload-%d", i)))
+		if meta.ID == "" {
+			t.Fatalf("не удалось загрузить видео %d", i)
+		}
+		ids[i] = meta.ID
+	}
+	wpA := "/api/wp/" + ids[0]
+	wpB := "/api/wp/" + ids[1]
+	wpC := "/api/wp/" + ids[2]
+
+	// user1 создаёт просмотр A, butek присоединяется.
+	api.snapshot(http.MethodPost, wpA, wpRequest{Nick: "user1", Action: "create", Progress: 100})
+	api.snapshot(http.MethodPost, wpA, wpRequest{Nick: "butek", Action: "join", Progress: 100})
+
+	// Создание второго просмотра B исключает user1 из A; хостом A становится butek.
+	snapB := api.snapshot(http.MethodPost, wpB, wpRequest{Nick: "user1", Action: "create", Progress: 100})
+	if !snapB.Active || snapB.Host != "user1" || len(snapB.Members) != 1 {
+		t.Fatalf("некорректный снимок B после create: %+v", snapB)
+	}
+	snapA := api.snapshot(http.MethodGet, wpA, nil)
+	if !snapA.Active {
+		t.Fatalf("просмотр A должен оставаться активным для butek: %+v", snapA)
+	}
+	if snapA.Host != "butek" {
+		t.Fatalf("хост A должен перейти к butek: %+v", snapA)
+	}
+	if len(snapA.Members) != 1 || snapA.Members["butek"] == nil || snapA.Members["user1"] != nil {
+		t.Fatalf("user1 должен быть исключён из A: %+v", snapA.Members)
+	}
+
+	// user3 создаёт C, user1 входит в C — исключается из B, пустой B удаляется.
+	api.snapshot(http.MethodPost, wpC, wpRequest{Nick: "user3", Action: "create", Progress: 100})
+	snapC := api.snapshot(http.MethodPost, wpC, wpRequest{Nick: "user1", Action: "join", Progress: 100})
+	if !snapC.Active || snapC.Host != "user3" {
+		t.Fatalf("некорректный снимок C после join: %+v", snapC)
+	}
+	if snapC.Members["user1"] == nil || snapC.Members["user3"] == nil || len(snapC.Members) != 2 {
+		t.Fatalf("в C должны быть user3 и user1: %+v", snapC.Members)
+	}
+	snapBAfter := api.snapshot(http.MethodGet, wpB, nil)
+	if snapBAfter.Active || len(snapBAfter.Members) != 0 {
+		t.Fatalf("просмотр B должен быть удалён после выхода последнего участника: %+v", snapBAfter)
+	}
+
+	// Вход butek в C исключает его из A; A становится пустым и деактивируется.
+	api.snapshot(http.MethodPost, wpC, wpRequest{Nick: "butek", Action: "join", Progress: 100})
+	snapAAfter := api.snapshot(http.MethodGet, wpA, nil)
+	if snapAAfter.Active || len(snapAAfter.Members) != 0 {
+		t.Fatalf("просмотр A должен быть удалён после исключения butek: %+v", snapAAfter)
+	}
+	snapCFinal := api.snapshot(http.MethodGet, wpC, nil)
+	if !snapCFinal.Active || snapCFinal.Host != "user3" || len(snapCFinal.Members) != 3 {
+		t.Fatalf("некорректный финальный снимок C: %+v", snapCFinal)
+	}
+	if snapCFinal.Members["user1"] == nil || snapCFinal.Members["butek"] == nil || snapCFinal.Members["user3"] == nil {
+		t.Fatalf("в C должны быть все три участника: %+v", snapCFinal.Members)
+	}
+}

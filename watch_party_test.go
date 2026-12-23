@@ -143,3 +143,71 @@ func TestPipePollReaderReadsLinesWithoutPendingRead(t *testing.T) {
 		t.Fatal("таймаут чтения второй строки")
 	}
 }
+
+func TestLeaveOtherWatchParties(t *testing.T) {
+	a := &App{
+		cfg: &Config{Nickname: "user1"},
+		wpSessions: map[string]*watchPartyState{
+			"keep": {
+				Active: true, Joined: true, Host: "user1", SelfNick: "user1",
+				Members: map[string]WatchPartyMember{"user1": {Nick: "user1"}},
+			},
+			"only": {
+				Active: true, Joined: true, Host: "user1", SelfNick: "user1",
+				Members: map[string]WatchPartyMember{"user1": {Nick: "user1"}},
+			},
+			"shared": {
+				Active: true, Joined: true, Host: "user1", SelfNick: "user1",
+				Members: map[string]WatchPartyMember{
+					"user1": {Nick: "user1"},
+					"butek": {Nick: "butek"},
+				},
+			},
+			"memberOnly": {
+				Active: true, Joined: false, SelfNick: "user1",
+				Members: map[string]WatchPartyMember{"user1": {Nick: "user1"}},
+			},
+			"other": {
+				Active: true, Joined: false, Host: "butek",
+				Members: map[string]WatchPartyMember{"butek": {Nick: "butek"}},
+			},
+		},
+	}
+	oldPlayer := &MPVController{fileID: "only"}
+	a.wpPlayer = oldPlayer
+
+	a.leaveOtherWatchParties("keep")
+
+	if _, ok := a.wpSessions["only"]; ok {
+		t.Fatal("сеанс only должен быть удалён")
+	}
+	if _, ok := a.wpSessions["memberOnly"]; ok {
+		t.Fatal("сеанс memberOnly должен быть удалён")
+	}
+	shared := a.wpSessions["shared"]
+	if shared == nil {
+		t.Fatal("сеанс shared должен остаться активным для butek")
+	}
+	if shared.Joined || shared.Host != "butek" || len(shared.Members) != 1 {
+		t.Fatalf("некорректное состояние shared после выхода user1: %+v", shared)
+	}
+	if _, exists := shared.Members["user1"]; exists {
+		t.Fatalf("user1 не должен оставаться в shared: %+v", shared.Members)
+	}
+	if shared.Members["butek"].Nick != "butek" {
+		t.Fatalf("butek должен остаться в shared: %+v", shared.Members)
+	}
+	keep := a.wpSessions["keep"]
+	if keep == nil || !keep.Joined || keep.Members["user1"].Nick != "user1" {
+		t.Fatalf("сеанс keep должен остаться без изменений: %+v", keep)
+	}
+	if other := a.wpSessions["other"]; other == nil || len(other.Members) != 1 {
+		t.Fatalf("чужой сеанс other не должен затрагиваться: %+v", other)
+	}
+	if !oldPlayer.isClosed() {
+		t.Fatal("старый mpv должен быть закрыт")
+	}
+	if a.wpPlayer != nil {
+		t.Fatal("ссылка на старый mpv должна быть очищена")
+	}
+}

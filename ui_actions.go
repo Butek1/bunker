@@ -135,6 +135,9 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		a.cancelAutoReconnect()
 		a.connectBackground = false
 		a.connected = true
+		// После подключения/авто-переподключения оставляем активным не более
+		// одного Watch Party, чтобы в интерфейсе светилась одна кнопка 🍿.
+		a.leaveOtherWatchParties(a.primaryWatchPartyFileID())
 		// Сразу после подключения отправляем актуальный пользовательский статус
 		// и восстанавливаем/сбрасываем флаг стрима [STREAM] в комментарии профиля.
 		status := a.cfg.UserStatus
