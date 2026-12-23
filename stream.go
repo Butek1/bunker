@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -13,9 +16,18 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
-const createNoWindow = 0x08000000 // CREATE_NO_WINDOW: без консоли, но SDL-окно ffplay видно
+const (
+	createNoWindow = 0x08000000 // CREATE_NO_WINDOW: без консоли, но SDL-окно ffplay видно
+
+	streamMPVPollInterval = 300 * time.Millisecond
+	streamMPVCacheHigh    = 0.8
+	streamMPVCacheLow     = 0.25
+	streamMPVSpeedFast    = 1.35
+	streamMPVSpeedNormal  = 1.0
+)
 
 // streamEncoders — список поддерживаемых кодировщиков для UI и настроек.
 var streamEncoders = []string{
@@ -162,6 +174,29 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	return args, target, nil
 }
 
+// buildMPVArgs собирает аргументы mpv для низколатентного просмотра стрима.
+func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe string) ([]string, string) {
+	targetNick = strings.TrimSpace(targetNick)
+	target := screenStreamURL(mediaIP, targetNick, mediaAuth)
+	args := []string{
+		"--profile=low-latency",
+		"--rtsp-transport=tcp",
+		"--force-window=yes",
+		"--no-keep-open",
+		"--osc=yes",
+		"--cache=yes",
+		"--demuxer-max-bytes=2MiB",
+		"--demuxer-readahead-secs=0.5",
+		"--video-sync=audio",
+		"--title=Экран: " + targetNick,
+	}
+	if strings.TrimSpace(ipcPipe) != "" {
+		args = append(args, "--input-ipc-server="+ipcPipe)
+	}
+	args = append(args, target)
+	return args, target
+}
+
 // buildFFplayArgs собирает аргументы ffplay для просмотра чужого стрима.
 func buildFFplayArgs(targetNick, mediaIP, mediaAuth string) ([]string, string) {
 	targetNick = strings.TrimSpace(targetNick)
@@ -172,17 +207,223 @@ func buildFFplayArgs(targetNick, mediaIP, mediaAuth string) ([]string, string) {
 		"-loglevel", "quiet",
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
-		"-framedrop",
 		"-probesize", "32768",
 		"-analyzeduration", "0",
+		"-max_delay", "500000",
+		"-framedrop",
 		// RTSP-демультиплексор ffplay понимает -timeout (мкс), а не -rw_timeout:
 		// последний приводит к ошибке «Option rw_timeout not found» и мгновенному выходу.
-		"-timeout", "3000000",
+		"-timeout", "4000000",
 		"-rtsp_transport", "tcp",
 		"-window_title", "Экран: " + targetNick,
 		target,
 	}
 	return args, target
+}
+
+// streamMPVIPCPipe строит уникальный путь Named Pipe для IPC-контроллера mpv.
+func streamMPVIPCPipe(targetNick string) string {
+	safe := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(targetNick))
+	if safe == "" {
+		safe = "user"
+	}
+	if len(safe) > 24 {
+		safe = safe[:24]
+	}
+	return fmt.Sprintf(`\\.\pipe\minidiscord_stream_%s_%d`, safe, time.Now().UnixNano()%1000000)
+}
+
+// streamMPVController — лёгкий IPC-контроллер mpv для авто-догона прямого эфира.
+type streamMPVController struct {
+	pipePath string
+
+	mu     sync.Mutex
+	sendMu sync.Mutex
+	pipe   *os.File
+	closed bool
+	speed  float64
+}
+
+func newStreamMPVController(pipePath string) *streamMPVController {
+	c := &streamMPVController{pipePath: pipePath, speed: streamMPVSpeedNormal}
+	go c.run()
+	return c
+}
+
+func (c *streamMPVController) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func (c *streamMPVController) sendRaw(jsonLine string) bool {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.mu.Lock()
+	f := c.pipe
+	closed := c.closed
+	c.mu.Unlock()
+	if f == nil || closed {
+		return false
+	}
+	_, err := f.Write([]byte(jsonLine + "\n"))
+	return err == nil
+}
+
+func (c *streamMPVController) run() {
+	var f *os.File
+	for i := 0; i < 40; i++ {
+		if c.isClosed() {
+			return
+		}
+		if waitNamedPipe(c.pipePath, 150) {
+			var err error
+			f, err = os.OpenFile(c.pipePath, os.O_RDWR, 0)
+			if err == nil {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if f == nil {
+		return
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = f.Close()
+		return
+	}
+	c.pipe = f
+	c.mu.Unlock()
+	defer c.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go c.pollLoop(done)
+
+	scanner := bufio.NewScanner(&streamMPVPipeReader{f: f, c: c})
+	scanner.Buffer(make([]byte, 16*1024), 64*1024)
+	for scanner.Scan() {
+		if c.isClosed() {
+			return
+		}
+		var resp struct {
+			RequestID int             `json:"request_id"`
+			Error     string          `json:"error"`
+			Data      json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &resp) != nil {
+			continue
+		}
+		if resp.RequestID != 1 || resp.Error != "success" {
+			continue
+		}
+		data := strings.TrimSpace(string(resp.Data))
+		if data == "" || data == "null" {
+			continue
+		}
+		var cache float64
+		if json.Unmarshal(resp.Data, &cache) != nil {
+			continue
+		}
+		c.applyCacheDuration(cache)
+	}
+}
+
+// pollLoop раз в 300 мс запрашивает у mpv demuxer-cache-duration.
+func (c *streamMPVController) pollLoop(done <-chan struct{}) {
+	ticker := time.NewTicker(streamMPVPollInterval)
+	defer ticker.Stop()
+	for {
+		c.sendRaw(`{"command":["get_property","demuxer-cache-duration"],"request_id":1}`)
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// applyCacheDuration ускоряет воспроизведение при накоплении кэша и
+// возвращает нормальную скорость после догона прямого эфира.
+func (c *streamMPVController) applyCacheDuration(cache float64) {
+	c.mu.Lock()
+	target := c.speed
+	if cache > streamMPVCacheHigh {
+		target = streamMPVSpeedFast
+	} else if cache < streamMPVCacheLow {
+		target = streamMPVSpeedNormal
+	}
+	changed := target != c.speed
+	if changed {
+		c.speed = target
+	}
+	c.mu.Unlock()
+	if changed {
+		c.sendRaw(fmt.Sprintf(`{"command":["set_property","speed",%g]}`, target))
+	}
+}
+
+// Close закрывает IPC-канал и останавливает фоновые циклы контроллера.
+func (c *streamMPVController) Close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	f := c.pipe
+	c.pipe = nil
+	c.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+// streamMPVPipeReader читает Named Pipe без блокирующего ReadFile, чтобы
+// запись команд из pollLoop не конфликтовала с ожиданием ответа.
+type streamMPVPipeReader struct {
+	f *os.File
+	c *streamMPVController
+}
+
+func (r *streamMPVPipeReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if r.c.isClosed() {
+			return 0, io.EOF
+		}
+		var avail uint32
+		ok, _, callErr := procPeekNamedPipe.Call(
+			r.f.Fd(), 0, 0, 0, uintptr(unsafe.Pointer(&avail)), 0,
+		)
+		if ok == 0 {
+			if r.c.isClosed() {
+				return 0, io.EOF
+			}
+			if callErr != nil {
+				return 0, callErr
+			}
+			return 0, io.EOF
+		}
+		if avail > 0 {
+			n := len(p)
+			if uint64(avail) < uint64(n) {
+				n = int(avail)
+			}
+			return r.f.Read(p[:n])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // limitedBuffer — потокобезопасный буфер, хранящий только последние max байт.
@@ -212,15 +453,16 @@ func (b *limitedBuffer) String() string {
 	return string(b.buf)
 }
 
-// runningProc описывает один запущенный процесс ffmpeg/ffplay.
+// runningProc описывает один запущенный процесс ffmpeg/mpv/ffplay.
 type runningProc struct {
 	cmd         *exec.Cmd
 	done        chan struct{}
 	intentional atomic.Bool
 	stderr      *limitedBuffer
+	ipc         *streamMPVController
 }
 
-// Streamer управляет ffmpeg (трансляция своего экрана) и ffplay (просмотр чужих стримов).
+// Streamer управляет ffmpeg (трансляция своего экрана) и плеером просмотра чужих стримов.
 type Streamer struct {
 	mu      sync.Mutex
 	stream  *runningProc
@@ -228,7 +470,7 @@ type Streamer struct {
 
 	// OnStreamExit вызывается, если ffmpeg завершился НЕ по нашей команде останова.
 	OnStreamExit func(err error, logTail string)
-	// OnViewerExit вызывается, когда окно ffplay закрылось (err != nil при ошибке запуска/потока).
+	// OnViewerExit вызывается, когда окно просмотра закрылось (err != nil при ошибке запуска/потока).
 	OnViewerExit func(target string, err error, logTail string)
 }
 
@@ -314,16 +556,13 @@ func (s *Streamer) StopStream() {
 	<-p.done
 }
 
-// WatchStream открывает окно ffplay для просмотра стрима пользователя targetNick.
-func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth string) error {
+// WatchStream открывает окно выбранного плеера для просмотра стрима пользователя targetNick.
+func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player string) error {
 	targetNick = strings.TrimSpace(targetNick)
 	if targetNick == "" {
 		return errors.New("не указан пользователь для просмотра")
 	}
-	ffplayPath, err := getBinaryPath("ffplay.exe")
-	if err != nil {
-		return err
-	}
+	player = normalizeStreamPlayer(player)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -333,19 +572,45 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth string) error {
 		return nil
 	}
 
-	args, _ := buildFFplayArgs(targetNick, mediaIP, mediaAuth)
-	cmd := exec.Command(ffplayPath, args...)
-	// Не используем HideWindow (SW_HIDE скрывает и SDL-окно), но подавляем
-	// консольное окно ffplay через CREATE_NO_WINDOW.
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	var (
+		binaryPath string
+		args       []string
+		ipcPipe    string
+		err        error
+	)
+	if player == StreamPlayerFFplay {
+		binaryPath, err = getBinaryPath("ffplay.exe")
+		if err != nil {
+			return err
+		}
+		args, _ = buildFFplayArgs(targetNick, mediaIP, mediaAuth)
+	} else {
+		binaryPath, err = getBinaryPath("mpv.exe")
+		if err != nil {
+			return err
+		}
+		ipcPipe = streamMPVIPCPipe(targetNick)
+		args, _ = buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe)
+	}
+
+	cmd := exec.Command(binaryPath, args...)
+	if player == StreamPlayerFFplay {
+		// Не используем HideWindow (SW_HIDE скрывает и SDL-окно), но подавляем
+		// консольное окно ffplay через CREATE_NO_WINDOW.
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	}
+	// Для mpv.exe (GUI-приложение) SysProcAttr не задаём, чтобы окно гарантированно появилось.
 	stderr := &limitedBuffer{max: 4096}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("не удалось запустить ffplay: %w", err)
+		return fmt.Errorf("не удалось запустить %s: %w", player, err)
 	}
 
 	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr}
+	if ipcPipe != "" {
+		p.ipc = newStreamMPVController(ipcPipe)
+	}
 	if s.viewers == nil {
 		s.viewers = make(map[string]*runningProc)
 	}
@@ -353,6 +618,9 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth string) error {
 
 	go func() {
 		waitErr := cmd.Wait()
+		if p.ipc != nil {
+			p.ipc.Close()
+		}
 		close(p.done)
 
 		s.mu.Lock()
@@ -396,6 +664,9 @@ func (s *Streamer) StopViewer(targetNick string) {
 		return
 	}
 	p.intentional.Store(true)
+	if p.ipc != nil {
+		p.ipc.Close()
+	}
 	if p.cmd.Process != nil {
 		_ = p.cmd.Process.Kill()
 	}
@@ -430,6 +701,9 @@ func (s *Streamer) StopAllViewers() {
 
 	for _, p := range viewers {
 		p.intentional.Store(true)
+		if p.ipc != nil {
+			p.ipc.Close()
+		}
 		if p.cmd.Process != nil {
 			_ = p.cmd.Process.Kill()
 		}

@@ -477,6 +477,25 @@ func (a *App) showAudioError(err error) {
 
 // ---------- Раздел «Стрим экрана» ----------
 
+const (
+	streamPlayerMPVLabel    = "mpv (низкая задержка + авто-догон)"
+	streamPlayerFFplayLabel = "ffplay (минимальный буфер)"
+)
+
+func streamPlayerLabel(player string) string {
+	if normalizeStreamPlayer(player) == StreamPlayerFFplay {
+		return streamPlayerFFplayLabel
+	}
+	return streamPlayerMPVLabel
+}
+
+func streamPlayerFromLabel(label string) string {
+	if label == streamPlayerFFplayLabel {
+		return StreamPlayerFFplay
+	}
+	return StreamPlayerMPV
+}
+
 func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 	enc := a.cfg.StreamEncoder
 	if !isSupportedEncoder(enc) {
@@ -484,6 +503,17 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 	}
 	a.streamEncSelect = widget.NewSelect(streamEncoders, nil)
 	a.streamEncSelect.SetSelected(enc)
+
+	a.streamPlayerSelect = widget.NewSelect(
+		[]string{streamPlayerMPVLabel, streamPlayerFFplayLabel}, nil)
+	a.streamPlayerSelect.SetSelected(streamPlayerLabel(a.cfg.StreamPlayer))
+	a.streamPlayerSelect.OnChanged = func(label string) {
+		if a.updatingUI || label == "" {
+			return
+		}
+		a.cfg.StreamPlayer = streamPlayerFromLabel(label)
+		a.saveConfig()
+	}
 
 	fps := clampInt(a.cfg.StreamFPS, 5, 60)
 	a.streamFPSSlider = widget.NewSlider(5, 60)
@@ -535,9 +565,11 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 
 	content := container.NewVBox(
 		sectionTitle("Стрим экрана"),
-		mutedLabel("Кодировщик, частота кадров и битрейт трансляции."),
+		mutedLabel("Кодировщик, частота кадров, битрейт трансляции и плеер просмотра."),
 		widget.NewLabel("Кодировщик"),
 		a.streamEncSelect,
+		widget.NewLabel("Плеер просмотра стрима"),
+		a.streamPlayerSelect,
 		a.streamFPSLabel,
 		a.streamFPSSlider,
 		a.streamBitLabel,

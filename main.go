@@ -124,36 +124,37 @@ type App struct {
 	createRoomBtn     *widget.Button
 
 	// Единое окно «Настройки».
-	settingsWin     fyne.Window
-	settingsOpen    bool
-	settingsDone    chan struct{}
-	settingsSection string
-	settingsRight   *fyne.Container
-	settingsScroll  *container.Scroll
-	settingsPages   map[string]fyne.CanvasObject
-	settingsNavBtns map[string]*widget.Button
-	micSelect       *widget.Select
-	micRefreshBtn   *widget.Button
-	modeSelect      *widget.Select
-	listenCheck     *widget.Check
-	vuMeter         *VUMeter
-	silenceSlider   *widget.Slider
-	speechSlider    *widget.Slider
-	holdSlider      *widget.Slider
-	silenceLabel    *widget.Label
-	speechLabel     *widget.Label
-	holdLabel       *widget.Label
-	outSelect       *widget.Select
-	outRefreshBtn   *widget.Button
-	masterSlider    *widget.Slider
-	masterLabel     *widget.Label
-	bufferSlider    *widget.Slider
-	bufferLabel     *widget.Label
-	streamEncSelect *widget.Select
-	streamFPSSlider *widget.Slider
-	streamBitSlider *widget.Slider
-	streamFPSLabel  *widget.Label
-	streamBitLabel  *widget.Label
+	settingsWin        fyne.Window
+	settingsOpen       bool
+	settingsDone       chan struct{}
+	settingsSection    string
+	settingsRight      *fyne.Container
+	settingsScroll     *container.Scroll
+	settingsPages      map[string]fyne.CanvasObject
+	settingsNavBtns    map[string]*widget.Button
+	micSelect          *widget.Select
+	micRefreshBtn      *widget.Button
+	modeSelect         *widget.Select
+	listenCheck        *widget.Check
+	vuMeter            *VUMeter
+	silenceSlider      *widget.Slider
+	speechSlider       *widget.Slider
+	holdSlider         *widget.Slider
+	silenceLabel       *widget.Label
+	speechLabel        *widget.Label
+	holdLabel          *widget.Label
+	outSelect          *widget.Select
+	outRefreshBtn      *widget.Button
+	masterSlider       *widget.Slider
+	masterLabel        *widget.Label
+	bufferSlider       *widget.Slider
+	bufferLabel        *widget.Label
+	streamEncSelect    *widget.Select
+	streamPlayerSelect *widget.Select
+	streamFPSSlider    *widget.Slider
+	streamBitSlider    *widget.Slider
+	streamFPSLabel     *widget.Label
+	streamBitLabel     *widget.Label
 
 	// Состояние.
 	connected     bool

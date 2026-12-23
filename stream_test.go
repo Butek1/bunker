@@ -14,14 +14,62 @@ func TestBuildFFplayArgs(t *testing.T) {
 		{"-rtsp_transport", "tcp"},
 		{"-probesize", "32768"},
 		{"-analyzeduration", "0"},
-		{"-timeout", "3000000"},
+		{"-max_delay", "500000"},
+		{"-timeout", "4000000"},
 	} {
 		if !containsArgPair(args, want[0], want[1]) {
 			t.Fatalf("в аргументах ffplay нет %v: %v", want, args)
 		}
 	}
+	if !slices.Contains(args, "-framedrop") {
+		t.Fatalf("в аргументах ffplay нет -framedrop: %v", args)
+	}
 	if slices.Contains(args, "-rw_timeout") {
 		t.Fatalf("ffplay не поддерживает -rw_timeout для RTSP: %v", args)
+	}
+}
+
+func TestBuildMPVArgs(t *testing.T) {
+	pipe := `\\.\pipe\minidiscord_stream_test_1`
+	args, target := buildMPVArgs("user1", "127.0.0.1", "user:pass", pipe)
+	if target != "rtsp://user:pass@127.0.0.1:8554/user1_screen" {
+		t.Fatalf("некорректный RTSP-адрес: %s", target)
+	}
+	for _, want := range []string{
+		"--profile=low-latency",
+		"--rtsp-transport=tcp",
+		"--force-window=yes",
+		"--no-keep-open",
+		"--osc=yes",
+		"--cache=yes",
+		"--demuxer-max-bytes=2MiB",
+		"--demuxer-readahead-secs=0.5",
+		"--video-sync=audio",
+		"--title=Экран: user1",
+		"--input-ipc-server=" + pipe,
+	} {
+		if !slices.Contains(args, want) {
+			t.Fatalf("в аргументах mpv нет %q: %v", want, args)
+		}
+	}
+	if args[len(args)-1] != target {
+		t.Fatalf("RTSP-адрес должен быть последним аргументом mpv: %v", args)
+	}
+}
+
+func TestStreamMPVAutoCatchUp(t *testing.T) {
+	c := &streamMPVController{speed: streamMPVSpeedNormal}
+	c.applyCacheDuration(1.2)
+	if c.speed != streamMPVSpeedFast {
+		t.Fatalf("при большом кэше ожидалась скорость %v, получено %v", streamMPVSpeedFast, c.speed)
+	}
+	c.applyCacheDuration(0.5)
+	if c.speed != streamMPVSpeedFast {
+		t.Fatalf("в гистерезисе скорость должна оставаться %v, получено %v", streamMPVSpeedFast, c.speed)
+	}
+	c.applyCacheDuration(0.1)
+	if c.speed != streamMPVSpeedNormal {
+		t.Fatalf("после догона ожидалась скорость %v, получено %v", streamMPVSpeedNormal, c.speed)
 	}
 }
 

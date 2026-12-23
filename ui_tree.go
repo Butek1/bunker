@@ -564,7 +564,8 @@ func (a *App) setUserMuted(nick string, session uint32, muted bool) {
 
 func (a *App) watchStream(nick string) {
 	ip := a.currentMediaIP()
-	if err := a.streamer.WatchStream(nick, ip, a.currentMediaAuth()); err != nil {
+	player := normalizeStreamPlayer(a.cfg.StreamPlayer)
+	if err := a.streamer.WatchStream(nick, ip, a.currentMediaAuth(), player); err != nil {
 		dialog.ShowError(err, a.win)
 	}
 }

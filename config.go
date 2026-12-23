@@ -30,6 +30,7 @@ type Config struct {
 	StreamFPS     int    `json:"StreamFPS"`
 	StreamBitrate int    `json:"StreamBitrate"`
 	StreamEncoder string `json:"StreamEncoder"`
+	StreamPlayer  string `json:"StreamPlayer"` // "mpv" или "ffplay"
 
 	// Серверы (панель серверов слева) и активный сервер.
 	Servers        []ServerEntry `json:"Servers"`
@@ -77,6 +78,7 @@ func DefaultConfig() *Config {
 		StreamFPS:     30,
 		StreamBitrate: 4500,
 		StreamEncoder: "x264",
+		StreamPlayer:  StreamPlayerMPV,
 
 		SelectedOutputDevice: "",
 		MasterOutputVolume:   100,
@@ -109,6 +111,22 @@ const (
 	UserStatusAFK    = "afk"
 	UserStatusDND    = "dnd"
 )
+
+// Плееры для просмотра трансляций экрана.
+const (
+	StreamPlayerMPV    = "mpv"
+	StreamPlayerFFplay = "ffplay"
+)
+
+// normalizeStreamPlayer приводит значение к "mpv" или "ffplay" (по умолчанию "mpv").
+func normalizeStreamPlayer(player string) string {
+	switch strings.ToLower(strings.TrimSpace(player)) {
+	case StreamPlayerFFplay:
+		return StreamPlayerFFplay
+	default:
+		return StreamPlayerMPV
+	}
+}
 
 // normalizeUserStatus приводит значение статуса к одному из допустимых:
 // "online", "afk", "dnd". Неизвестные значения становятся "online".
@@ -183,6 +201,7 @@ func normalizeConfig(c *Config) {
 	if !isSupportedEncoder(c.StreamEncoder) {
 		c.StreamEncoder = def.StreamEncoder
 	}
+	c.StreamPlayer = normalizeStreamPlayer(c.StreamPlayer)
 
 	// Серверы: при первом запуске (или миграции старого config.json)
 	// создаём запись из текущих MumbleAddr/MediaMTXIP.
