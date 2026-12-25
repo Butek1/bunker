@@ -18,13 +18,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"flag"
 	"fmt"
 	"hash"
@@ -161,15 +159,16 @@ type registerResponse struct {
 
 // serverConfig — настройки fileserver.json.
 type serverConfig struct {
-	Token        string                   `json:"token"`
-	MaxStorageMB int64                    `json:"max_storage_mb"`
-	PublicIP     string                   `json:"public_ip"`
-	MumblePort   int                      `json:"mumble_port"`
-	MTXPort      int                      `json:"mtx_port"`
-	FilePort     int                      `json:"file_port"`
-	MumblePass   string                   `json:"mumble_pass"`
-	Users        map[string]*serverUser   `json:"users"`
-	Invites      map[string]*serverInvite `json:"invites"`
+	Token            string                   `json:"token"`
+	MaxStorageMB     int64                    `json:"max_storage_mb"`
+	PublicIP         string                   `json:"public_ip"`
+	MumblePort       int                      `json:"mumble_port"`
+	MTXPort          int                      `json:"mtx_port"`
+	FilePort         int                      `json:"file_port"`
+	MumblePass       string                   `json:"mumble_pass"`
+	AutoStartServers bool                     `json:"auto_start_servers"`
+	Users            map[string]*serverUser   `json:"users"`
+	Invites          map[string]*serverInvite `json:"invites"`
 }
 
 // fileServer хранит метаданные и сидов в памяти, а файлы — на диске.
@@ -181,15 +180,32 @@ type fileServer struct {
 	configPath   string
 	maxStorageMB int64
 
-	cfgMu      sync.Mutex
-	saveMu     sync.Mutex
-	publicIP   string
-	mumblePort int
-	mtxPort    int
-	filePort   int
-	mumblePass string
-	users      map[string]*serverUser
-	invites    map[string]*serverInvite
+	cfgMu            sync.Mutex
+	saveMu           sync.Mutex
+	publicIP         string
+	mumblePort       int
+	mtxPort          int
+	filePort         int
+	mumblePass       string
+	autoStartServers bool
+	users            map[string]*serverUser
+	invites          map[string]*serverInvite
+
+	// Управление собственным HTTPS-слушателем и дочерними процессами.
+	externalHTTP     bool // true в тестах с httptest.NewServer: не поднимать свой слушатель
+	certPath         string
+	keyPath          string
+	httpRestartMu    sync.Mutex
+	httpMu           sync.Mutex
+	httpServer       *http.Server
+	httpListener     net.Listener
+	httpDone         chan struct{}
+	httpRunning      bool
+	httpPort         int
+	supOnce          sync.Once
+	sup              *processSupervisor
+	procLauncher     processLauncher
+	procRestartDelay time.Duration
 
 	mu    sync.Mutex
 	files map[string]*FileMeta
@@ -210,15 +226,19 @@ func main() {
 	tokenFlag := flag.String("token", "", "токен X-Auth-Token (иначе fileserver.json или случайный)")
 	ttl := flag.Duration("ttl", 48*time.Hour, "срок хранения файлов")
 	maxStorageFlag := flag.Int64("max-storage-mb", 0, "лимит хранилища в МБ (0 — без лимита; иначе из fileserver.json)")
+	autostartFlag := flag.Bool("autostart", true, "автозапуск mumble-server и mediamtx")
 	flag.Parse()
 	maxStorageSet := false
 	addrSet := false
+	autostartSet := false
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "max-storage-mb":
 			maxStorageSet = true
 		case "addr":
 			addrSet = true
+		case "autostart":
+			autostartSet = true
 		}
 	})
 	if maxStorageSet && *maxStorageFlag < 0 {
@@ -268,6 +288,9 @@ func main() {
 	if maxStorageMB < 0 {
 		maxStorageMB = 0
 	}
+	if autostartSet {
+		srvCfg.AutoStartServers = *autostartFlag
+	}
 	srvCfg.Token = token
 	srvCfg.MaxStorageMB = maxStorageMB
 	if err := saveServerConfig(cfgPath, srvCfg); err != nil {
@@ -280,52 +303,52 @@ func main() {
 	}
 
 	s := &fileServer{
-		token:        token,
-		uploadsDir:   uploadsDir,
-		baseDir:      base,
-		ttl:          *ttl,
-		configPath:   cfgPath,
-		maxStorageMB: maxStorageMB,
-		publicIP:     srvCfg.PublicIP,
-		mumblePort:   srvCfg.MumblePort,
-		mtxPort:      srvCfg.MTXPort,
-		filePort:     srvCfg.FilePort,
-		mumblePass:   srvCfg.MumblePass,
-		users:        srvCfg.Users,
-		invites:      srvCfg.Invites,
-		files:        make(map[string]*FileMeta),
-		seeds:        make(map[string]map[string]time.Time),
-		seedOwners:   make(map[string]map[string]string),
-		watchParties: make(map[string]*wpState),
+		token:            token,
+		uploadsDir:       uploadsDir,
+		baseDir:          base,
+		ttl:              *ttl,
+		configPath:       cfgPath,
+		maxStorageMB:     maxStorageMB,
+		publicIP:         srvCfg.PublicIP,
+		mumblePort:       srvCfg.MumblePort,
+		mtxPort:          srvCfg.MTXPort,
+		filePort:         srvCfg.FilePort,
+		mumblePass:       srvCfg.MumblePass,
+		autoStartServers: srvCfg.AutoStartServers,
+		certPath:         certPath,
+		keyPath:          keyPath,
+		users:            srvCfg.Users,
+		invites:          srvCfg.Invites,
+		files:            make(map[string]*FileMeta),
+		seeds:            make(map[string]map[string]time.Time),
+		seedOwners:       make(map[string]map[string]string),
+		watchParties:     make(map[string]*wpState),
 	}
 	s.loadMeta()
 	s.enforceStorageLimit()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if err := s.restartHTTPServer(*addr); err != nil {
+		log.Fatalf("не удалось запустить HTTPS-сервер: %v", err)
+	}
+	if srvCfg.AutoStartServers {
+		for _, err := range s.supervisor().StartAll() {
+			log.Printf("supervisor: %v", err)
+		}
+	} else {
+		log.Printf("автозапуск Mumble/MediaMTX отключён (auto_start_servers=false)")
+	}
+	if strings.TrimSpace(srvCfg.PublicIP) == "" && strings.TrimSpace(srvCfg.MumblePass) == "" {
+		log.Printf("Совет: введите setup для пошаговой настройки сервера")
+	}
+
 	go s.runConsole(ctx)
 	go s.cleanupLoop(ctx)
 
-	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           s,
-		ReadHeaderTimeout: 10 * time.Second,
-		TLSConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
-	}
-
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	}()
-
-	log.Printf("fileserver слушает https://%s (каталог %s)", *addr, base)
-	if err := srv.ListenAndServeTLS(certPath, keyPath); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("сервер остановлен: %v", err)
-	}
+	<-ctx.Done()
+	s.stopAllServices()
 	log.Printf("fileserver остановлен")
 }
 
@@ -503,6 +526,9 @@ func (s *fileServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.syncMediaMTXUsers(usersSnap); err != nil {
 		log.Printf("register: не удалось обновить mediamtx.yml: %v", err)
+	}
+	if err := s.reloadService("mediamtx"); err != nil {
+		log.Printf("register: не удалось перезапустить MediaMTX: %v", err)
 	}
 	log.Printf("register: зарегистрирован %s", req.Nick)
 	writeJSON(w, http.StatusOK, resp)
@@ -1304,15 +1330,18 @@ func (s *fileServer) clearStorage() int {
 // ---------- Консольное управление ----------
 
 func (s *fileServer) runConsole(ctx context.Context) {
+	s.runConsoleIO(ctx, os.Stdin, os.Stdout)
+}
+
+// runConsoleIO — консольный цикл с подменяемыми потоками ввода/вывода.
+func (s *fileServer) runConsoleIO(ctx context.Context, in io.Reader, out io.Writer) {
 	lines := make(chan string)
 	go func() {
 		defer close(lines)
-		scanner := bufio.NewScanner(os.Stdin)
+		scanner := bufio.NewScanner(in)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
+			line := scanner.Text()
 			select {
 			case lines <- line:
 			case <-ctx.Done():
@@ -1321,26 +1350,92 @@ func (s *fileServer) runConsole(ctx context.Context) {
 		}
 	}()
 
+	reader := &consoleLineReader{ctx: ctx, lines: lines}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case line, ok := <-lines:
+		case raw, ok := <-lines:
 			if !ok {
 				return
 			}
-			s.executeConsoleCommand(line, os.Stdout)
+			line := strings.TrimSpace(raw)
+			if line == "" {
+				continue
+			}
+			s.executeConsoleCommandWithInput(line, out, reader)
 		}
 	}
 }
 
+// consoleLineReader превращает поток строк сканера консоли в io.Reader для мастера setup.
+type consoleLineReader struct {
+	ctx     context.Context
+	lines   <-chan string
+	pending []byte
+}
+
+func (r *consoleLineReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(r.pending) > 0 {
+		n := copy(p, r.pending)
+		r.pending = r.pending[n:]
+		return n, nil
+	}
+	select {
+	case <-r.ctx.Done():
+		return 0, io.EOF
+	case line, ok := <-r.lines:
+		if !ok {
+			return 0, io.EOF
+		}
+		r.pending = []byte(line + "\n")
+		n := copy(p, r.pending)
+		r.pending = r.pending[n:]
+		return n, nil
+	}
+}
+
 func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
+	s.executeConsoleCommandWithInput(line, out, nil)
+}
+
+func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, in io.Reader) {
 	fields := strings.Fields(strings.TrimSpace(line))
 	if len(fields) == 0 {
 		return
 	}
 	cmd := strings.ToLower(fields[0])
 	switch cmd {
+	case "setup":
+		if in == nil {
+			fmt.Fprintln(out, "Команда setup доступна только в интерактивной консоли.")
+			return
+		}
+		s.runSetup(in, out)
+	case "status":
+		_, _ = io.WriteString(out, s.formatStatus())
+	case "startall":
+		if errs := s.startAllServices(); len(errs) > 0 {
+			for _, err := range errs {
+				fmt.Fprintf(out, "Ошибка запуска: %v\n", err)
+			}
+			return
+		}
+		fmt.Fprintln(out, "Все службы запущены.")
+	case "stopall":
+		s.stopAllServices()
+		fmt.Fprintln(out, "Все службы остановлены.")
+	case "restart":
+		if errs := s.restartAllServices(); len(errs) > 0 {
+			for _, err := range errs {
+				fmt.Fprintf(out, "Ошибка перезапуска: %v\n", err)
+			}
+			return
+		}
+		fmt.Fprintln(out, "Все службы перезапущены.")
 	case "stats", "s":
 		_, _ = io.WriteString(out, s.formatStats())
 	case "limit", "max":
@@ -1403,6 +1498,9 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 		if updErr != nil {
 			fmt.Fprintf(out, "Ошибка обновления murmur.ini: %v\n", updErr)
 		}
+		if err := s.reloadService("mumble"); err != nil {
+			fmt.Fprintf(out, "Не удалось перезапустить Mumble: %v\n", err)
+		}
 	case "setip":
 		if len(fields) != 2 {
 			fmt.Fprintln(out, "Использование: setip <IP или домен>")
@@ -1446,6 +1544,13 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 			if e != nil {
 				fmt.Fprintf(out, "Ошибка обновления конфигурации: %v\n", e)
 			}
+		}
+		if errs := s.restartAllServices(); len(errs) > 0 {
+			for _, e := range errs {
+				fmt.Fprintf(out, "Ошибка перезапуска служб: %v\n", e)
+			}
+		} else {
+			fmt.Fprintln(out, "Службы перезапущены на новых портах.")
 		}
 	case "invite":
 		uses := 1
@@ -1525,13 +1630,16 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 
 func consoleHelp() string {
 	return "Команды fileserver:\n" +
+		"  setup                            — интерактивный мастер первичной настройки\n" +
+		"  status                           — статус FileServer, Mumble и MediaMTX\n" +
+		"  startall / stopall / restart     — запуск, остановка и перезапуск всех служб\n" +
 		"  stats, s                         — онлайн, активные просмотры и хранилище\n" +
 		"  limit <МБ>, max <МБ>             — установить лимит хранения (0 — без лимита)\n" +
 		"  clear                            — удалить все файлы и очистить хранилище\n" +
 		"  del <ID>                         — удалить файл по ID\n" +
 		"  setip <IP или домен>             — сохранить внешний IP сервера\n" +
-		"  setports <mumble> <mtx> <files>  — сохранить порты и обновить mumble-server.ini/mediamtx.yml\n" +
-		"  setmumblepass <пароль> | off     — сохранить пароль Mumble и обновить mumble-server.ini\n" +
+		"  setports <mumble> <mtx> <files>  — сохранить порты, обновить конфиги и перезапустить службы\n" +
+		"  setmumblepass <пароль> | off     — сохранить пароль Mumble и перезапустить Mumble\n" +
 		"  invite [ip] [активаций]          — создать инвайт-ссылку md://...\n" +
 		"  invites                          — показать активные инвайты\n" +
 		"  users                            — показать зарегистрированных друзей\n" +
@@ -1839,15 +1947,16 @@ func (s *fileServer) configSnapshotLocked() serverConfig {
 	maxStorageMB := s.maxStorageMB
 	s.mu.Unlock()
 	return serverConfig{
-		Token:        s.token,
-		MaxStorageMB: maxStorageMB,
-		PublicIP:     s.publicIP,
-		MumblePort:   s.mumblePortOrDefault(),
-		MTXPort:      s.mtxPortOrDefault(),
-		FilePort:     s.filePortOrDefault(),
-		MumblePass:   s.mumblePass,
-		Users:        cloneUsers(s.users),
-		Invites:      cloneInvites(s.invites),
+		Token:            s.token,
+		MaxStorageMB:     maxStorageMB,
+		PublicIP:         s.publicIP,
+		MumblePort:       s.mumblePortOrDefault(),
+		MTXPort:          s.mtxPortOrDefault(),
+		FilePort:         s.filePortOrDefault(),
+		MumblePass:       s.mumblePass,
+		AutoStartServers: s.autoStartServers,
+		Users:            cloneUsers(s.users),
+		Invites:          cloneInvites(s.invites),
 	}
 }
 
@@ -2085,6 +2194,9 @@ func (s *fileServer) deleteUser(nick string) (bool, error) {
 
 	saveErr := s.persistConfigSnapshot(snap)
 	mtxErr := s.syncMediaMTXUsers(usersSnap)
+	if err := s.reloadService("mediamtx"); err != nil {
+		log.Printf("deluser: не удалось перезапустить MediaMTX: %v", err)
+	}
 	if saveErr != nil && mtxErr != nil {
 		return true, fmt.Errorf("fileserver.json: %v; mediamtx.yml: %v", saveErr, mtxErr)
 	}
@@ -2362,11 +2474,12 @@ func updateMediaMTXUsers(path string, users map[string]*serverUser) error {
 // loadServerConfig читает fileserver.json (при отсутствии/ошибке возвращает настройки по умолчанию).
 func loadServerConfig(path string) serverConfig {
 	cfg := serverConfig{
-		MumblePort: defaultMumblePort,
-		MTXPort:    defaultMTXPort,
-		FilePort:   defaultFilePort,
-		Users:      make(map[string]*serverUser),
-		Invites:    make(map[string]*serverInvite),
+		MumblePort:       defaultMumblePort,
+		MTXPort:          defaultMTXPort,
+		FilePort:         defaultFilePort,
+		AutoStartServers: true,
+		Users:            make(map[string]*serverUser),
+		Invites:          make(map[string]*serverInvite),
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -2374,11 +2487,12 @@ func loadServerConfig(path string) serverConfig {
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return serverConfig{
-			MumblePort: defaultMumblePort,
-			MTXPort:    defaultMTXPort,
-			FilePort:   defaultFilePort,
-			Users:      make(map[string]*serverUser),
-			Invites:    make(map[string]*serverInvite),
+			MumblePort:       defaultMumblePort,
+			MTXPort:          defaultMTXPort,
+			FilePort:         defaultFilePort,
+			AutoStartServers: true,
+			Users:            make(map[string]*serverUser),
+			Invites:          make(map[string]*serverInvite),
 		}
 	}
 	if cfg.MaxStorageMB < 0 {

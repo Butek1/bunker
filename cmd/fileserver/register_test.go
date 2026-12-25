@@ -49,6 +49,7 @@ func newRegisterTestServerAt(t *testing.T, murmurRel, mtxRel string) (*fileServe
 		baseDir:      dir,
 		ttl:          time.Hour,
 		configPath:   filepath.Join(dir, "fileserver.json"),
+		externalHTTP: true,
 		mumblePort:   defaultMumblePort,
 		mtxPort:      defaultMTXPort,
 		filePort:     defaultFilePort,
