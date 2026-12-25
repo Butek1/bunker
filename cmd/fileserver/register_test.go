@@ -374,3 +374,20 @@ func TestRegisterInvalidInviteAndSeedToken(t *testing.T) {
 		t.Fatalf("пустой ник должен давать 400, получен %d", status)
 	}
 }
+
+func TestResolveListenAddrUsesSavedFilePort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fileserver.json")
+	if err := os.WriteFile(path, []byte(`{"token":"x","file_port":9443}`), 0o644); err != nil {
+		t.Fatalf("write fileserver.json: %v", err)
+	}
+	cfg := loadServerConfig(path)
+	if cfg.FilePort != 9443 {
+		t.Fatalf("file_port не загружен: %+v", cfg)
+	}
+	if got := resolveListenAddr(":8443", false, cfg.FilePort); got != ":9443" {
+		t.Fatalf("без флага -addr ожидался :9443, получен %q", got)
+	}
+	if got := resolveListenAddr(":9000", true, cfg.FilePort); got != ":9000" {
+		t.Fatalf("явный флаг -addr должен иметь приоритет, получен %q", got)
+	}
+}

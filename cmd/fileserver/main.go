@@ -209,9 +209,13 @@ func main() {
 	maxStorageFlag := flag.Int64("max-storage-mb", 0, "лимит хранилища в МБ (0 — без лимита; иначе из fileserver.json)")
 	flag.Parse()
 	maxStorageSet := false
+	addrSet := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "max-storage-mb" {
+		switch f.Name {
+		case "max-storage-mb":
 			maxStorageSet = true
+		case "addr":
+			addrSet = true
 		}
 	})
 	if maxStorageSet && *maxStorageFlag < 0 {
@@ -235,6 +239,8 @@ func main() {
 
 	cfgPath := filepath.Join(base, "fileserver.json")
 	srvCfg := loadServerConfig(cfgPath)
+	// Без явного флага -addr подставляем сохранённый file_port из fileserver.json.
+	*addr = resolveListenAddr(*addr, addrSet, srvCfg.FilePort)
 	token := strings.TrimSpace(*tokenFlag)
 	source := "флага -token"
 	if token == "" {
@@ -317,6 +323,15 @@ func main() {
 		log.Fatalf("сервер остановлен: %v", err)
 	}
 	log.Printf("fileserver остановлен")
+}
+
+// resolveListenAddr выбирает адрес HTTPS-сервера: явный флаг -addr имеет приоритет,
+// иначе при корректном сохранённом file_port используется порт из fileserver.json.
+func resolveListenAddr(addrFlag string, addrSet bool, filePort int) string {
+	if !addrSet && validPort(filePort) {
+		return fmt.Sprintf(":%d", filePort)
+	}
+	return addrFlag
 }
 
 // ---------- HTTP ----------

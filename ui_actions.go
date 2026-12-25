@@ -374,6 +374,7 @@ func (a *App) autoRegisterWithFileServer(force bool) {
 			a.saveConfig()
 			a.updateServerUI()
 			a.syncP2PConfig()
+			go a.pollRoomFeedOnce()
 		})
 	}()
 }
