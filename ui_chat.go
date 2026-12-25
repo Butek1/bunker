@@ -40,6 +40,7 @@ const (
 	chatRowMinHeight float32 = 34
 	chatFileCardH    float32 = 160
 	chatVideoCardH   float32 = 280
+	chatImageCardH   float32 = 240
 	chatTimeTextSize float32 = 12
 	chatNickTextSize float32 = 14
 	chatNickGap      float32 = 8
@@ -471,6 +472,14 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	return r
 }
 
+// Tapped открывает картинку карточки по клику на превью/фон (кнопка «▶» делает то же).
+func (r *chatMessageRow) Tapped(*fyne.PointEvent) {
+	if r.app == nil || r.msg.Kind != "file" || r.msg.FileKind != "image" {
+		return
+	}
+	r.app.onFileCardWatch(r.msg)
+}
+
 func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.msg = msg
 	r.timeText.Text = msg.Time.Format("15:04")
@@ -521,11 +530,11 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	}
 	r.fileIcon.SetText(icon)
 
-	// Фоновое превью для видео. Не пересоздаём canvas.Image, пока ресурс
-	// миниатюры остаётся тем же, чтобы не плодить текстуры в кэше Fyne.
+	// Фоновое превью для видео и изображений. Не пересоздаём canvas.Image, пока
+	// ресурс миниатюры остаётся тем же, чтобы не плодить текстуры в кэше Fyne.
 	bgChanged := false
 	var shadeColor color.NRGBA
-	if kind == "video" && st.ThumbRes != nil {
+	if (kind == "video" || kind == "image") && st.ThumbRes != nil {
 		if r.lastThumbRes != st.ThumbRes {
 			img := canvas.NewImageFromResource(st.ThumbRes)
 			img.FillMode = canvas.ImageFillCover
@@ -939,6 +948,8 @@ func (a *App) chatRowHeight(msg ChatMessage, width float32) float32 {
 		cardH := chatFileCardH
 		if msg.FileKind == "video" {
 			cardH = chatVideoCardH
+		} else if msg.FileKind == "image" {
+			cardH = chatImageCardH
 		}
 		h := chatRowPadTop + firstH + chatRowLineGap + cardH + chatRowPadBottom
 		if h < chatRowMinHeight {
@@ -1534,6 +1545,11 @@ func (a *App) startFileUpload(localPath string) {
 					a.p2p.GenerateAndUploadThumb(context.Background(), fid, lp)
 					a.refreshFileSeeds(fid)
 				}(meta.ID, localPath)
+			} else if kind == "image" {
+				go func(fid, lp string) {
+					a.p2p.GenerateAndUploadImageThumb(context.Background(), fid, lp)
+					a.refreshFileSeeds(fid)
+				}(meta.ID, localPath)
 			}
 			a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
 				s.Done = true
@@ -1712,6 +1728,12 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 	if _, err := os.Stat(path); err != nil {
 		dialog.ShowError(fmt.Errorf("Файл не найден: %s", path), a.win)
 		return
+	}
+
+	if msg.FileKind == "video" {
+		if !a.ensureDependencies(false, true, "Просмотр видео", func() { a.openDownloadedFile(msg) }) {
+			return
+		}
 	}
 
 	if msg.FileKind == "image" {

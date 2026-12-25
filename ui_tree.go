@@ -563,8 +563,13 @@ func (a *App) setUserMuted(nick string, session uint32, muted bool) {
 }
 
 func (a *App) watchStream(nick string) {
-	ip := a.currentMediaIP()
 	player := normalizeStreamPlayer(a.cfg.StreamPlayer)
+	needFFmpeg := player == StreamPlayerFFplay
+	needMPV := player == StreamPlayerMPV
+	if !a.ensureDependencies(needFFmpeg, needMPV, "Просмотр стрима", func() { a.watchStream(nick) }) {
+		return
+	}
+	ip := a.currentMediaIP()
 	if err := a.streamer.WatchStream(nick, ip, a.currentMediaAuth(), player); err != nil {
 		dialog.ShowError(err, a.win)
 	}

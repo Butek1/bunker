@@ -10,6 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"log"
 	"net"
@@ -25,6 +29,9 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -1363,6 +1370,53 @@ func (p *P2PManager) GenerateAndUploadThumb(ctx context.Context, id, videoPath s
 		return
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/thumb/"+id, bytes.NewReader(data))
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-Auth-Token", token)
+	resp, err := p.httpClient.Do(req)
+	if err == nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			p.notifyUnauthorized()
+		}
+		_ = resp.Body.Close()
+	}
+}
+
+// GenerateAndUploadImageThumb делает JPEG-превью изображения шириной 320px
+// средствами Go (декодирование, масштабирование, кодирование) и загружает на сервер.
+func (p *P2PManager) GenerateAndUploadImageThumb(ctx context.Context, id, imagePath string) {
+	base, token := p.apiBase()
+	if base == "" || id == "" || strings.ContainsAny(id, "/\\.") {
+		return
+	}
+	f, err := os.Open(imagePath)
+	if err != nil {
+		return
+	}
+	img, _, err := image.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		return
+	}
+	bounds := img.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return
+	}
+	const thumbWidth = 320
+	thumbHeight := (srcH*thumbWidth + srcW/2) / srcW
+	if thumbHeight < 1 {
+		thumbHeight = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, thumbWidth, thumbHeight))
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), img, bounds, xdraw.Over, nil)
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 75}); err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/thumb/"+id, bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		return
 	}

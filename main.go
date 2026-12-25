@@ -94,6 +94,9 @@ type App struct {
 	wpPlayer   *mpvPartyPlayer
 	soloMPVCmd *exec.Cmd
 
+	// Состояние установки внешних зависимостей (ffmpeg/mpv).
+	depsBusy atomic.Bool
+
 	// Кэш видеофайлов открытой комнаты для фонового опроса Watch Party.
 	wpRoomMu     sync.Mutex
 	wpRoomVideos []ChatMessage

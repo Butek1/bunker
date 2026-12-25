@@ -424,6 +424,9 @@ func (a *App) startScreenStream() {
 		dialog.ShowInformation("Стрим экрана", "Укажите ник — он используется в адресе трансляции.", a.win)
 		return
 	}
+	if !a.ensureDependencies(true, false, "Трансляция экрана", func() { a.startScreenStream() }) {
+		return
+	}
 	ip := a.currentMediaIP()
 
 	settings := StreamSettings{

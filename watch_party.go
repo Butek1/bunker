@@ -529,6 +529,9 @@ func (a *App) onWatchPartyCreate(msg ChatMessage) {
 	if msg.FileID == "" || a.p2p == nil {
 		return
 	}
+	if !a.ensureDependencies(false, true, "Просмотр видео", func() { a.onWatchPartyCreate(msg) }) {
+		return
+	}
 	a.leaveOtherWatchParties(msg.FileID)
 	selfNick := a.chatSelfNick()
 	pct := a.localFileProgressPct(msg.FileID)
@@ -563,6 +566,9 @@ func (a *App) onWatchPartyCreate(msg ChatMessage) {
 // onWatchPartyJoin — кнопка «➕ Присоединиться» на карточке видео.
 func (a *App) onWatchPartyJoin(msg ChatMessage) {
 	if msg.FileID == "" || a.p2p == nil {
+		return
+	}
+	if !a.ensureDependencies(false, true, "Просмотр видео", func() { a.onWatchPartyJoin(msg) }) {
 		return
 	}
 	a.leaveOtherWatchParties(msg.FileID)
@@ -604,6 +610,9 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 // onWatchPartyTogglePlay — кнопка «▶ Старт для всех» / «⏸ Пауза для всех».
 func (a *App) onWatchPartyTogglePlay(msg ChatMessage) {
 	if msg.FileID == "" || a.p2p == nil {
+		return
+	}
+	if !a.ensureDependencies(false, true, "Просмотр видео", func() { a.onWatchPartyTogglePlay(msg) }) {
 		return
 	}
 	pct := a.localFileProgressPct(msg.FileID)

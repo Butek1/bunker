@@ -607,6 +607,18 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 		a.saveConfig()
 	}
 
+	ffmpegStatusLabel := widget.NewLabel("")
+	mpvStatusLabel := widget.NewLabel("")
+	refreshDepsStatus := func() {
+		ffText, mpvText := dependencyStatusText(checkFFmpegInstalled(), checkBinaryInstalled("mpv.exe"))
+		ffmpegStatusLabel.SetText(ffText)
+		mpvStatusLabel.SetText(mpvText)
+	}
+	refreshDepsStatus()
+	installDepsBtn := widget.NewButton("Установить недостающие компоненты", func() {
+		a.installMissingDependenciesFromSettings(refreshDepsStatus)
+	})
+
 	content := container.NewVBox(
 		sectionTitle("Стрим экрана"),
 		mutedLabel("Кодировщик, разрешение, частота кадров, битрейт трансляции и плеер просмотра."),
@@ -616,6 +628,10 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 		a.streamResSelect,
 		widget.NewLabel("Плеер просмотра стрима"),
 		a.streamPlayerSelect,
+		widget.NewLabel("Зависимости (ffmpeg и mpv)"),
+		ffmpegStatusLabel,
+		mpvStatusLabel,
+		installDepsBtn,
 		a.streamFPSLabel,
 		a.streamFPSSlider,
 		a.streamBitLabel,
