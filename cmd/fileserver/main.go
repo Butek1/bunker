@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -37,6 +38,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +52,10 @@ const (
 	seedTTL    = 60 * time.Second
 	copyBuffer = 64 * 1024
 	wpIdleTTL  = 3 * time.Hour
+
+	defaultMumblePort = 64738
+	defaultMTXPort    = 8554
+	defaultFilePort   = 8443
 )
 
 // FileMeta — метаданные загруженного файла (хранятся в uploads/<id>.json).
@@ -115,26 +121,79 @@ type wpRequest struct {
 // metaResponse — ответ /api/meta/{id}: метаданные плюс живые P2P-сиды.
 type metaResponse struct {
 	FileMeta
-	Seeds []string `json:"Seeds"`
+	Seeds    []string `json:"Seeds"`
+	P2PToken string   `json:"P2PToken"`
+}
+
+// serverUser — зарегистрированный друг с персональным токеном и паролем MediaMTX.
+type serverUser struct {
+	Token     string    `json:"token"`
+	MTXPass   string    `json:"mtx_pass"`
+	CertFP    string    `json:"cert_fp"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// serverInvite — инвайт-код с ограниченным числом активаций.
+type serverInvite struct {
+	Code      string    `json:"code"`
+	UsesLeft  int       `json:"uses_left"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// registerRequest — тело POST /api/register.
+type registerRequest struct {
+	Nick       string `json:"nick"`
+	CertFP     string `json:"cert_fp"`
+	InviteCode string `json:"invite_code"`
+}
+
+// registerResponse — параметры доступа, выданные при регистрации.
+type registerResponse struct {
+	Nick       string `json:"nick"`
+	Token      string `json:"token"`
+	MTXAuth    string `json:"mtx_auth"`
+	PublicIP   string `json:"public_ip"`
+	MumblePort int    `json:"mumble_port"`
+	MTXPort    int    `json:"mtx_port"`
+	FilePort   int    `json:"file_port"`
 }
 
 // serverConfig — настройки fileserver.json.
 type serverConfig struct {
-	Token        string `json:"token"`
-	MaxStorageMB int64  `json:"max_storage_mb"`
+	Token        string                   `json:"token"`
+	MaxStorageMB int64                    `json:"max_storage_mb"`
+	PublicIP     string                   `json:"public_ip"`
+	MumblePort   int                      `json:"mumble_port"`
+	MTXPort      int                      `json:"mtx_port"`
+	FilePort     int                      `json:"file_port"`
+	Users        map[string]*serverUser   `json:"users"`
+	Invites      map[string]*serverInvite `json:"invites"`
 }
 
 // fileServer хранит метаданные и сидов в памяти, а файлы — на диске.
 type fileServer struct {
 	token        string
 	uploadsDir   string
+	baseDir      string
 	ttl          time.Duration
 	configPath   string
 	maxStorageMB int64
 
+	cfgMu      sync.Mutex
+	saveMu     sync.Mutex
+	publicIP   string
+	mumblePort int
+	mtxPort    int
+	filePort   int
+	users      map[string]*serverUser
+	invites    map[string]*serverInvite
+
 	mu    sync.Mutex
 	files map[string]*FileMeta
 	seeds map[string]map[string]time.Time
+	// seedOwners сопоставляет id файла и адрес сида с ником владельца
+	// (по персональному токену из /api/announce) для отзыва через deluser.
+	seedOwners map[string]map[string]string
 
 	wpMu         sync.Mutex
 	watchParties map[string]*wpState
@@ -174,15 +233,25 @@ func main() {
 		log.Fatalf("не удалось подготовить сертификат: %v", err)
 	}
 
-	token, source := resolveToken(*tokenFlag, base)
+	cfgPath := filepath.Join(base, "fileserver.json")
+	srvCfg := loadServerConfig(cfgPath)
+	token := strings.TrimSpace(*tokenFlag)
+	source := "флага -token"
+	if token == "" {
+		if t := strings.TrimSpace(srvCfg.Token); t != "" {
+			token = t
+			source = cfgPath
+		} else {
+			token = randomToken()
+			source = "generated"
+		}
+	}
 	if source == "generated" {
 		log.Printf("сгенерирован случайный токен: %s", token)
 	} else {
 		log.Printf("токен взят из %s: %s", source, token)
 	}
 
-	cfgPath := filepath.Join(base, "fileserver.json")
-	srvCfg := loadServerConfig(cfgPath)
 	maxStorageMB := srvCfg.MaxStorageMB
 	if maxStorageSet {
 		maxStorageMB = *maxStorageFlag
@@ -204,11 +273,19 @@ func main() {
 	s := &fileServer{
 		token:        token,
 		uploadsDir:   uploadsDir,
+		baseDir:      base,
 		ttl:          *ttl,
 		configPath:   cfgPath,
 		maxStorageMB: maxStorageMB,
+		publicIP:     srvCfg.PublicIP,
+		mumblePort:   srvCfg.MumblePort,
+		mtxPort:      srvCfg.MTXPort,
+		filePort:     srvCfg.FilePort,
+		users:        srvCfg.Users,
+		invites:      srvCfg.Invites,
 		files:        make(map[string]*FileMeta),
 		seeds:        make(map[string]map[string]time.Time),
+		seedOwners:   make(map[string]map[string]string),
 		watchParties: make(map[string]*wpState),
 	}
 	s.loadMeta()
@@ -245,6 +322,14 @@ func main() {
 // ---------- HTTP ----------
 
 func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/register" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleRegister(w, r)
+		return
+	}
 	if !s.authorized(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -290,9 +375,130 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *fileServer) authorized(r *http.Request) bool {
+// authenticate проверяет X-Auth-Token: мастер-токен или токен зарегистрированного друга.
+// Возвращает ник владельца токена (пустой для мастер-токена).
+func (s *fileServer) authenticate(r *http.Request) (string, bool) {
 	got := r.Header.Get("X-Auth-Token")
-	return subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
+	if got == "" {
+		return "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1 {
+		return "", true
+	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	for nick, u := range s.users {
+		if u == nil || u.Token == "" {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(u.Token)) == 1 {
+			return nick, true
+		}
+	}
+	return "", false
+}
+
+func (s *fileServer) authorized(r *http.Request) bool {
+	_, ok := s.authenticate(r)
+	return ok
+}
+
+// p2pToken возвращает производный от мастер-токена и ID файла токен,
+// позволяющий разным друзьям обмениваться чанками по P2P.
+func (s *fileServer) p2pToken(fileID string) string {
+	mac := hmac.New(sha256.New, []byte(s.token))
+	_, _ = mac.Write([]byte(fileID))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// handleRegister регистрирует друга по инвайту (или мастер-токену) и
+// выдаёт персональный токен FileServer и пароль MediaMTX.
+func (s *fileServer) handleRegister(w http.ResponseWriter, r *http.Request) {
+	var req registerRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	req.Nick = strings.TrimSpace(req.Nick)
+	if req.Nick == "" {
+		http.Error(w, "nick required", http.StatusBadRequest)
+		return
+	}
+	if rs := []rune(req.Nick); len(rs) > 64 {
+		req.Nick = string(rs[:64])
+	}
+	req.CertFP = strings.ToLower(strings.TrimSpace(req.CertFP))
+	req.InviteCode = strings.TrimSpace(req.InviteCode)
+
+	s.cfgMu.Lock()
+	if s.users == nil {
+		s.users = make(map[string]*serverUser)
+	}
+	if s.invites == nil {
+		s.invites = make(map[string]*serverInvite)
+	}
+	if existing := s.users[req.Nick]; existing != nil {
+		if !strings.EqualFold(strings.TrimSpace(existing.CertFP), req.CertFP) || existing.CertFP == "" && req.CertFP != "" {
+			s.cfgMu.Unlock()
+			http.Error(w, "forbidden: cert_fp mismatch", http.StatusForbidden)
+			return
+		}
+		resp := s.registerResponseLocked(req.Nick, existing)
+		s.cfgMu.Unlock()
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	if req.InviteCode == "" {
+		s.cfgMu.Unlock()
+		http.Error(w, "forbidden: invite required", http.StatusForbidden)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(req.InviteCode), []byte(s.token)) != 1 {
+		inv := s.invites[req.InviteCode]
+		if inv == nil || inv.UsesLeft <= 0 {
+			s.cfgMu.Unlock()
+			http.Error(w, "forbidden: invalid invite", http.StatusForbidden)
+			return
+		}
+		inv.UsesLeft--
+		if inv.UsesLeft <= 0 {
+			delete(s.invites, req.InviteCode)
+		}
+	}
+
+	u := &serverUser{
+		Token:     "usr_" + randomHex(24),
+		MTXPass:   randomHex(16),
+		CertFP:    req.CertFP,
+		CreatedAt: time.Now().UTC(),
+	}
+	s.users[req.Nick] = u
+	resp := s.registerResponseLocked(req.Nick, u)
+	snap := s.configSnapshotLocked()
+	usersSnap := cloneUsers(s.users)
+	s.cfgMu.Unlock()
+
+	if err := s.persistConfigSnapshot(snap); err != nil {
+		log.Printf("register: не удалось сохранить fileserver.json: %v", err)
+	}
+	if err := s.syncMediaMTXUsers(usersSnap); err != nil {
+		log.Printf("register: не удалось обновить mediamtx.yml: %v", err)
+	}
+	log.Printf("register: зарегистрирован %s", req.Nick)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *fileServer) registerResponseLocked(nick string, u *serverUser) registerResponse {
+	return registerResponse{
+		Nick:       nick,
+		Token:      u.Token,
+		MTXAuth:    nick + ":" + u.MTXPass,
+		PublicIP:   s.publicIP,
+		MumblePort: s.mumblePortOrDefault(),
+		MTXPort:    s.mtxPortOrDefault(),
+		FilePort:   s.filePortOrDefault(),
+	}
 }
 
 // handleUpload потоково принимает файл и сохраняет его чанками по 1 МБ.
@@ -717,6 +923,7 @@ func (s *fileServer) handleMeta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, metaResponse{
 		FileMeta: *meta,
 		Seeds:    s.activeSeeds(id),
+		P2PToken: s.p2pToken(id),
 	})
 }
 
@@ -797,11 +1004,21 @@ func (s *fileServer) handleAnnounce(w http.ResponseWriter, r *http.Request) {
 	}
 
 	addr := net.JoinHostPort(remoteIP(r), strconv.Itoa(req.Port))
+	owner, _ := s.authenticate(r)
 	s.mu.Lock()
 	if s.seeds[req.ID] == nil {
 		s.seeds[req.ID] = make(map[string]time.Time)
 	}
 	s.seeds[req.ID][addr] = time.Now()
+	if owner != "" {
+		if s.seedOwners == nil {
+			s.seedOwners = make(map[string]map[string]string)
+		}
+		if s.seedOwners[req.ID] == nil {
+			s.seedOwners[req.ID] = make(map[string]string)
+		}
+		s.seedOwners[req.ID][addr] = owner
+	}
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -910,6 +1127,7 @@ func (s *fileServer) cleanup() {
 			expired = append(expired, meta)
 			delete(s.files, id)
 			delete(s.seeds, id)
+			delete(s.seedOwners, id)
 		}
 	}
 	s.mu.Unlock()
@@ -997,6 +1215,7 @@ func (s *fileServer) enforceStorageLimit() {
 		}
 		delete(s.files, entry.id)
 		delete(s.seeds, entry.id)
+		delete(s.seedOwners, entry.id)
 		total -= entry.size
 		removed = append(removed, entry)
 	}
@@ -1018,6 +1237,7 @@ func (s *fileServer) deleteFileByID(id string) bool {
 	if meta != nil {
 		delete(s.files, id)
 		delete(s.seeds, id)
+		delete(s.seedOwners, id)
 	}
 	s.mu.Unlock()
 	if meta == nil {
@@ -1037,6 +1257,7 @@ func (s *fileServer) clearStorage() int {
 	count := len(s.files)
 	s.files = make(map[string]*FileMeta)
 	s.seeds = make(map[string]map[string]time.Time)
+	s.seedOwners = make(map[string]map[string]string)
 	s.mu.Unlock()
 
 	s.wpMu.Lock()
@@ -1139,6 +1360,119 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 		} else {
 			fmt.Fprintf(out, "Файл %s не найден.\n", id)
 		}
+	case "setip":
+		if len(fields) != 2 {
+			fmt.Fprintln(out, "Использование: setip <IP или домен>")
+			return
+		}
+		ip := strings.TrimSpace(fields[1])
+		if ip == "" {
+			fmt.Fprintln(out, "Ошибка: пустой IP")
+			return
+		}
+		if err := s.setPublicIP(ip); err != nil {
+			fmt.Fprintf(out, "Ошибка сохранения fileserver.json: %v\n", err)
+			return
+		}
+		fmt.Fprintf(out, "Внешний IP сервера установлен: %s\n", ip)
+	case "setports":
+		if len(fields) != 4 {
+			fmt.Fprintln(out, "Использование: setports <mumble_port> <mtx_port> <file_port>")
+			return
+		}
+		mp, err1 := strconv.Atoi(fields[1])
+		tp, err2 := strconv.Atoi(fields[2])
+		fp, err3 := strconv.Atoi(fields[3])
+		if err1 != nil || err2 != nil || err3 != nil || !validPort(mp) || !validPort(tp) || !validPort(fp) {
+			fmt.Fprintln(out, "Ошибка: порты должны быть целыми числами 1..65535")
+			return
+		}
+		murmurUpdated, mtxUpdated, saveErr, updErrs := s.setPorts(mp, tp, fp)
+		if saveErr != nil {
+			fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
+		} else {
+			fmt.Fprintf(out, "Порты сохранены: Mumble %d, MediaMTX %d, файлы %d\n", mp, tp, fp)
+		}
+		if murmurUpdated {
+			fmt.Fprintln(out, "murmur.ini обновлён (резервная копия murmur.ini.bak)")
+		}
+		if mtxUpdated {
+			fmt.Fprintln(out, "mediamtx.yml обновлён (резервная копия mediamtx.yml.bak)")
+		}
+		for _, e := range updErrs {
+			if e != nil {
+				fmt.Fprintf(out, "Ошибка обновления конфигурации: %v\n", e)
+			}
+		}
+	case "invite":
+		uses := 1
+		ip := ""
+		args := fields[1:]
+		switch len(args) {
+		case 0:
+		case 1:
+			if n, err := strconv.Atoi(args[0]); err == nil {
+				uses = n
+			} else {
+				ip = strings.TrimSpace(args[0])
+			}
+		default:
+			ip = strings.TrimSpace(args[0])
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				fmt.Fprintln(out, "Использование: invite [ip] [количество_активаций]")
+				return
+			}
+			uses = n
+		}
+		if uses <= 0 || uses > 100000 {
+			fmt.Fprintln(out, "Ошибка: количество активаций должно быть от 1 до 100000")
+			return
+		}
+		code, link, err := s.createInvite(ip, uses)
+		if err != nil {
+			fmt.Fprintf(out, "Ошибка создания инвайта: %v\n", err)
+			return
+		}
+		fmt.Fprintf(out, "Инвайт %s создан (активаций: %d):\n%s\n", code, uses, link)
+	case "invites":
+		invites := s.listInvites()
+		if len(invites) == 0 {
+			fmt.Fprintln(out, "Активных инвайтов нет.")
+			return
+		}
+		fmt.Fprintf(out, "Активные инвайты (%d):\n", len(invites))
+		for _, inv := range invites {
+			fmt.Fprintf(out, "  %s | осталось активаций: %d | создан: %s\n",
+				inv.Code, inv.UsesLeft, inv.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+		}
+	case "users":
+		users := s.listUsers()
+		if len(users) == 0 {
+			fmt.Fprintln(out, "Зарегистрированных пользователей нет.")
+			return
+		}
+		fmt.Fprintf(out, "Зарегистрированные пользователи (%d):\n", len(users))
+		for _, u := range users {
+			fmt.Fprintf(out, "  %s | token: %s | mtx_pass: %s | создан: %s\n",
+				u.Nick, u.Token, u.MTXPass, u.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+		}
+	case "deluser":
+		if len(fields) < 2 {
+			fmt.Fprintln(out, "Использование: deluser <ник>")
+			return
+		}
+		nick := strings.Join(fields[1:], " ")
+		found, err := s.deleteUser(nick)
+		if !found {
+			fmt.Fprintf(out, "Пользователь %s не найден.\n", nick)
+			return
+		}
+		if err != nil {
+			fmt.Fprintf(out, "Пользователь %s удалён, но были ошибки: %v\n", nick, err)
+		} else {
+			fmt.Fprintf(out, "Пользователь %s удалён.\n", nick)
+		}
 	case "help", "?":
 		_, _ = io.WriteString(out, consoleHelp())
 	default:
@@ -1148,11 +1482,17 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 
 func consoleHelp() string {
 	return "Команды fileserver:\n" +
-		"  stats, s             — онлайн, активные просмотры и хранилище\n" +
-		"  limit <МБ>, max <МБ> — установить лимит хранения (0 — без лимита)\n" +
-		"  clear                — удалить все файлы и очистить хранилище\n" +
-		"  del <ID>             — удалить файл по ID\n" +
-		"  help, ?              — справка\n"
+		"  stats, s                         — онлайн, активные просмотры и хранилище\n" +
+		"  limit <МБ>, max <МБ>             — установить лимит хранения (0 — без лимита)\n" +
+		"  clear                            — удалить все файлы и очистить хранилище\n" +
+		"  del <ID>                         — удалить файл по ID\n" +
+		"  setip <IP или домен>             — сохранить внешний IP сервера\n" +
+		"  setports <mumble> <mtx> <files>  — сохранить порты и обновить murmur.ini/mediamtx.yml\n" +
+		"  invite [ip] [активаций]          — создать инвайт-ссылку md://...\n" +
+		"  invites                          — показать активные инвайты\n" +
+		"  users                            — показать зарегистрированных друзей\n" +
+		"  deluser <ник>                    — удалить друга и отозвать доступ\n" +
+		"  help, ?                          — справка\n"
 }
 
 func (s *fileServer) setStorageLimit(mb int64) error {
@@ -1163,13 +1503,7 @@ func (s *fileServer) setStorageLimit(mb int64) error {
 	s.maxStorageMB = mb
 	s.mu.Unlock()
 
-	var saveErr error
-	if strings.TrimSpace(s.configPath) != "" {
-		saveErr = saveServerConfig(s.configPath, serverConfig{
-			Token:        s.token,
-			MaxStorageMB: mb,
-		})
-	}
+	saveErr := s.saveConfig()
 	s.enforceStorageLimit()
 	return saveErr
 }
@@ -1396,18 +1730,543 @@ func ensureCert(certPath, keyPath string) error {
 	return nil
 }
 
-// loadServerConfig читает fileserver.json (при отсутствии/ошибке возвращает пустые настройки).
+// ---------- Пользователи, инвайты и конфигурация сервера ----------
+
+type userView struct {
+	Nick      string
+	Token     string
+	MTXPass   string
+	CertFP    string
+	CreatedAt time.Time
+}
+
+func validPort(p int) bool {
+	return p >= 1 && p <= 65535
+}
+
+func (s *fileServer) mumblePortOrDefault() int {
+	if validPort(s.mumblePort) {
+		return s.mumblePort
+	}
+	return defaultMumblePort
+}
+
+func (s *fileServer) mtxPortOrDefault() int {
+	if validPort(s.mtxPort) {
+		return s.mtxPort
+	}
+	return defaultMTXPort
+}
+
+func (s *fileServer) filePortOrDefault() int {
+	if validPort(s.filePort) {
+		return s.filePort
+	}
+	return defaultFilePort
+}
+
+func cloneUsers(users map[string]*serverUser) map[string]*serverUser {
+	out := make(map[string]*serverUser, len(users))
+	for nick, u := range users {
+		if u == nil {
+			continue
+		}
+		cp := *u
+		out[nick] = &cp
+	}
+	return out
+}
+
+func cloneInvites(invites map[string]*serverInvite) map[string]*serverInvite {
+	out := make(map[string]*serverInvite, len(invites))
+	for code, inv := range invites {
+		if inv == nil {
+			continue
+		}
+		cp := *inv
+		out[code] = &cp
+	}
+	return out
+}
+
+// configSnapshotLocked собирает снимок конфигурации; вызывать под cfgMu.
+func (s *fileServer) configSnapshotLocked() serverConfig {
+	s.mu.Lock()
+	maxStorageMB := s.maxStorageMB
+	s.mu.Unlock()
+	return serverConfig{
+		Token:        s.token,
+		MaxStorageMB: maxStorageMB,
+		PublicIP:     s.publicIP,
+		MumblePort:   s.mumblePortOrDefault(),
+		MTXPort:      s.mtxPortOrDefault(),
+		FilePort:     s.filePortOrDefault(),
+		Users:        cloneUsers(s.users),
+		Invites:      cloneInvites(s.invites),
+	}
+}
+
+func (s *fileServer) persistConfigSnapshot(snap serverConfig) error {
+	if strings.TrimSpace(s.configPath) == "" {
+		return nil
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	return saveServerConfig(s.configPath, snap)
+}
+
+func (s *fileServer) saveConfig() error {
+	s.cfgMu.Lock()
+	snap := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
+	return s.persistConfigSnapshot(snap)
+}
+
+func (s *fileServer) setPublicIP(ip string) error {
+	ip = strings.TrimSpace(ip)
+	s.cfgMu.Lock()
+	s.publicIP = ip
+	snap := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
+	return s.persistConfigSnapshot(snap)
+}
+
+func (s *fileServer) baseDirPath() string {
+	if strings.TrimSpace(s.baseDir) != "" {
+		return s.baseDir
+	}
+	if strings.TrimSpace(s.configPath) != "" {
+		return filepath.Dir(s.configPath)
+	}
+	return "."
+}
+
+// setPorts сохраняет порты и обновляет murmur.ini/mediamtx.yml (если они есть).
+func (s *fileServer) setPorts(mumblePort, mtxPort, filePort int) (bool, bool, error, []error) {
+	s.cfgMu.Lock()
+	s.mumblePort = mumblePort
+	s.mtxPort = mtxPort
+	s.filePort = filePort
+	snap := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
+
+	saveErr := s.persistConfigSnapshot(snap)
+
+	dir := s.baseDirPath()
+	var updErrs []error
+	murmurUpdated := false
+	mtxUpdated := false
+
+	murmurPath := filepath.Join(dir, "murmur.ini")
+	if fileExists(murmurPath) {
+		if err := updateMurmurIni(murmurPath, mumblePort); err != nil {
+			updErrs = append(updErrs, fmt.Errorf("murmur.ini: %w", err))
+		} else {
+			murmurUpdated = true
+		}
+	}
+	mtxPath := filepath.Join(dir, "mediamtx.yml")
+	if fileExists(mtxPath) {
+		if err := updateMediaMTXPorts(mtxPath, mtxPort); err != nil {
+			updErrs = append(updErrs, fmt.Errorf("mediamtx.yml: %w", err))
+		} else {
+			mtxUpdated = true
+		}
+	}
+	return murmurUpdated, mtxUpdated, saveErr, updErrs
+}
+
+func generateInviteCode() string {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	buf := make([]byte, 4)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("INV-%04X", uint16(time.Now().UnixNano()))
+	}
+	for i := range buf {
+		buf[i] = alphabet[int(buf[i])%len(alphabet)]
+	}
+	return "INV-" + string(buf)
+}
+
+func (s *fileServer) createInvite(ip string, uses int) (string, string, error) {
+	ip = strings.TrimSpace(ip)
+	s.cfgMu.Lock()
+	if s.invites == nil {
+		s.invites = make(map[string]*serverInvite)
+	}
+	if ip != "" {
+		s.publicIP = ip
+	}
+	publicIP := strings.TrimSpace(s.publicIP)
+	if publicIP == "" {
+		publicIP = localIP()
+	}
+	var code string
+	for {
+		code = generateInviteCode()
+		if _, exists := s.invites[code]; !exists {
+			break
+		}
+	}
+	inv := &serverInvite{
+		Code:      code,
+		UsesLeft:  uses,
+		CreatedAt: time.Now().UTC(),
+	}
+	s.invites[code] = inv
+	snap := s.configSnapshotLocked()
+	link := fmt.Sprintf("md://%s:%d:%d:%d/%s",
+		publicIP, snap.MumblePort, snap.MTXPort, snap.FilePort, code)
+	s.cfgMu.Unlock()
+
+	if err := s.persistConfigSnapshot(snap); err != nil {
+		return code, link, err
+	}
+	return code, link, nil
+}
+
+func (s *fileServer) listInvites() []serverInvite {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	out := make([]serverInvite, 0, len(s.invites))
+	for _, inv := range s.invites {
+		if inv == nil || inv.UsesLeft <= 0 {
+			continue
+		}
+		out = append(out, *inv)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Code < out[j].Code })
+	return out
+}
+
+func (s *fileServer) listUsers() []userView {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	out := make([]userView, 0, len(s.users))
+	for nick, u := range s.users {
+		if u == nil {
+			continue
+		}
+		out = append(out, userView{
+			Nick:      nick,
+			Token:     u.Token,
+			MTXPass:   u.MTXPass,
+			CertFP:    u.CertFP,
+			CreatedAt: u.CreatedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Nick < out[j].Nick })
+	return out
+}
+
+// deleteUser удаляет пользователя, обновляет fileserver.json/mediamtx.yml
+// и немедленно исключает его из Watch Party и P2P-сидов.
+func (s *fileServer) deleteUser(nick string) (bool, error) {
+	nick = strings.TrimSpace(nick)
+	s.cfgMu.Lock()
+	if s.users == nil {
+		s.cfgMu.Unlock()
+		return false, nil
+	}
+	if _, ok := s.users[nick]; !ok {
+		s.cfgMu.Unlock()
+		return false, nil
+	}
+	delete(s.users, nick)
+	snap := s.configSnapshotLocked()
+	usersSnap := cloneUsers(s.users)
+	s.cfgMu.Unlock()
+
+	s.revokeUserAccess(nick)
+
+	saveErr := s.persistConfigSnapshot(snap)
+	mtxErr := s.syncMediaMTXUsers(usersSnap)
+	if saveErr != nil && mtxErr != nil {
+		return true, fmt.Errorf("fileserver.json: %v; mediamtx.yml: %v", saveErr, mtxErr)
+	}
+	if saveErr != nil {
+		return true, saveErr
+	}
+	return true, mtxErr
+}
+
+// revokeUserAccess немедленно удаляет ник из активных Watch Party и P2P-сидов.
+func (s *fileServer) revokeUserAccess(nick string) {
+	now := time.Now()
+	s.wpMu.Lock()
+	for fileID, st := range s.watchParties {
+		if st == nil || st.Members == nil {
+			continue
+		}
+		if _, ok := st.Members[nick]; !ok {
+			continue
+		}
+		s.removeWatchPartyMemberLocked(fileID, st, nick, now)
+	}
+	s.wpMu.Unlock()
+
+	s.mu.Lock()
+	for fileID, owners := range s.seedOwners {
+		for addr, owner := range owners {
+			if owner != nick {
+				continue
+			}
+			delete(owners, addr)
+			if seedMap := s.seeds[fileID]; seedMap != nil {
+				delete(seedMap, addr)
+			}
+		}
+		if len(owners) == 0 {
+			delete(s.seedOwners, fileID)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *fileServer) syncMediaMTXUsers(users map[string]*serverUser) error {
+	if strings.TrimSpace(s.configPath) == "" && strings.TrimSpace(s.baseDir) == "" {
+		return nil
+	}
+	path := filepath.Join(s.baseDirPath(), "mediamtx.yml")
+	if !fileExists(path) {
+		return nil
+	}
+	return updateMediaMTXUsers(path, users)
+}
+
+func localIP() string {
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, addr := range addrs {
+			if ipNet, ok := addr.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+				return ipNet.IP.String()
+			}
+		}
+	}
+	return "127.0.0.1"
+}
+
+func randomHex(n int) string {
+	if n <= 0 {
+		n = 16
+	}
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+func writeFileWithBackup(path string, data []byte) error {
+	if old, err := os.ReadFile(path); err == nil {
+		if err := os.WriteFile(path+".bak", old, 0o644); err != nil {
+			return err
+		}
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+var (
+	murmurPortRe = regexp.MustCompile(`^(\s*port\s*=\s*)(\d+)(.*)$`)
+	mtxRTSPRe    = regexp.MustCompile(`^(\s*rtspAddress\s*:\s*)(.*?)(\r?)$`)
+)
+
+func updateMurmurIni(path string, port int) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	updated := false
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if m := murmurPortRe.FindStringSubmatch(line); m != nil {
+			lines[i] = m[1] + strconv.Itoa(port) + m[3]
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		if len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, fmt.Sprintf("port=%d", port))
+	}
+	return writeFileWithBackup(path, []byte(strings.Join(lines, "\n")))
+}
+
+func updateMediaMTXPorts(path string, mtxPort int) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	replaced := false
+	for i, line := range lines {
+		if m := mtxRTSPRe.FindStringSubmatch(line); m != nil {
+			val := strings.TrimSpace(m[2])
+			val = strings.Trim(val, `"'`)
+			newVal := ":" + strconv.Itoa(mtxPort)
+			if idx := strings.LastIndex(val, ":"); idx >= 0 {
+				prefix := val[:idx]
+				if prefix != "" {
+					newVal = prefix + ":" + strconv.Itoa(mtxPort)
+				}
+			}
+			lines[i] = m[1] + newVal + m[3]
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		if len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "rtspAddress: :"+strconv.Itoa(mtxPort))
+	}
+	return writeFileWithBackup(path, []byte(strings.Join(lines, "\n")))
+}
+
+func yamlScalar(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return `""`
+	}
+	needsQuote := strings.HasPrefix(s, "-") || strings.HasPrefix(s, "?") ||
+		strings.HasPrefix(s, ":") || strings.Contains(s, ": ") ||
+		strings.Contains(s, " #") || strings.HasPrefix(s, "#") ||
+		strings.ContainsAny(s, "\r\n\t")
+	if !needsQuote {
+		return s
+	}
+	return strconv.Quote(s)
+}
+
+func renderMediaMTXUsers(users map[string]*serverUser) []string {
+	names := make([]string, 0, len(users))
+	for nick, u := range users {
+		if u == nil {
+			continue
+		}
+		names = append(names, nick)
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return []string{"authInternalUsers: []"}
+	}
+	lines := []string{"authInternalUsers:"}
+	for _, nick := range names {
+		u := users[nick]
+		lines = append(lines,
+			"  - user: "+yamlScalar(nick),
+			"    pass: "+yamlScalar(u.MTXPass),
+			"    permissions:",
+			"      - action: publish",
+			"      - action: read",
+		)
+	}
+	return lines
+}
+
+func updateMediaMTXUsers(path string, users map[string]*serverUser) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "authInternalUsers:") {
+			start = i
+			break
+		}
+	}
+	block := renderMediaMTXUsers(users)
+	var out []string
+	if start < 0 {
+		out = append(out, lines...)
+		if len(out) > 0 && out[len(out)-1] == "" {
+			out = out[:len(out)-1]
+		}
+		out = append(out, block...)
+		out = append(out, "")
+	} else {
+		end := start + 1
+		for end < len(lines) {
+			line := lines[end]
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				end++
+				continue
+			}
+			if line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(line, "-") {
+				end++
+				continue
+			}
+			break
+		}
+		out = append(out, lines[:start]...)
+		out = append(out, block...)
+		out = append(out, lines[end:]...)
+	}
+	newData := []byte(strings.Join(out, "\n"))
+	if string(newData) == string(raw) {
+		return nil
+	}
+	return writeFileWithBackup(path, newData)
+}
+
+// loadServerConfig читает fileserver.json (при отсутствии/ошибке возвращает настройки по умолчанию).
 func loadServerConfig(path string) serverConfig {
-	var cfg serverConfig
+	cfg := serverConfig{
+		MumblePort: defaultMumblePort,
+		MTXPort:    defaultMTXPort,
+		FilePort:   defaultFilePort,
+		Users:      make(map[string]*serverUser),
+		Invites:    make(map[string]*serverInvite),
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return cfg
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return serverConfig{}
+		return serverConfig{
+			MumblePort: defaultMumblePort,
+			MTXPort:    defaultMTXPort,
+			FilePort:   defaultFilePort,
+			Users:      make(map[string]*serverUser),
+			Invites:    make(map[string]*serverInvite),
+		}
 	}
 	if cfg.MaxStorageMB < 0 {
 		cfg.MaxStorageMB = 0
+	}
+	cfg.PublicIP = strings.TrimSpace(cfg.PublicIP)
+	if !validPort(cfg.MumblePort) {
+		cfg.MumblePort = defaultMumblePort
+	}
+	if !validPort(cfg.MTXPort) {
+		cfg.MTXPort = defaultMTXPort
+	}
+	if !validPort(cfg.FilePort) {
+		cfg.FilePort = defaultFilePort
+	}
+	if cfg.Users == nil {
+		cfg.Users = make(map[string]*serverUser)
+	}
+	if cfg.Invites == nil {
+		cfg.Invites = make(map[string]*serverInvite)
 	}
 	return cfg
 }

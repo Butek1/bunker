@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image/color"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -163,12 +164,16 @@ func (a *App) selectServer(id string) {
 func (a *App) showServerDialog(existing *ServerEntry) {
 	isEdit := existing != nil
 
+	inviteEntry := widget.NewEntry()
+	inviteEntry.SetPlaceHolder("md://IP:64738:8554:8443/INV-XXXX")
+	inviteCodeEntry := widget.NewEntry()
+	inviteCodeEntry.SetPlaceHolder("INV-XXXX")
 	nameEntry := widget.NewEntry()
 	nameEntry.SetPlaceHolder("Например: Домашний")
 	addrEntry := widget.NewEntry()
 	addrEntry.SetPlaceHolder("127.0.0.1:64738")
 	mediaEntry := widget.NewEntry()
-	mediaEntry.SetPlaceHolder("127.0.0.1")
+	mediaEntry.SetPlaceHolder("127.0.0.1:8554")
 	authEntry := widget.NewEntry()
 	authEntry.SetPlaceHolder("user:pass (необязательно)")
 	filePortEntry := widget.NewEntry()
@@ -187,14 +192,42 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		}
 		filePortEntry.SetText(strconv.Itoa(port))
 		fileTokenEntry.SetText(existing.FileServerToken)
+		inviteCodeEntry.SetText(existing.InviteCode)
 	} else {
 		nameEntry.SetText(fmt.Sprintf("Сервер %d", len(a.cfg.Servers)+1))
 		addrEntry.SetText("127.0.0.1:64738")
-		mediaEntry.SetText("127.0.0.1")
+		mediaEntry.SetText("127.0.0.1:8554")
 		filePortEntry.SetText("8443")
 	}
 
+	applyInvite := func() bool {
+		link, err := parseInviteLink(inviteEntry.Text)
+		if err != nil {
+			return false
+		}
+		addrEntry.SetText(net.JoinHostPort(link.IP, strconv.Itoa(link.MumblePort)))
+		mediaEntry.SetText(net.JoinHostPort(link.IP, strconv.Itoa(link.MTXPort)))
+		filePortEntry.SetText(strconv.Itoa(link.FilePort))
+		inviteCodeEntry.SetText(link.Code)
+		return true
+	}
+	inviteEntry.OnChanged = func(text string) {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(text)), "md://") {
+			applyInvite()
+		}
+	}
+	fillInviteBtn := widget.NewButton("Заполнить из инвайта", func() {
+		if !applyInvite() {
+			dialog.ShowError(fmt.Errorf("некорректная инвайт-ссылка md://..."), a.win)
+		}
+	})
+	inviteRow := container.NewBorder(nil, nil, nil, fillInviteBtn, inviteEntry)
+
 	content := container.NewVBox(
+		widget.NewLabel("Инвайт-ссылка (md://...):"),
+		inviteRow,
+		widget.NewLabel("Код приглашения (InviteCode):"),
+		inviteCodeEntry,
 		widget.NewLabel("Название сервера:"),
 		nameEntry,
 		widget.NewLabel("Mumble (IP:Port):"),
@@ -253,6 +286,12 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			filePort = 8443
 		}
 		fileToken := strings.TrimSpace(fileTokenEntry.Text)
+		inviteCode := strings.TrimSpace(inviteCodeEntry.Text)
+		if inviteCode == "" {
+			if link, err := parseInviteLink(inviteEntry.Text); err == nil {
+				inviteCode = link.Code
+			}
+		}
 		if addr == "" {
 			addr = "127.0.0.1:64738"
 		}
@@ -273,6 +312,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			a.cfg.Servers[idx].MediaMTXAuth = auth
 			a.cfg.Servers[idx].FileServerPort = filePort
 			a.cfg.Servers[idx].FileServerToken = fileToken
+			a.cfg.Servers[idx].InviteCode = inviteCode
 			if a.cfg.ActiveServerID == existing.ID {
 				a.cfg.MumbleAddr = addr
 				a.cfg.MediaMTXIP = media
@@ -297,6 +337,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			MediaMTXAuth:    auth,
 			FileServerPort:  filePort,
 			FileServerToken: fileToken,
+			InviteCode:      inviteCode,
 		})
 		a.saveConfig()
 		a.updateServerUI()

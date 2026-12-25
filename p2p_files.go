@@ -50,7 +50,8 @@ type FileMeta struct {
 // fileMetaResponse — ответ /api/meta/{id}: метаданные и список живых P2P-сидов.
 type fileMetaResponse struct {
 	FileMeta
-	Seeds []string `json:"Seeds"`
+	Seeds    []string `json:"Seeds"`
+	P2PToken string   `json:"P2PToken"`
 }
 
 // localFileState — сохранённое на диск состояние файла в ./downloads:
@@ -59,6 +60,7 @@ type localFileState struct {
 	Meta     FileMeta `json:"Meta"`
 	Chunks   []int    `json:"Chunks"`
 	Complete bool     `json:"Complete"`
+	P2PToken string   `json:"P2PToken,omitempty"`
 	chunkSet map[int]bool
 }
 
@@ -84,6 +86,26 @@ type P2PManager struct {
 	announceCh chan struct{}
 	stopCh     chan struct{}
 	stopOnce   sync.Once
+
+	unauthMu       sync.Mutex
+	onUnauthorized func()
+}
+
+// SetUnauthorizedHandler задаёт обработчик ответа 401 от FileServer
+// (например, чтобы автоматически перерегистрироваться по инвайту).
+func (p *P2PManager) SetUnauthorizedHandler(fn func()) {
+	p.unauthMu.Lock()
+	p.onUnauthorized = fn
+	p.unauthMu.Unlock()
+}
+
+func (p *P2PManager) notifyUnauthorized() {
+	p.unauthMu.Lock()
+	fn := p.onUnauthorized
+	p.unauthMu.Unlock()
+	if fn != nil {
+		go fn()
+	}
 }
 
 // NewP2PManager создаёт менеджер и загружает сведения о локальных файлах.
@@ -134,10 +156,18 @@ func (p *P2PManager) SetServer(host string, port int, token string) {
 		port = 8443
 	}
 	p.mu.Lock()
+	changed := p.host != host || p.port != port || p.token != strings.TrimSpace(token)
 	p.host = host
 	p.port = port
 	p.token = strings.TrimSpace(token)
+	announceCh := p.announceCh
 	p.mu.Unlock()
+	if changed && announceCh != nil {
+		select {
+		case announceCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (p *P2PManager) serverConfig() (host string, port int, token string) {
@@ -312,6 +342,10 @@ func (p *P2PManager) saveStateLocked(st *localFileState) error {
 // registerMeta сохраняет/обновляет метаданные файла в локальном состоянии.
 // При complete=true файл помечается полностью скачанным.
 func (p *P2PManager) registerMeta(meta FileMeta, complete bool) {
+	p.registerMetaWithToken(meta, complete, "")
+}
+
+func (p *P2PManager) registerMetaWithToken(meta FileMeta, complete bool, p2pToken string) {
 	if meta.ChunkSize <= 0 {
 		meta.ChunkSize = fileChunkSizeDefault
 	}
@@ -332,6 +366,9 @@ func (p *P2PManager) registerMeta(meta FileMeta, complete bool) {
 		}
 	}
 	st.Meta = meta
+	if strings.TrimSpace(p2pToken) != "" {
+		st.P2PToken = strings.TrimSpace(p2pToken)
+	}
 	if complete {
 		st.Complete = true
 		st.chunkSet = make(map[int]bool, len(meta.ChunkHashes))
@@ -352,6 +389,15 @@ func (p *P2PManager) getStateMeta(id string) (FileMeta, bool) {
 		return FileMeta{}, false
 	}
 	return st.Meta, true
+}
+
+func (p *P2PManager) getP2PToken(id string) string {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if st := p.states[id]; st != nil {
+		return st.P2PToken
+	}
+	return ""
 }
 
 // IsComplete сообщает, что файл полностью скачан и лежит в ./downloads.
@@ -428,6 +474,9 @@ func (p *P2PManager) announceOnce() {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-Auth-Token", token)
 			if resp, doErr := p.httpClient.Do(req); doErr == nil {
+				if resp.StatusCode == http.StatusUnauthorized {
+					p.notifyUnauthorized()
+				}
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
 			}
@@ -443,11 +492,6 @@ func (p *P2PManager) handleSeedChunk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	_, _, token := p.serverConfig()
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Auth-Token")), []byte(token)) != 1 {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
 
 	rest := strings.TrimPrefix(r.URL.Path, "/p2p/chunk/")
 	parts := strings.SplitN(rest, "/", 2)
@@ -459,6 +503,25 @@ func (p *P2PManager) handleSeedChunk(w http.ResponseWriter, r *http.Request) {
 	index, err := strconv.Atoi(parts[1])
 	if err != nil || id == "" {
 		http.Error(w, "bad path", http.StatusBadRequest)
+		return
+	}
+
+	gotToken := r.Header.Get("X-Auth-Token")
+	_, _, personalToken := p.serverConfig()
+	authorized := personalToken != "" &&
+		subtle.ConstantTimeCompare([]byte(gotToken), []byte(personalToken)) == 1
+	if !authorized {
+		p.stateMu.Lock()
+		p2pToken := ""
+		if st := p.states[id]; st != nil {
+			p2pToken = st.P2PToken
+		}
+		p.stateMu.Unlock()
+		authorized = p2pToken != "" &&
+			subtle.ConstantTimeCompare([]byte(gotToken), []byte(p2pToken)) == 1
+	}
+	if !authorized {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
@@ -576,6 +639,9 @@ func (p *P2PManager) watchPartyRequest(method, fileID string, body *WatchPartyRe
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			p.notifyUnauthorized()
+		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return snap, fmt.Errorf("сервер файлов ответил %s: %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
@@ -620,6 +686,9 @@ func (p *P2PManager) FetchFiles(channelID uint32) ([]FileMeta, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			p.notifyUnauthorized()
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("сервер файлов ответил %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
@@ -658,6 +727,9 @@ func (p *P2PManager) FetchMeta(id string) (FileMeta, []string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			p.notifyUnauthorized()
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return FileMeta{}, nil, fmt.Errorf("сервер файлов ответил %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
@@ -672,7 +744,7 @@ func (p *P2PManager) FetchMeta(id string) (FileMeta, []string, error) {
 	if mr.ChunkSize <= 0 {
 		mr.ChunkSize = fileChunkSizeDefault
 	}
-	p.registerMeta(mr.FileMeta, false)
+	p.registerMetaWithToken(mr.FileMeta, false, mr.P2PToken)
 	return mr.FileMeta, mr.Seeds, nil
 }
 
@@ -741,6 +813,9 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			p.notifyUnauthorized()
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("сервер отклонил загрузку (%s): %s", resp.Status, strings.TrimSpace(string(body)))
 	}
@@ -859,6 +934,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 		}
 		return nil, err
 	}
+	p2pToken := p.getP2PToken(id)
 	if meta.Size < 0 {
 		return nil, errors.New("некорректный размер файла")
 	}
@@ -1023,7 +1099,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 				if runCtx.Err() != nil {
 					return
 				}
-				data, fetchErr := p.fetchChunk(runCtx, base, token, &meta, seeds, idx, &failedSeeds)
+				data, fetchErr := p.fetchChunk(runCtx, base, token, p2pToken, &meta, seeds, idx, &failedSeeds)
 				if fetchErr != nil {
 					errOnce.Do(func() {
 						firstErr = fmt.Errorf("чанк %d: %w", idx, fetchErr)
@@ -1129,15 +1205,20 @@ func (e *chunkHTTPError) Error() string {
 
 // fetchChunk пытается получить чанк сначала с живых P2P-сидов (в порядке
 // круглой робин-очереди), а затем с FileServer как резервного WebSeed.
-func (p *P2PManager) fetchChunk(ctx context.Context, base, token string, meta *FileMeta, seeds []string, index int, failedSeeds *sync.Map) ([]byte, error) {
+func (p *P2PManager) fetchChunk(ctx context.Context, base, token, p2pToken string, meta *FileMeta, seeds []string, index int, failedSeeds *sync.Map) ([]byte, error) {
 	_, length := chunkRange(meta, index)
 	wantHash := ""
 	if index >= 0 && index < len(meta.ChunkHashes) {
 		wantHash = strings.ToLower(meta.ChunkHashes[index])
 	}
+	seedToken := strings.TrimSpace(p2pToken)
+	if seedToken == "" {
+		seedToken = token
+	}
 
 	type chunkSource struct {
 		url    string
+		token  string
 		isSeed bool
 		seed   string
 	}
@@ -1155,13 +1236,17 @@ func (p *P2PManager) fetchChunk(ctx context.Context, base, token string, meta *F
 			}
 			sources = append(sources, chunkSource{
 				url:    "http://" + seed + "/p2p/chunk/" + url.PathEscape(meta.ID) + "/" + strconv.Itoa(index),
+				token:  seedToken,
 				isSeed: true,
 				seed:   seed,
 			})
 		}
 	}
 	// Главный сервер — надёжный WebSeed-источник.
-	sources = append(sources, chunkSource{url: base + "/api/chunk/" + url.PathEscape(meta.ID) + "/" + strconv.Itoa(index)})
+	sources = append(sources, chunkSource{
+		url:   base + "/api/chunk/" + url.PathEscape(meta.ID) + "/" + strconv.Itoa(index),
+		token: token,
+	})
 
 	var lastErr error
 	for _, src := range sources {
@@ -1174,7 +1259,7 @@ func (p *P2PManager) fetchChunk(ctx context.Context, base, token string, meta *F
 			// Недоступный пир не должен надолго задерживать переход к следующему источнику.
 			attemptCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
 		}
-		data, err := p.downloadChunkURL(attemptCtx, src.url, token, length, wantHash)
+		data, err := p.downloadChunkURL(attemptCtx, src.url, src.token, length, wantHash)
 		if cancel != nil {
 			cancel()
 		}
@@ -1284,6 +1369,9 @@ func (p *P2PManager) GenerateAndUploadThumb(ctx context.Context, id, videoPath s
 	req.Header.Set("X-Auth-Token", token)
 	resp, err := p.httpClient.Do(req)
 	if err == nil {
+		if resp.StatusCode == http.StatusUnauthorized {
+			p.notifyUnauthorized()
+		}
 		_ = resp.Body.Close()
 	}
 }
@@ -1305,6 +1393,9 @@ func (p *P2PManager) FetchThumb(id string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			p.notifyUnauthorized()
+		}
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 512*1024))

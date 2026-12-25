@@ -164,6 +164,10 @@ type App struct {
 	streaming     bool
 	streamURL     string
 	closing       atomic.Bool
+	registering   atomic.Bool
+
+	// Время последней попытки авторегистрации на файловом сервере (UI-поток).
+	lastRegisterAttempt time.Time
 
 	// Сообщение в строке статуса (успех/ошибка действия).
 	statusNote      string
@@ -303,6 +307,17 @@ func main() {
 
 	// P2P-менеджер файлов: локальная раздача чанков и announce каждые 25 секунд.
 	a.p2p = NewP2PManager()
+	a.p2p.SetUnauthorizedHandler(func() {
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.autoRegisterWithFileServer(true)
+		})
+	})
 	a.syncP2PConfig()
 	p2pStartErr := a.p2p.Start()
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -86,23 +87,59 @@ func getBinaryPath(name string) (string, error) {
 		name, name)
 }
 
-// normalizeMediaIP приводит введённый пользователем адрес MediaMTX к виду "host".
+// normalizeMediaIP приводит введённый пользователем адрес MediaMTX к виду
+// "host" или "host:port", сохраняя явно указанный порт (например, :18554).
 func normalizeMediaIP(ip string) string {
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
 		ip = "127.0.0.1"
 	}
-	ip = strings.TrimPrefix(ip, "rtsp://")
-	ip = strings.TrimPrefix(ip, "http://")
-	ip = strings.TrimSuffix(ip, "/")
-	ip = strings.TrimSuffix(ip, ":8554")
-	return ip
+	lower := strings.ToLower(ip)
+	for _, scheme := range []string{"rtsp://", "http://", "https://"} {
+		if strings.HasPrefix(lower, scheme) {
+			ip = ip[len(scheme):]
+			break
+		}
+	}
+	if i := strings.IndexAny(ip, "/?#"); i >= 0 {
+		ip = ip[:i]
+	}
+	return strings.TrimSpace(ip)
+}
+
+// mediaHostOnly возвращает только хост из MediaMTX-адреса (без порта).
+func mediaHostOnly(mediaIP string) string {
+	host := normalizeMediaIP(mediaIP)
+	if host == "" {
+		return "127.0.0.1"
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return strings.Trim(host, "[]")
+	}
+	return host
+}
+
+// mediaHostPort возвращает "host:port", подставляя порт MediaMTX по умолчанию 8554,
+// если порт не указан явно.
+func mediaHostPort(mediaIP string) string {
+	host := normalizeMediaIP(mediaIP)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return host
+	}
+	h := strings.Trim(host, "[]")
+	return net.JoinHostPort(h, "8554")
 }
 
 // screenStreamURL строит RTSP-адрес трансляции экрана пользователя.
 // auth в формате "user:pass"; пустая строка — без авторизации.
 func screenStreamURL(mediaIP, nick, auth string) string {
-	host := normalizeMediaIP(mediaIP)
+	host := mediaHostPort(mediaIP)
 	nick = strings.TrimSpace(nick)
 	path := url.PathEscape(nick) + "_screen"
 
@@ -115,7 +152,7 @@ func screenStreamURL(mediaIP, nick, auth string) string {
 			userinfo = url.User(auth).String() + "@"
 		}
 	}
-	return fmt.Sprintf("rtsp://%s%s:8554/%s", userinfo, host, path)
+	return fmt.Sprintf("rtsp://%s%s/%s", userinfo, host, path)
 }
 
 // screenStreamDisplayURL — тот же адрес, но без логина/пароля: для интерфейса.

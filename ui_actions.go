@@ -1,7 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -138,6 +146,8 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		// После подключения/авто-переподключения оставляем активным не более
 		// одного Watch Party, чтобы в интерфейсе светилась одна кнопка 🍿.
 		a.leaveOtherWatchParties(a.primaryWatchPartyFileID())
+		// Авторегистрация по инвайт-ссылке: получаем персональный токен и пароль MediaMTX.
+		a.autoRegisterWithFileServer(false)
 		// Сразу после подключения отправляем актуальный пользовательский статус
 		// и восстанавливаем/сбрасываем флаг стрима [STREAM] в комментарии профиля.
 		status := a.cfg.UserStatus
@@ -197,6 +207,175 @@ func (a *App) currentMediaIP() string {
 // currentMediaAuth возвращает "user:pass" MediaMTX активного сервера.
 func (a *App) currentMediaAuth() string {
 	return strings.TrimSpace(a.activeServer().MediaMTXAuth)
+}
+
+// ---------- Авторегистрация на файловом сервере ----------
+
+type clientRegisterRequest struct {
+	Nick       string `json:"nick"`
+	CertFP     string `json:"cert_fp"`
+	InviteCode string `json:"invite_code"`
+}
+
+type clientRegisterResponse struct {
+	Nick       string `json:"nick"`
+	Token      string `json:"token"`
+	MTXAuth    string `json:"mtx_auth"`
+	PublicIP   string `json:"public_ip"`
+	MumblePort int    `json:"mumble_port"`
+	MTXPort    int    `json:"mtx_port"`
+	FilePort   int    `json:"file_port"`
+}
+
+func hostOnlyFromAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return mediaHostOnly(addr)
+}
+
+func replaceHostPort(addr string, port int) string {
+	host := hostOnlyFromAddr(addr)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if !validClientPort(port) {
+		port = InviteDefaultMTXPort
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func validClientPort(p int) bool {
+	return p >= 1 && p <= 65535
+}
+
+func (a *App) registerWithFileServer(srv ServerEntry, nick string) (clientRegisterResponse, error) {
+	var resp clientRegisterResponse
+	nick = strings.TrimSpace(nick)
+	invite := strings.TrimSpace(srv.InviteCode)
+	if nick == "" {
+		return resp, errors.New("не указан ник")
+	}
+	if invite == "" {
+		return resp, errors.New("не указан инвайт-код")
+	}
+	host := hostOnlyFromAddr(srv.MediaMTXIP)
+	if host == "" {
+		host = hostOnlyFromAddr(a.cfg.MediaMTXIP)
+	}
+	if host == "" {
+		host = hostOnlyFromAddr(srv.MumbleAddr)
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := srv.FileServerPort
+	if !validClientPort(port) {
+		port = InviteDefaultFilePort
+	}
+	base := "https://" + net.JoinHostPort(host, strconv.Itoa(port))
+
+	body, err := json.Marshal(clientRegisterRequest{
+		Nick:       nick,
+		CertFP:     ClientCertFingerprint(),
+		InviteCode: invite,
+	})
+	if err != nil {
+		return resp, err
+	}
+	client := &http.Client{
+		Timeout: 12 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	req, err := http.NewRequest(http.MethodPost, base+"/api/register", bytes.NewReader(body))
+	if err != nil {
+		return resp, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	httpResp, err := client.Do(req)
+	if err != nil {
+		return resp, fmt.Errorf("сервер регистрации недоступен: %w", err)
+	}
+	defer httpResp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64*1024))
+	if httpResp.StatusCode != http.StatusOK {
+		return resp, fmt.Errorf("регистрация отклонена (%s): %s", httpResp.Status, strings.TrimSpace(string(data)))
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return resp, fmt.Errorf("некорректный ответ регистрации: %w", err)
+	}
+	if strings.TrimSpace(resp.Token) == "" {
+		return resp, errors.New("сервер не выдал токен файлов")
+	}
+	return resp, nil
+}
+
+// autoRegisterWithFileServer регистрирует ник по инвайт-коду и сохраняет
+// персональные FileServerToken/MediaMTXAuth в config.json. При force=true
+// выполняется повторная регистрация (например, после ответа 401).
+func (a *App) autoRegisterWithFileServer(force bool) {
+	if a.cfg == nil {
+		return
+	}
+	if !force && time.Since(a.lastRegisterAttempt) < 3*time.Second {
+		return
+	}
+	if force && time.Since(a.lastRegisterAttempt) < 5*time.Second {
+		return
+	}
+	srv := a.activeServer()
+	if strings.TrimSpace(srv.InviteCode) == "" {
+		return
+	}
+	if !force && strings.TrimSpace(srv.FileServerToken) != "" {
+		return
+	}
+	if !a.registering.CompareAndSwap(false, true) {
+		return
+	}
+	a.lastRegisterAttempt = time.Now()
+	srvID := srv.ID
+	nick := strings.TrimSpace(a.cfg.Nickname)
+	go func() {
+		defer a.registering.Store(false)
+		resp, err := a.registerWithFileServer(srv, nick)
+		if err != nil || a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			idx := a.serverIndexByID(srvID)
+			if idx < 0 {
+				return
+			}
+			if strings.TrimSpace(resp.Token) != "" {
+				a.cfg.Servers[idx].FileServerToken = strings.TrimSpace(resp.Token)
+			}
+			if strings.TrimSpace(resp.MTXAuth) != "" {
+				a.cfg.Servers[idx].MediaMTXAuth = strings.TrimSpace(resp.MTXAuth)
+			}
+			if validClientPort(resp.FilePort) {
+				a.cfg.Servers[idx].FileServerPort = resp.FilePort
+			}
+			if validClientPort(resp.MTXPort) {
+				a.cfg.Servers[idx].MediaMTXIP = replaceHostPort(a.cfg.Servers[idx].MediaMTXIP, resp.MTXPort)
+			}
+			if validClientPort(resp.MumblePort) {
+				a.cfg.Servers[idx].MumbleAddr = replaceHostPort(a.cfg.Servers[idx].MumbleAddr, resp.MumblePort)
+			}
+			a.saveConfig()
+			a.updateServerUI()
+			a.syncP2PConfig()
+		})
+	}()
 }
 
 func (a *App) toggleStream() {

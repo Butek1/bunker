@@ -1138,7 +1138,7 @@ func (a *App) syncP2PConfig() {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	a.p2p.SetServer(normalizeMediaIP(host), srv.FileServerPort, srv.FileServerToken)
+	a.p2p.SetServer(mediaHostOnly(host), srv.FileServerPort, srv.FileServerToken)
 }
 
 func (a *App) getFileCard(id string) fileCardRuntime {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,6 +19,105 @@ type ServerEntry struct {
 	MediaMTXAuth    string `json:"MediaMTXAuth"` // "user:pass" для RTSP, пусто — без авторизации
 	FileServerPort  int    `json:"FileServerPort"`
 	FileServerToken string `json:"FileServerToken"`
+	InviteCode      string `json:"InviteCode"`
+}
+
+// Порты по умолчанию для инвайт-ссылок md://IP:64738:8554:8443/CODE.
+const (
+	InviteDefaultMumblePort = 64738
+	InviteDefaultMTXPort    = 8554
+	InviteDefaultFilePort   = 8443
+)
+
+// InviteLink — разобранная умная инвайт-ссылка md://IP:MumblePort:MTXPort:FilePort/CODE.
+type InviteLink struct {
+	IP         string
+	Host       string
+	MumblePort int
+	MTXPort    int
+	FilePort   int
+	Code       string
+}
+
+// parseInviteLink разбирает md://IP:64738:8554:8443/INV-1234 и сокращённый
+// вариант md://IP/INV-1234 (порты по умолчанию 64738, 8554, 8443).
+func parseInviteLink(raw string) (InviteLink, error) {
+	var link InviteLink
+	raw = strings.TrimSpace(raw)
+	if len(raw) < len("md://") || !strings.EqualFold(raw[:len("md://")], "md://") {
+		return link, errors.New("ссылка должна начинаться с md://")
+	}
+	rest := raw[len("md://"):]
+	slash := strings.Index(rest, "/")
+	if slash < 0 {
+		return link, errors.New("в ссылке нет кода приглашения")
+	}
+	authority := strings.TrimSpace(rest[:slash])
+	code := strings.TrimSpace(rest[slash+1:])
+	if i := strings.IndexAny(code, "?#"); i >= 0 {
+		code = code[:i]
+	}
+	code = strings.Trim(strings.TrimSpace(code), "/")
+	if authority == "" || code == "" {
+		return link, errors.New("ссылка должна содержать IP и код приглашения")
+	}
+
+	host := ""
+	ports := []string{}
+	if strings.HasPrefix(authority, "[") {
+		end := strings.Index(authority, "]")
+		if end < 0 {
+			return link, errors.New("некорректный IPv6-адрес в ссылке")
+		}
+		host = authority[1:end]
+		tail := authority[end+1:]
+		if tail != "" {
+			if !strings.HasPrefix(tail, ":") {
+				return link, errors.New("некорректные порты в ссылке")
+			}
+			ports = strings.Split(tail[1:], ":")
+			if len(ports) != 3 {
+				return link, errors.New("ожидается формат md://IP:mumble_port:mtx_port:file_port/CODE")
+			}
+		}
+	} else {
+		parts := strings.Split(authority, ":")
+		switch len(parts) {
+		case 1:
+			host = parts[0]
+		case 4:
+			host = parts[0]
+			ports = parts[1:]
+		default:
+			return link, errors.New("ожидается формат md://IP:mumble_port:mtx_port:file_port/CODE")
+		}
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || strings.ContainsAny(host, " \t\r\n") {
+		return link, errors.New("некорректный IP или домен в ссылке")
+	}
+
+	mumblePort, mtxPort, filePort := InviteDefaultMumblePort, InviteDefaultMTXPort, InviteDefaultFilePort
+	if len(ports) == 3 {
+		vals := make([]int, 3)
+		for i, p := range ports {
+			n, err := strconv.Atoi(strings.TrimSpace(p))
+			if err != nil || n < 1 || n > 65535 {
+				return link, fmt.Errorf("некорректный порт в ссылке: %q", p)
+			}
+			vals[i] = n
+		}
+		mumblePort, mtxPort, filePort = vals[0], vals[1], vals[2]
+	}
+	link = InviteLink{
+		IP:         host,
+		Host:       host,
+		MumblePort: mumblePort,
+		MTXPort:    mtxPort,
+		FilePort:   filePort,
+		Code:       code,
+	}
+	return link, nil
 }
 
 // Config хранит все пользовательские настройки MiniDiscord.
@@ -270,6 +371,7 @@ func normalizeConfig(c *Config) {
 			s.FileServerPort = 8443
 		}
 		s.FileServerToken = strings.TrimSpace(s.FileServerToken)
+		s.InviteCode = strings.TrimSpace(s.InviteCode)
 	}
 	c.ActiveServerID = strings.TrimSpace(c.ActiveServerID)
 	activeIdx := -1

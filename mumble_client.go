@@ -4,9 +4,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -975,6 +977,17 @@ func (m *MumbleClient) rebuildRoster(c *gumble.Client) {
 // clientCertPath возвращает путь к файлу клиентского сертификата рядом с config.json (и exe).
 func clientCertPath() string {
 	return filepath.Join(filepath.Dir(configPath()), "client_cert.pem")
+}
+
+// ClientCertFingerprint возвращает SHA-256 отпечаток постоянного клиентского
+// сертификата (нижний hex). Используется для привязки ника при регистрации на сервере.
+func ClientCertFingerprint() string {
+	cert, err := loadOrCreateClientCert()
+	if err != nil || len(cert.Certificate) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(cert.Certificate[0])
+	return hex.EncodeToString(sum[:])
 }
 
 // loadOrCreateClientCert загружает постоянный самоподписанный клиентский сертификат
