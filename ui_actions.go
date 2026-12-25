@@ -209,6 +209,43 @@ func (a *App) applyRegisterResponse(srvID string, resp clientRegisterResponse) b
 	return true
 }
 
+// isMumbleAuthFailure сообщает, что ошибка подключения связана с неверным
+// паролем или запретом доступа. В этом случае автоматическое переподключение
+// опасно: частые попытки с неверным паролем могут привести к IP-бану (Global ban)
+// на сервере Mumble.
+func isMumbleAuthFailure(reason string) bool {
+	r := strings.ToLower(reason)
+	for _, needle := range []string{
+		"invalid server password",
+		"wrong password",
+		"incorrect server password",
+		"incorrect user credentials",
+		"permissiondenied",
+		"permission denied",
+		"global ban",
+		"globalban",
+	} {
+		if strings.Contains(r, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// mumbleAuthFailureStatus возвращает понятное пользователю пояснение для
+// фатальной ошибки аутентификации/доступа без запуска автопереподключения.
+func mumbleAuthFailureStatus(reason string) string {
+	r := strings.ToLower(reason)
+	switch {
+	case strings.Contains(r, "global ban") || strings.Contains(r, "globalban"):
+		return "Подключение остановлено: сервер выдал глобальный бан (Global ban). Автопереподключение отключено — проверьте ник и настройки сервера."
+	case strings.Contains(r, "permissiondenied") || strings.Contains(r, "permission denied"):
+		return "Сервер отклонил подключение (PermissionDenied). Автопереподключение отключено — проверьте ник и пароль сервера."
+	default:
+		return "Неверный пароль сервера Mumble. Автопереподключение отключено — проверьте пароль в настройках сервера."
+	}
+}
+
 // setStatusNote задаёт/сбрасывает дополнительное сообщение в строке статуса.
 func (a *App) setStatusNote(text string, isError bool) {
 	a.statusNote = text
@@ -253,19 +290,34 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		}()
 	} else {
 		a.connected = false
+		authFailure := !a.closing.Load() && isMumbleAuthFailure(reason)
+		if authFailure {
+			// Неверный пароль/запрет доступа: не повторяем подключение, чтобы
+			// не спровоцировать автоматический IP-бан (Global ban) на Mumble.
+			a.cancelAutoReconnect()
+			reconnect = false
+		}
 		if reason != "" && !a.closing.Load() {
-			// Фоновая попытка подключения, авто-вход, автопереподключение или
-			// неожиданный обрыв: не показываем модальное окно, а пишем статус
-			// и повторяем подключение в фоне.
-			shouldRetry := background || wasConnected || autoOnline
-			if shouldRetry {
-				if !reconnect {
-					a.scheduleAutoReconnect()
-				}
-				a.statusNote = "Не удалось подключиться к Mumble: сервер недоступен"
+			if authFailure {
+				a.statusNote = mumbleAuthFailureStatus(reason)
 				a.statusNoteErr = true
-			} else if !a.reconnectActive {
-				dialog.ShowError(errors.New(reason), a.win)
+				if !background && !wasConnected && !autoOnline && !a.reconnectActive {
+					dialog.ShowError(errors.New(a.statusNote), a.win)
+				}
+			} else {
+				// Фоновая попытка подключения, авто-вход, автопереподключение или
+				// неожиданный обрыв: не показываем модальное окно, а пишем статус
+				// и повторяем подключение в фоне.
+				shouldRetry := background || wasConnected || autoOnline
+				if shouldRetry {
+					if !reconnect {
+						a.scheduleAutoReconnect()
+					}
+					a.statusNote = "Не удалось подключиться к Mumble: сервер недоступен"
+					a.statusNoteErr = true
+				} else if !a.reconnectActive {
+					dialog.ShowError(errors.New(reason), a.win)
+				}
 			}
 		}
 		a.connectBackground = false
