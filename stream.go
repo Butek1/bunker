@@ -36,6 +36,7 @@ var streamEncoders = []string{
 	"NVENC H.264",
 	"NVENC H.265",
 	"AMF H.264",
+	"AMF H.265",
 }
 
 // isSupportedEncoder сообщает, поддерживается ли указанное имя кодировщика.
@@ -60,7 +61,9 @@ func codecArgs(encoder string) ([]string, error) {
 	case "NVENC H.265":
 		return []string{"-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1"}, nil
 	case "AMF H.264":
-		return []string{"-c:v", "h264_amf", "-usage", "ultralowlatency"}, nil
+		return []string{"-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr", "-header_insertion_mode", "idr"}, nil
+	case "AMF H.265":
+		return []string{"-c:v", "hevc_amf", "-quality", "speed", "-rc", "cbr", "-header_insertion_mode", "idr"}, nil
 	default:
 		return nil, fmt.Errorf("неизвестный кодировщик: %s", encoder)
 	}
@@ -177,8 +180,16 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 		"-flags", "low_delay",
 		"-i", "desktop",
 	}
+	var vfParts []string
 	if vf := streamScaleFilter(s.Resolution); vf != "" {
-		args = append(args, "-vf", vf)
+		vfParts = append(vfParts, vf)
+	}
+	if s.Encoder == "AMF H.264" || s.Encoder == "AMF H.265" {
+		// AMD VCN ожидает на входе nv12, а не bgra от gdigrab.
+		vfParts = append(vfParts, "format=nv12")
+	}
+	if len(vfParts) > 0 {
+		args = append(args, "-vf", strings.Join(vfParts, ","))
 	}
 	args = append(args, codec...)
 	args = append(args,

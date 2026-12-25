@@ -95,6 +95,61 @@ func TestBuildFFmpegArgsUsesRTSPOverTCP(t *testing.T) {
 	}
 }
 
+func TestAMFEncodersAndPixelFormat(t *testing.T) {
+	idxH264 := slices.Index(streamEncoders, "AMF H.264")
+	idxH265 := slices.Index(streamEncoders, "AMF H.265")
+	if idxH264 < 0 || idxH265 != idxH264+1 {
+		t.Fatalf("AMF H.265 должен идти сразу после AMF H.264: %v", streamEncoders)
+	}
+
+	for _, tc := range []struct {
+		encoder string
+		codec   string
+	}{
+		{"AMF H.264", "h264_amf"},
+		{"AMF H.265", "hevc_amf"},
+	} {
+		codec, err := codecArgs(tc.encoder)
+		if err != nil {
+			t.Fatalf("codecArgs(%s): %v", tc.encoder, err)
+		}
+		want := []string{"-c:v", tc.codec, "-quality", "speed", "-rc", "cbr", "-header_insertion_mode", "idr"}
+		if !slices.Equal(codec, want) {
+			t.Fatalf("codecArgs(%s) = %v, ожидалось %v", tc.encoder, codec, want)
+		}
+
+		args, _, err := buildFFmpegArgs(StreamSettings{
+			FPS:        30,
+			Bitrate:    2500,
+			Encoder:    tc.encoder,
+			Resolution: "auto",
+			MediaIP:    "127.0.0.1",
+			Nick:       "user1",
+		})
+		if err != nil {
+			t.Fatalf("buildFFmpegArgs(%s): %v", tc.encoder, err)
+		}
+		if !containsArgPair(args, "-vf", "format=nv12") {
+			t.Fatalf("для %s нужен -vf format=nv12: %v", tc.encoder, args)
+		}
+
+		args, _, err = buildFFmpegArgs(StreamSettings{
+			FPS:        30,
+			Bitrate:    2500,
+			Encoder:    tc.encoder,
+			Resolution: "1280x720",
+			MediaIP:    "127.0.0.1",
+			Nick:       "user1",
+		})
+		if err != nil {
+			t.Fatalf("buildFFmpegArgs(%s, 720p): %v", tc.encoder, err)
+		}
+		if !containsArgPair(args, "-vf", "scale=1280:720:flags=fast_bilinear,format=nv12") {
+			t.Fatalf("для %s с 720p нужен scale+format=nv12: %v", tc.encoder, args)
+		}
+	}
+}
+
 func TestBuildFFmpegArgsResolution(t *testing.T) {
 	args, _, err := buildFFmpegArgs(StreamSettings{
 		FPS:        30,
