@@ -1389,7 +1389,7 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 		if strings.EqualFold(pass, "off") {
 			pass = ""
 		}
-		murmurUpdated, saveErr, updErr := s.setMumblePass(pass)
+		murmurPath, saveErr, updErr := s.setMumblePass(pass)
 		if saveErr != nil {
 			fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
 		} else if pass == "" {
@@ -1397,8 +1397,8 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 		} else {
 			fmt.Fprintln(out, "Пароль Mumble сохранён.")
 		}
-		if murmurUpdated {
-			fmt.Fprintln(out, "murmur.ini обновлён (резервная копия murmur.ini.bak)")
+		if murmurPath != "" {
+			fmt.Fprintf(out, "%s обновлён (резервная копия %s.bak)\n", murmurPath, murmurPath)
 		}
 		if updErr != nil {
 			fmt.Fprintf(out, "Ошибка обновления murmur.ini: %v\n", updErr)
@@ -1430,17 +1430,17 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 			fmt.Fprintln(out, "Ошибка: порты должны быть целыми числами 1..65535")
 			return
 		}
-		murmurUpdated, mtxUpdated, saveErr, updErrs := s.setPorts(mp, tp, fp)
+		murmurPath, mtxPath, saveErr, updErrs := s.setPorts(mp, tp, fp)
 		if saveErr != nil {
 			fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
 		} else {
 			fmt.Fprintf(out, "Порты сохранены: Mumble %d, MediaMTX %d, файлы %d\n", mp, tp, fp)
 		}
-		if murmurUpdated {
-			fmt.Fprintln(out, "murmur.ini обновлён (резервная копия murmur.ini.bak)")
+		if murmurPath != "" {
+			fmt.Fprintf(out, "%s обновлён (резервная копия %s.bak)\n", murmurPath, murmurPath)
 		}
-		if mtxUpdated {
-			fmt.Fprintln(out, "mediamtx.yml обновлён (резервная копия mediamtx.yml.bak)")
+		if mtxPath != "" {
+			fmt.Fprintf(out, "%s обновлён (резервная копия %s.bak)\n", mtxPath, mtxPath)
 		}
 		for _, e := range updErrs {
 			if e != nil {
@@ -1530,8 +1530,8 @@ func consoleHelp() string {
 		"  clear                            — удалить все файлы и очистить хранилище\n" +
 		"  del <ID>                         — удалить файл по ID\n" +
 		"  setip <IP или домен>             — сохранить внешний IP сервера\n" +
-		"  setports <mumble> <mtx> <files>  — сохранить порты и обновить murmur.ini/mediamtx.yml\n" +
-		"  setmumblepass <пароль> | off     — сохранить пароль Mumble и обновить murmur.ini\n" +
+		"  setports <mumble> <mtx> <files>  — сохранить порты и обновить mumble-server.ini/mediamtx.yml\n" +
+		"  setmumblepass <пароль> | off     — сохранить пароль Mumble и обновить mumble-server.ini\n" +
 		"  invite [ip] [активаций]          — создать инвайт-ссылку md://...\n" +
 		"  invites                          — показать активные инвайты\n" +
 		"  users                            — показать зарегистрированных друзей\n" +
@@ -1876,8 +1876,43 @@ func (s *fileServer) setPublicIP(ip string) error {
 	return s.persistConfigSnapshot(snap)
 }
 
-// setMumblePass сохраняет пароль Mumble и обновляет serverpassword= в murmur.ini.
-func (s *fileServer) setMumblePass(pass string) (bool, error, error) {
+// findMurmurIniPath ищет конфигурацию Mumble в рабочих каталогах сервера.
+// Возвращает пустую строку, если ни один из файлов не найден.
+func (s *fileServer) findMurmurIniPath() string {
+	dir := s.baseDirPath()
+	candidates := []string{
+		filepath.Join(dir, "Mumble", "server", "mumble-server.ini"),
+		filepath.Join(dir, "Mumble", "server", "murmur.ini"),
+		filepath.Join(dir, "mumble-server.ini"),
+		filepath.Join(dir, "murmur.ini"),
+	}
+	for _, path := range candidates {
+		if fileExists(path) {
+			return path
+		}
+	}
+	return ""
+}
+
+// findMediaMTXYmlPath ищет конфигурацию MediaMTX в рабочих каталогах сервера.
+// Возвращает пустую строку, если ни один из файлов не найден.
+func (s *fileServer) findMediaMTXYmlPath() string {
+	dir := s.baseDirPath()
+	candidates := []string{
+		filepath.Join(dir, "mediamtx_v1.22.0", "mediamtx.yml"),
+		filepath.Join(dir, "mediamtx.yml"),
+	}
+	for _, path := range candidates {
+		if fileExists(path) {
+			return path
+		}
+	}
+	return ""
+}
+
+// setMumblePass сохраняет пароль Mumble и обновляет serverpassword= в найденном
+// конфигурационном файле Mumble. Возвращает путь обновлённого файла (или "").
+func (s *fileServer) setMumblePass(pass string) (string, error, error) {
 	pass = strings.TrimSpace(pass)
 	pass = strings.ReplaceAll(pass, "\r", "")
 	pass = strings.ReplaceAll(pass, "\n", "")
@@ -1890,17 +1925,16 @@ func (s *fileServer) setMumblePass(pass string) (bool, error, error) {
 	s.cfgMu.Unlock()
 
 	saveErr := s.persistConfigSnapshot(snap)
-	murmurUpdated := false
+	murmurUpdatedPath := ""
 	var updErr error
-	murmurPath := filepath.Join(s.baseDirPath(), "murmur.ini")
-	if fileExists(murmurPath) {
+	if murmurPath := s.findMurmurIniPath(); murmurPath != "" {
 		if err := updateMurmurPassword(murmurPath, pass); err != nil {
-			updErr = fmt.Errorf("murmur.ini: %w", err)
+			updErr = fmt.Errorf("%s: %w", murmurPath, err)
 		} else {
-			murmurUpdated = true
+			murmurUpdatedPath = murmurPath
 		}
 	}
-	return murmurUpdated, saveErr, updErr
+	return murmurUpdatedPath, saveErr, updErr
 }
 
 func (s *fileServer) baseDirPath() string {
@@ -1913,8 +1947,9 @@ func (s *fileServer) baseDirPath() string {
 	return "."
 }
 
-// setPorts сохраняет порты и обновляет murmur.ini/mediamtx.yml (если они есть).
-func (s *fileServer) setPorts(mumblePort, mtxPort, filePort int) (bool, bool, error, []error) {
+// setPorts сохраняет порты и обновляет найденные конфигурации Mumble и MediaMTX.
+// Возвращает пути обновлённых файлов (или "" для ненайденных).
+func (s *fileServer) setPorts(mumblePort, mtxPort, filePort int) (string, string, error, []error) {
 	s.cfgMu.Lock()
 	s.mumblePort = mumblePort
 	s.mtxPort = mtxPort
@@ -1924,28 +1959,25 @@ func (s *fileServer) setPorts(mumblePort, mtxPort, filePort int) (bool, bool, er
 
 	saveErr := s.persistConfigSnapshot(snap)
 
-	dir := s.baseDirPath()
 	var updErrs []error
-	murmurUpdated := false
-	mtxUpdated := false
+	murmurUpdatedPath := ""
+	mtxUpdatedPath := ""
 
-	murmurPath := filepath.Join(dir, "murmur.ini")
-	if fileExists(murmurPath) {
+	if murmurPath := s.findMurmurIniPath(); murmurPath != "" {
 		if err := updateMurmurIni(murmurPath, mumblePort); err != nil {
-			updErrs = append(updErrs, fmt.Errorf("murmur.ini: %w", err))
+			updErrs = append(updErrs, fmt.Errorf("%s: %w", murmurPath, err))
 		} else {
-			murmurUpdated = true
+			murmurUpdatedPath = murmurPath
 		}
 	}
-	mtxPath := filepath.Join(dir, "mediamtx.yml")
-	if fileExists(mtxPath) {
+	if mtxPath := s.findMediaMTXYmlPath(); mtxPath != "" {
 		if err := updateMediaMTXPorts(mtxPath, mtxPort); err != nil {
-			updErrs = append(updErrs, fmt.Errorf("mediamtx.yml: %w", err))
+			updErrs = append(updErrs, fmt.Errorf("%s: %w", mtxPath, err))
 		} else {
-			mtxUpdated = true
+			mtxUpdatedPath = mtxPath
 		}
 	}
-	return murmurUpdated, mtxUpdated, saveErr, updErrs
+	return murmurUpdatedPath, mtxUpdatedPath, saveErr, updErrs
 }
 
 func generateInviteCode() string {
@@ -2099,8 +2131,8 @@ func (s *fileServer) syncMediaMTXUsers(users map[string]*serverUser) error {
 	if strings.TrimSpace(s.configPath) == "" && strings.TrimSpace(s.baseDir) == "" {
 		return nil
 	}
-	path := filepath.Join(s.baseDirPath(), "mediamtx.yml")
-	if !fileExists(path) {
+	path := s.findMediaMTXYmlPath()
+	if path == "" {
 		return nil
 	}
 	return updateMediaMTXUsers(path, users)

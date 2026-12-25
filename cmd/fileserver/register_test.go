@@ -18,17 +18,30 @@ const registerTestMasterToken = "master-test-token"
 
 func newRegisterTestServer(t *testing.T) (*fileServer, *httptest.Server, string) {
 	t.Helper()
+	return newRegisterTestServerAt(t, filepath.Join("murmur.ini"), filepath.Join("mediamtx.yml"))
+}
+
+func newRegisterTestServerAt(t *testing.T, murmurRel, mtxRel string) (*fileServer, *httptest.Server, string) {
+	t.Helper()
 	dir := t.TempDir()
 	uploads := filepath.Join(dir, "uploads")
 	if err := os.MkdirAll(uploads, 0o755); err != nil {
 		t.Fatalf("mkdir uploads: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "murmur.ini"), []byte("# murmur\nport=64738\n"), 0o644); err != nil {
-		t.Fatalf("write murmur.ini: %v", err)
+	murmurPath := filepath.Join(dir, murmurRel)
+	if err := os.MkdirAll(filepath.Dir(murmurPath), 0o755); err != nil {
+		t.Fatalf("mkdir murmur dir: %v", err)
+	}
+	if err := os.WriteFile(murmurPath, []byte("# murmur\nport=64738\nserverpassword=oldpass\n"), 0o644); err != nil {
+		t.Fatalf("write %s: %v", murmurPath, err)
+	}
+	mtxPath := filepath.Join(dir, mtxRel)
+	if err := os.MkdirAll(filepath.Dir(mtxPath), 0o755); err != nil {
+		t.Fatalf("mkdir mediamtx dir: %v", err)
 	}
 	mtx := "rtspAddress: :8554\n\nauthInternalUsers:\n  - user: any\n    pass:\n    permissions:\n      - action: publish\n\npaths:\n  all_others:\n"
-	if err := os.WriteFile(filepath.Join(dir, "mediamtx.yml"), []byte(mtx), 0o644); err != nil {
-		t.Fatalf("write mediamtx.yml: %v", err)
+	if err := os.WriteFile(mtxPath, []byte(mtx), 0o644); err != nil {
+		t.Fatalf("write %s: %v", mtxPath, err)
 	}
 	srv := &fileServer{
 		token:        registerTestMasterToken,
@@ -450,5 +463,73 @@ func TestSetMumblePassUpdatesMurmurAndRegisterResponse(t *testing.T) {
 	}
 	if strings.Contains(string(murmur), "NewSecret42") {
 		t.Fatalf("старый пароль остался в murmur.ini: %s", murmur)
+	}
+}
+
+func TestNestedMumbleAndMediaMTXConfigPaths(t *testing.T) {
+	murmurRel := filepath.Join("Mumble", "server", "mumble-server.ini")
+	mtxRel := filepath.Join("mediamtx_v1.22.0", "mediamtx.yml")
+	srv, ts, dir := newRegisterTestServerAt(t, murmurRel, mtxRel)
+	murmurPath := filepath.Join(dir, murmurRel)
+	mtxPath := filepath.Join(dir, mtxRel)
+
+	if got := srv.findMurmurIniPath(); got != murmurPath {
+		t.Fatalf("findMurmurIniPath вернул %q, ожидался %q", got, murmurPath)
+	}
+	if got := srv.findMediaMTXYmlPath(); got != mtxPath {
+		t.Fatalf("findMediaMTXYmlPath вернул %q, ожидался %q", got, mtxPath)
+	}
+
+	out := consoleRun(srv, "setports 64739 18554 9443")
+	if !strings.Contains(out, murmurPath) || !strings.Contains(out, murmurPath+".bak") {
+		t.Fatalf("setports не вывел путь/bak файла Mumble: %s", out)
+	}
+	if !strings.Contains(out, mtxPath) || !strings.Contains(out, mtxPath+".bak") {
+		t.Fatalf("setports не вывел путь/bak файла MediaMTX: %s", out)
+	}
+	murmur, _ := os.ReadFile(murmurPath)
+	if !strings.Contains(string(murmur), "port=64739") {
+		t.Fatalf("порт Mumble не обновлён в %s: %s", murmurPath, murmur)
+	}
+	mtx, _ := os.ReadFile(mtxPath)
+	if !strings.Contains(string(mtx), "rtspAddress: :18554") {
+		t.Fatalf("порт MediaMTX не обновлён в %s: %s", mtxPath, mtx)
+	}
+	if _, err := os.Stat(murmurPath + ".bak"); err != nil {
+		t.Fatalf("нет резервной копии Mumble: %v", err)
+	}
+	if _, err := os.Stat(mtxPath + ".bak"); err != nil {
+		t.Fatalf("нет резервной копии MediaMTX: %v", err)
+	}
+
+	out = consoleRun(srv, "setmumblepass NestedSecret")
+	if !strings.Contains(out, murmurPath) || !strings.Contains(out, murmurPath+".bak") {
+		t.Fatalf("setmumblepass не вывел путь/bak файла Mumble: %s", out)
+	}
+	murmur, _ = os.ReadFile(murmurPath)
+	if !strings.Contains(string(murmur), "serverpassword=NestedSecret") {
+		t.Fatalf("пароль Mumble не обновлён в %s: %s", murmurPath, murmur)
+	}
+
+	out = consoleRun(srv, "invite")
+	code := regexp.MustCompile(`INV-[A-Z0-9]+`).FindString(out)
+	if code == "" {
+		t.Fatalf("инвайт не создан: %s", out)
+	}
+	status, data := postJSON(t, ts.Client(), ts.URL+"/api/register", "", registerRequest{
+		Nick:       "nesteduser",
+		CertFP:     "cert-nested",
+		InviteCode: code,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("register nesteduser status %d: %s", status, data)
+	}
+	mtx, _ = os.ReadFile(mtxPath)
+	if !strings.Contains(string(mtx), "user: nesteduser") {
+		t.Fatalf("пользователь не добавлен в %s: %s", mtxPath, mtx)
+	}
+	cfg := loadServerConfig(filepath.Join(dir, "fileserver.json"))
+	if u := cfg.Users["nesteduser"]; u == nil || !strings.Contains(string(mtx), "pass: "+u.MTXPass) {
+		t.Fatalf("пароль MediaMTX пользователя не синхронизирован в %s: %s", mtxPath, mtx)
 	}
 }

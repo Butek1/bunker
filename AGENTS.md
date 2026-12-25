@@ -24,6 +24,12 @@
 - `ui_chat.go` — лента чата, карточки файлов, фоновый опрос `/api/files` и вставка новых файлов в хронологическом порядке.
 - `ui_layout.go`, `ui_servers.go`, `ui_actions.go`, `ui_settings.go`, `ui_widgets.go` — интерфейс Fyne в тёмной теме Discord; в `ui_actions.go` — автопереподключение к Mumble при неожиданном обрыве связи.
 
+## Рабочие каталоги сервера
+- `fileserver.exe` ищет конфигурацию Mumble относительно своей рабочей папки (`-dir`) в порядке:
+  `Mumble\server\mumble-server.ini`, `Mumble\server\murmur.ini`, `mumble-server.ini`, `murmur.ini`.
+- Конфигурация MediaMTX ищется в порядке: `mediamtx_v1.22.0\mediamtx.yml`, `mediamtx.yml`.
+- Команды консоли `setports`, `setmumblepass`, а также регистрация друзей (`syncMediaMTXUsers`) автоматически обновляют найденные файлы с резервными копиями `.bak`.
+
 ## Правила работы с кодом
 - Всегда сохранять `.go` файлы строго в UTF-8 без BOM.
 - Любые обновления UI из фоновых горутин оборачивать в `fyne.Do(func() { ... })`.
