@@ -12,6 +12,8 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -160,9 +162,52 @@ func (a *App) selectServer(id string) {
 	a.startConnect()
 }
 
-// showServerDialog открывает диалог добавления (existing == nil) или изменения сервера.
+// showServerDialog открывает широкое окно добавления (existing == nil)
+// или изменения сервера. В отличие от модального диалога Fyne, это отдельное
+// окно ОС, которое пользователь может свободно растягивать по ширине и высоте.
 func (a *App) showServerDialog(existing *ServerEntry) {
+	if a.closing.Load() {
+		return
+	}
 	isEdit := existing != nil
+
+	title := "Добавить сервер"
+	if isEdit {
+		title = "Изменить сервер"
+	}
+
+	// Закрываем предыдущее окно сервера, если оно уже открыто.
+	if a.serverWin != nil {
+		old := a.serverWin
+		a.serverWin = nil
+		old.Close()
+	}
+
+	winW := a.cfg.ServerWinW
+	winH := a.cfg.ServerWinH
+	if winW < 480 {
+		winW = 680
+	}
+	if winH < 320 {
+		winH = 600
+	}
+	w := a.fyneApp.NewWindow(title)
+	a.serverWin = w
+	w.SetFixedSize(false)
+	w.Resize(fyne.NewSize(float32(winW), float32(winH)))
+	w.SetOnClosed(func() {
+		if sz := w.Canvas().Size(); sz.Width >= 480 && sz.Height >= 320 {
+			nw, nh := int(sz.Width), int(sz.Height)
+			if a.cfg.ServerWinW != nw || a.cfg.ServerWinH != nh {
+				a.cfg.ServerWinW = nw
+				a.cfg.ServerWinH = nh
+				a.saveConfig()
+			}
+		}
+		if a.serverWin == w {
+			a.serverWin = nil
+		}
+	})
 
 	inviteEntry := widget.NewEntry()
 	inviteEntry.SetPlaceHolder("md://IP:64738:8554:8443/INV-XXXX")
@@ -221,12 +266,12 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	}
 	fillInviteBtn := widget.NewButton("Заполнить из инвайта", func() {
 		if !applyInvite() {
-			dialog.ShowError(fmt.Errorf("некорректная инвайт-ссылка md://..."), a.win)
+			dialog.ShowError(fmt.Errorf("некорректная инвайт-ссылка md://..."), w)
 		}
 	})
 	inviteRow := container.NewBorder(nil, nil, nil, fillInviteBtn, inviteEntry)
 
-	content := container.NewVBox(
+	form := container.New(layout.NewFormLayout(),
 		widget.NewLabel("Инвайт-ссылка (md://...):"),
 		inviteRow,
 		widget.NewLabel("Код приглашения (InviteCode):"),
@@ -247,42 +292,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		fileTokenEntry,
 	)
 
-	title := "Добавить сервер"
-	if isEdit {
-		title = "Изменить сервер"
-	}
-
-	var dlg *dialog.ConfirmDialog
-	mediaEntry.OnSubmitted = func(string) {
-		if dlg != nil {
-			dlg.Confirm()
-		}
-	}
-	authEntry.OnSubmitted = mediaEntry.OnSubmitted
-	mumblePassEntry.OnSubmitted = mediaEntry.OnSubmitted
-	filePortEntry.OnSubmitted = mediaEntry.OnSubmitted
-	fileTokenEntry.OnSubmitted = mediaEntry.OnSubmitted
-
-	// Кнопка удаления внутри диалога редактирования.
-	if isEdit {
-		if len(a.cfg.Servers) > 1 {
-			delBtn := widget.NewButton("Удалить сервер", nil)
-			delBtn.Importance = widget.DangerImportance
-			delID := existing.ID
-			delBtn.OnTapped = func() {
-				if dlg != nil {
-					dlg.Hide()
-				}
-				a.confirmDeleteServer(delID)
-			}
-			content.Add(delBtn)
-		}
-	}
-
-	dlg = dialog.NewCustomConfirm(title, "Сохранить", "Отмена", content, func(ok bool) {
-		if !ok {
-			return
-		}
+	submit := func() {
 		name := strings.TrimSpace(nameEntry.Text)
 		addr := strings.TrimSpace(addrEntry.Text)
 		media := strings.TrimSpace(mediaEntry.Text)
@@ -307,30 +317,30 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		}
 		if isEdit {
 			idx := a.serverIndexByID(existing.ID)
-			if idx < 0 {
-				return
+			if idx >= 0 {
+				if name == "" {
+					name = a.cfg.Servers[idx].Name
+				}
+				a.cfg.Servers[idx].Name = name
+				a.cfg.Servers[idx].MumbleAddr = addr
+				a.cfg.Servers[idx].MediaMTXIP = media
+				a.cfg.Servers[idx].MediaMTXAuth = auth
+				a.cfg.Servers[idx].FileServerPort = filePort
+				a.cfg.Servers[idx].FileServerToken = fileToken
+				a.cfg.Servers[idx].InviteCode = inviteCode
+				a.cfg.Servers[idx].MumblePass = mumblePass
+				if a.cfg.ActiveServerID == existing.ID {
+					a.cfg.MumbleAddr = addr
+					a.cfg.MediaMTXIP = media
+				}
+				a.saveConfig()
+				a.updateServerUI()
+				if a.selectedID == "" {
+					a.showEmptySelection()
+				}
+				a.setStatusNote(fmt.Sprintf("Сервер «%s» сохранён", name), false)
 			}
-			if name == "" {
-				name = a.cfg.Servers[idx].Name
-			}
-			a.cfg.Servers[idx].Name = name
-			a.cfg.Servers[idx].MumbleAddr = addr
-			a.cfg.Servers[idx].MediaMTXIP = media
-			a.cfg.Servers[idx].MediaMTXAuth = auth
-			a.cfg.Servers[idx].FileServerPort = filePort
-			a.cfg.Servers[idx].FileServerToken = fileToken
-			a.cfg.Servers[idx].InviteCode = inviteCode
-			a.cfg.Servers[idx].MumblePass = mumblePass
-			if a.cfg.ActiveServerID == existing.ID {
-				a.cfg.MumbleAddr = addr
-				a.cfg.MediaMTXIP = media
-			}
-			a.saveConfig()
-			a.updateServerUI()
-			if a.selectedID == "" {
-				a.showEmptySelection()
-			}
-			a.setStatusNote(fmt.Sprintf("Сервер «%s» сохранён", name), false)
+			w.Close()
 			return
 		}
 
@@ -351,10 +361,44 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		a.saveConfig()
 		a.updateServerUI()
 		a.setStatusNote(fmt.Sprintf("Сервер «%s» добавлен — нажмите на него, чтобы подключиться", name), false)
-	}, a.win)
+		w.Close()
+	}
 
-	dlg.Show()
-	a.win.Canvas().Focus(nameEntry)
+	onSubmitted := func(string) { submit() }
+	mediaEntry.OnSubmitted = onSubmitted
+	authEntry.OnSubmitted = onSubmitted
+	mumblePassEntry.OnSubmitted = onSubmitted
+	filePortEntry.OnSubmitted = onSubmitted
+	fileTokenEntry.OnSubmitted = onSubmitted
+	nameEntry.OnSubmitted = onSubmitted
+	addrEntry.OnSubmitted = onSubmitted
+	inviteEntry.OnSubmitted = onSubmitted
+	inviteCodeEntry.OnSubmitted = onSubmitted
+
+	cancelBtn := widget.NewButtonWithIcon("Отмена", theme.CancelIcon(), func() { w.Close() })
+	saveBtn := widget.NewButtonWithIcon("Сохранить", theme.ConfirmIcon(), submit)
+	saveBtn.Importance = widget.HighImportance
+
+	bottomObjs := make([]fyne.CanvasObject, 0, 4)
+	if isEdit && len(a.cfg.Servers) > 1 {
+		delID := existing.ID
+		delBtn := widget.NewButtonWithIcon("Удалить сервер", theme.DeleteIcon(), func() {
+			w.Close()
+			a.confirmDeleteServer(delID)
+		})
+		delBtn.Importance = widget.DangerImportance
+		bottomObjs = append(bottomObjs, delBtn)
+	}
+	bottomObjs = append(bottomObjs, layout.NewSpacer(), cancelBtn, saveBtn)
+	bottom := container.NewBorder(hLine(discordCardBorder), nil, nil, nil,
+		container.NewPadded(container.NewHBox(bottomObjs...)))
+
+	scroll := container.NewVScroll(container.NewPadded(form))
+	w.SetContent(container.NewBorder(nil, bottom, nil, nil, scroll))
+	w.CenterOnScreen()
+	w.Show()
+	w.RequestFocus()
+	w.Canvas().Focus(nameEntry)
 }
 
 // confirmDeleteServer запрашивает подтверждение удаления сервера.

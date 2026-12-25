@@ -168,6 +168,8 @@ type Config struct {
 	ChatSplitOffset float64 `json:"ChatSplitOffset"` // 0.35..0.85, по умолчанию 0.68 (чат / правая панель)
 	SettingsWinW    int     `json:"SettingsWinW"`    // по умолчанию 780
 	SettingsWinH    int     `json:"SettingsWinH"`    // по умолчанию 520
+	ServerWinW      int     `json:"ServerWinW"`      // по умолчанию 680
+	ServerWinH      int     `json:"ServerWinH"`      // по умолчанию 600
 }
 
 // DefaultConfig возвращает настройки по умолчанию.
@@ -206,6 +208,8 @@ func DefaultConfig() *Config {
 		ChatSplitOffset: 0.68,
 		SettingsWinW:    780,
 		SettingsWinH:    520,
+		ServerWinW:      680,
+		ServerWinH:      600,
 	}
 }
 
@@ -465,6 +469,12 @@ func normalizeConfig(c *Config) {
 	}
 	if c.SettingsWinH < 300 {
 		c.SettingsWinH = def.SettingsWinH
+	}
+	if c.ServerWinW < 480 {
+		c.ServerWinW = def.ServerWinW
+	}
+	if c.ServerWinH < 320 {
+		c.ServerWinH = def.ServerWinH
 	}
 }
 

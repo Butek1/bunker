@@ -126,6 +126,9 @@ type App struct {
 	leaveBtn          *widget.Button
 	createRoomBtn     *widget.Button
 
+	// Окно добавления/изменения сервера.
+	serverWin fyne.Window
+
 	// Единое окно «Настройки».
 	settingsWin        fyne.Window
 	settingsOpen       bool
@@ -693,6 +696,10 @@ func (a *App) shutdown() {
 	if a.settingsWin != nil {
 		a.settingsWin.Close()
 		a.settingsWin = nil
+	}
+	if a.serverWin != nil {
+		a.serverWin.Close()
+		a.serverWin = nil
 	}
 
 	a.saveWindowState()
