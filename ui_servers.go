@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"image/color"
 	"net"
@@ -213,6 +214,9 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	inviteEntry.SetPlaceHolder("md://IP:64738:8554:8443/INV-XXXX")
 	inviteCodeEntry := widget.NewEntry()
 	inviteCodeEntry.SetPlaceHolder("INV-XXXX")
+	nickEntry := widget.NewEntry()
+	nickEntry.SetPlaceHolder("Например: user1")
+	nickEntry.SetText(a.cfg.Nickname)
 	nameEntry := widget.NewEntry()
 	nameEntry.SetPlaceHolder("Например: Домашний")
 	addrEntry := widget.NewEntry()
@@ -257,6 +261,11 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		mediaEntry.SetText(net.JoinHostPort(link.IP, strconv.Itoa(link.MTXPort)))
 		filePortEntry.SetText(strconv.Itoa(link.FilePort))
 		inviteCodeEntry.SetText(link.Code)
+		// Новый инвайт должен регистрировать пользователя заново: старые ключи
+		// от предыдущего сервера/ника не должны блокировать регистрацию.
+		fileTokenEntry.SetText("")
+		authEntry.SetText("")
+		mumblePassEntry.SetText("")
 		return true
 	}
 	inviteEntry.OnChanged = func(text string) {
@@ -276,6 +285,8 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		inviteRow,
 		widget.NewLabel("Код приглашения (InviteCode):"),
 		inviteCodeEntry,
+		widget.NewLabel("Ваш ник (имя пользователя):"),
+		nickEntry,
 		widget.NewLabel("Название сервера:"),
 		nameEntry,
 		widget.NewLabel("Mumble (IP:Port):"),
@@ -293,6 +304,17 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	)
 
 	submit := func() {
+		nick := strings.TrimSpace(nickEntry.Text)
+		if nick == "" {
+			dialog.ShowError(errors.New("Укажите ник (имя пользователя)"), w)
+			return
+		}
+		if a.cfg.Nickname != nick {
+			a.cfg.Nickname = nick
+			a.saveConfig()
+		}
+		a.updateSelfPanel()
+
 		name := strings.TrimSpace(nameEntry.Text)
 		addr := strings.TrimSpace(addrEntry.Text)
 		media := strings.TrimSpace(mediaEntry.Text)
@@ -315,6 +337,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		if media == "" {
 			media = "127.0.0.1"
 		}
+		var registerSrv *ServerEntry
 		if isEdit {
 			idx := a.serverIndexByID(existing.ID)
 			if idx >= 0 {
@@ -339,8 +362,15 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 					a.showEmptySelection()
 				}
 				a.setStatusNote(fmt.Sprintf("Сервер «%s» сохранён", name), false)
+				if inviteCode != "" && fileToken == "" {
+					cp := a.cfg.Servers[idx]
+					registerSrv = &cp
+				}
 			}
 			w.Close()
+			if registerSrv != nil {
+				a.registerServerInviteInBackground(*registerSrv, nick)
+			}
 			return
 		}
 
@@ -361,7 +391,14 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		a.saveConfig()
 		a.updateServerUI()
 		a.setStatusNote(fmt.Sprintf("Сервер «%s» добавлен — нажмите на него, чтобы подключиться", name), false)
+		if inviteCode != "" && fileToken == "" {
+			cp := a.cfg.Servers[len(a.cfg.Servers)-1]
+			registerSrv = &cp
+		}
 		w.Close()
+		if registerSrv != nil {
+			a.registerServerInviteInBackground(*registerSrv, nick)
+		}
 	}
 
 	onSubmitted := func(string) { submit() }
@@ -370,6 +407,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	mumblePassEntry.OnSubmitted = onSubmitted
 	filePortEntry.OnSubmitted = onSubmitted
 	fileTokenEntry.OnSubmitted = onSubmitted
+	nickEntry.OnSubmitted = onSubmitted
 	nameEntry.OnSubmitted = onSubmitted
 	addrEntry.OnSubmitted = onSubmitted
 	inviteEntry.OnSubmitted = onSubmitted

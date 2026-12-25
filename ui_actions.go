@@ -113,20 +113,65 @@ func (a *App) startConnect() {
 		if strings.TrimSpace(srv.InviteCode) != "" && strings.TrimSpace(srv.FileServerToken) == "" {
 			// Первый вход по инвайт-ссылке: сначала регистрируем сертификат на
 			// файловом сервере и получаем токен, пароль MediaMTX и пароль Mumble.
-			if resp, err := a.registerWithFileServer(srv, nick); err == nil {
-				mumblePass = strings.TrimSpace(resp.MumblePass)
-				if validClientPort(resp.MumblePort) {
-					addr = replaceHostPort(addr, resp.MumblePort)
+			resp, err := a.registerWithFileServer(srv, nick)
+			if err != nil {
+				if a.closing.Load() {
+					return
 				}
-				srvID := srv.ID
 				fyne.Do(func() {
 					if a.closing.Load() {
 						return
 					}
-					if a.applyRegisterResponse(srvID, resp) {
-						go a.pollRoomFeedOnce()
-					}
+					a.cancelAutoReconnect()
+					a.connectBackground = false
+					a.connecting = false
+					a.statusNote = err.Error()
+					a.statusNoteErr = true
+					a.updateConnectButton()
+					a.updateStatus()
+					a.updateSelfPanel()
+					// Показываем ошибку даже при авто-входе/автопереподключении:
+					// при занятом нике пользователь должен сразу увидеть, что нужно
+					// сменить имя, а не ждать повторных попыток.
+					dialog.ShowError(err, a.win)
 				})
+				// Без успешной регистрации не подключаемся к Mumble без пароля.
+				return
+			}
+			mumblePass = strings.TrimSpace(resp.MumblePass)
+			if validClientPort(resp.MumblePort) {
+				addr = replaceHostPort(addr, resp.MumblePort)
+			}
+
+			srvID := srv.ID
+			applied := make(chan bool, 1)
+			fyne.Do(func() {
+				if a.closing.Load() {
+					applied <- false
+					return
+				}
+				ok := a.applyRegisterResponse(srvID, resp)
+				if ok {
+					go a.pollRoomFeedOnce()
+				}
+				applied <- ok
+			})
+			if !<-applied {
+				if a.closing.Load() {
+					return
+				}
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					a.cancelAutoReconnect()
+					a.connectBackground = false
+					a.connecting = false
+					a.updateConnectButton()
+					a.updateStatus()
+					dialog.ShowError(errors.New("не удалось сохранить данные регистрации: сервер не найден"), a.win)
+				})
+				return
 			}
 		}
 		// Результат (успех или ошибка) придёт через OnConnectionChange.
@@ -278,6 +323,20 @@ type clientRegisterResponse struct {
 	MumblePass string `json:"mumble_pass"`
 }
 
+// nickTakenError возвращает понятную ошибку при занятом нике (HTTP 403).
+type nickTakenError struct {
+	nick string
+}
+
+func (e nickTakenError) Error() string {
+	return fmt.Sprintf("ник «%s» уже занят другим пользователем — выберите другое имя", e.nick)
+}
+
+func isNickTakenError(err error) bool {
+	var target nickTakenError
+	return errors.As(err, &target)
+}
+
 func hostOnlyFromAddr(addr string) string {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
@@ -355,6 +414,9 @@ func (a *App) registerWithFileServer(srv ServerEntry, nick string) (clientRegist
 	}
 	defer httpResp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64*1024))
+	if httpResp.StatusCode == http.StatusForbidden {
+		return resp, nickTakenError{nick: nick}
+	}
 	if httpResp.StatusCode != http.StatusOK {
 		return resp, fmt.Errorf("регистрация отклонена (%s): %s", httpResp.Status, strings.TrimSpace(string(data)))
 	}
@@ -365,6 +427,43 @@ func (a *App) registerWithFileServer(srv ServerEntry, nick string) (clientRegist
 		return resp, errors.New("сервер не выдал токен файлов")
 	}
 	return resp, nil
+}
+
+// registerServerInviteInBackground сразу после сохранения сервера по инвайту
+// пробует зарегистрировать ник на файловом сервере. При занятом нике (403)
+// показывает пользователю понятное сообщение, чтобы он сразу сменил имя.
+func (a *App) registerServerInviteInBackground(srv ServerEntry, nick string) {
+	if a.closing.Load() {
+		return
+	}
+	if !a.registering.CompareAndSwap(false, true) {
+		return
+	}
+	a.lastRegisterAttempt = time.Now()
+	go func() {
+		defer a.registering.Store(false)
+		resp, err := a.registerWithFileServer(srv, nick)
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			if err != nil {
+				msg := err.Error()
+				if isNickTakenError(err) {
+					msg = "Этот ник уже занят другим участником — выберите другое имя"
+				}
+				a.setStatusNote(msg, true)
+				dialog.ShowError(errors.New(msg), a.uiParent())
+				return
+			}
+			if a.applyRegisterResponse(srv.ID, resp) {
+				go a.pollRoomFeedOnce()
+			}
+		})
+	}()
 }
 
 // autoRegisterWithFileServer регистрирует ник по инвайт-коду и сохраняет
