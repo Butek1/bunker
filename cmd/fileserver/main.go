@@ -1589,10 +1589,37 @@ func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, 
 			fmt.Fprintln(out, "Активных инвайтов нет.")
 			return
 		}
+		s.cfgMu.Lock()
+		publicIP := strings.TrimSpace(s.publicIP)
+		if publicIP == "" {
+			publicIP = "127.0.0.1"
+		}
+		mumblePort := s.mumblePortOrDefault()
+		mtxPort := s.mtxPortOrDefault()
+		filePort := s.filePortOrDefault()
+		s.cfgMu.Unlock()
 		fmt.Fprintf(out, "Активные инвайты (%d):\n", len(invites))
 		for _, inv := range invites {
+			link := fmt.Sprintf("md://%s:%d:%d:%d/%s",
+				publicIP, mumblePort, mtxPort, filePort, inv.Code)
 			fmt.Fprintf(out, "  %s | осталось активаций: %d | создан: %s\n",
-				inv.Code, inv.UsesLeft, inv.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+				link, inv.UsesLeft, inv.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+		}
+	case "delinvite":
+		if len(fields) != 2 {
+			fmt.Fprintln(out, "Использование: delinvite <CODE>")
+			return
+		}
+		code := fields[1]
+		found, err := s.deleteInvite(code)
+		if !found {
+			fmt.Fprintf(out, "Инвайт %s не найден.\n", code)
+			return
+		}
+		if err != nil {
+			fmt.Fprintf(out, "Инвайт %s удалён, но не удалось сохранить fileserver.json: %v\n", code, err)
+		} else {
+			fmt.Fprintf(out, "Инвайт %s удалён.\n", code)
 		}
 	case "users":
 		users := s.listUsers()
@@ -1641,7 +1668,8 @@ func consoleHelp() string {
 		"  setports <mumble> <mtx> <files>  — сохранить порты, обновить конфиги и перезапустить службы\n" +
 		"  setmumblepass <пароль> | off     — сохранить пароль Mumble и перезапустить Mumble\n" +
 		"  invite [ip] [активаций]          — создать инвайт-ссылку md://...\n" +
-		"  invites                          — показать активные инвайты\n" +
+		"  invites                          — показать активные инвайты и полные ссылки\n" +
+		"  delinvite <CODE>                 — удалить неиспользованный инвайт\n" +
 		"  users                            — показать зарегистрированных друзей\n" +
 		"  deluser <ник>                    — удалить друга и отозвать доступ\n" +
 		"  help, ?                          — справка\n"
@@ -2136,6 +2164,34 @@ func (s *fileServer) createInvite(ip string, uses int) (string, string, error) {
 		return code, link, err
 	}
 	return code, link, nil
+}
+
+// deleteInvite удаляет инвайт по коду (без учёта регистра) и сохраняет fileserver.json.
+func (s *fileServer) deleteInvite(code string) (bool, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return false, nil
+	}
+	s.cfgMu.Lock()
+	if s.invites == nil {
+		s.cfgMu.Unlock()
+		return false, nil
+	}
+	key := ""
+	for k := range s.invites {
+		if strings.EqualFold(k, code) {
+			key = k
+			break
+		}
+	}
+	if key == "" {
+		s.cfgMu.Unlock()
+		return false, nil
+	}
+	delete(s.invites, key)
+	snap := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
+	return true, s.persistConfigSnapshot(snap)
 }
 
 func (s *fileServer) listInvites() []serverInvite {

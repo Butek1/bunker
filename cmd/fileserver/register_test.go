@@ -118,6 +118,44 @@ func getWithToken(t *testing.T, client *http.Client, rawURL, token string) (int,
 	return resp.StatusCode, data
 }
 
+func TestInviteConsoleFullLinkAndDelInvite(t *testing.T) {
+	srv, _, dir := newRegisterTestServer(t)
+
+	out := consoleRun(srv, "invite 3")
+	linkRe := regexp.MustCompile(`md://[^\s]+`)
+	link := linkRe.FindString(out)
+	code := link[strings.LastIndex(link, "/")+1:]
+	if code == "" || code == link {
+		t.Fatalf("не удалось получить код инвайта: %q (output=%s)", link, out)
+	}
+
+	// Без publicIP ссылка в invites должна использовать 127.0.0.1 и порты по умолчанию.
+	out = consoleRun(srv, "invites")
+	wantLink := "md://127.0.0.1:64738:8554:8443/" + code
+	if !strings.Contains(out, wantLink) || !strings.Contains(out, "осталось активаций: 3") || !strings.Contains(out, "создан:") {
+		t.Fatalf("invites output без publicIP: %s", out)
+	}
+
+	// delinvite принимает код без учёта регистра и сохраняет fileserver.json.
+	out = consoleRun(srv, "delinvite "+strings.ToLower(code))
+	if !strings.Contains(out, "удалён") {
+		t.Fatalf("delinvite output: %s", out)
+	}
+	cfg := loadServerConfig(filepath.Join(dir, "fileserver.json"))
+	if _, ok := cfg.Invites[code]; ok {
+		t.Fatalf("инвайт не удалён из fileserver.json: %+v", cfg.Invites)
+	}
+	if out = consoleRun(srv, "invites"); !strings.Contains(out, "Активных инвайтов нет") {
+		t.Fatalf("invites после удаления: %s", out)
+	}
+	if out = consoleRun(srv, "delinvite "+code); !strings.Contains(out, "не найден") {
+		t.Fatalf("повторный delinvite output: %s", out)
+	}
+	if out = consoleRun(srv, "help"); !strings.Contains(out, "delinvite") {
+		t.Fatalf("в help нет описания delinvite: %s", out)
+	}
+}
+
 func TestInviteConsolePortsAndRegisterFlow(t *testing.T) {
 	srv, ts, dir := newRegisterTestServer(t)
 	client := ts.Client()
@@ -169,7 +207,8 @@ func TestInviteConsolePortsAndRegisterFlow(t *testing.T) {
 		t.Fatalf("инвайт не сохранён: %+v", cfg.Invites)
 	}
 	out = consoleRun(srv, "invites")
-	if !strings.Contains(out, code) || !strings.Contains(out, "2") {
+	wantLink := "md://95.110.22.33:64739:18554:9443/" + code
+	if !strings.Contains(out, wantLink) || !strings.Contains(out, "осталось активаций: 2") {
 		t.Fatalf("invites output: %s", out)
 	}
 
