@@ -391,3 +391,64 @@ func TestResolveListenAddrUsesSavedFilePort(t *testing.T) {
 		t.Fatalf("явный флаг -addr должен иметь приоритет, получен %q", got)
 	}
 }
+
+func TestSetMumblePassUpdatesMurmurAndRegisterResponse(t *testing.T) {
+	srv, ts, dir := newRegisterTestServer(t)
+	murmurPath := filepath.Join(dir, "murmur.ini")
+	if err := os.WriteFile(murmurPath, []byte("# murmur\nport=64738\nserverpassword=oldpass\n"), 0o644); err != nil {
+		t.Fatalf("write murmur.ini: %v", err)
+	}
+
+	out := consoleRun(srv, "setmumblepass NewSecret42")
+	if !strings.Contains(out, "сохранён") || !strings.Contains(out, "murmur.ini обновлён") {
+		t.Fatalf("setmumblepass output: %s", out)
+	}
+	cfg := loadServerConfig(filepath.Join(dir, "fileserver.json"))
+	if cfg.MumblePass != "NewSecret42" {
+		t.Fatalf("mumble_pass не сохранён: %+v", cfg)
+	}
+	murmur, _ := os.ReadFile(murmurPath)
+	if !strings.Contains(string(murmur), "serverpassword=NewSecret42") || strings.Contains(string(murmur), "oldpass") {
+		t.Fatalf("serverpassword не обновлён: %s", murmur)
+	}
+	if bak, err := os.ReadFile(murmurPath + ".bak"); err != nil || !strings.Contains(string(bak), "serverpassword=oldpass") {
+		t.Fatalf("murmur.ini.bak не создан: %v %s", err, bak)
+	}
+
+	out = consoleRun(srv, "invite")
+	code := regexp.MustCompile(`INV-[A-Z0-9]+`).FindString(out)
+	if code == "" {
+		t.Fatalf("инвайт не создан: %s", out)
+	}
+	status, data := postJSON(t, ts.Client(), ts.URL+"/api/register", "", registerRequest{
+		Nick:       "friend",
+		CertFP:     "cert-friend",
+		InviteCode: code,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("register status %d: %s", status, data)
+	}
+	var resp registerResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		t.Fatalf("decode register: %v", err)
+	}
+	if resp.MumblePass != "NewSecret42" {
+		t.Fatalf("mumble_pass не передан в ответе регистрации: %+v", resp)
+	}
+
+	out = consoleRun(srv, "setmumblepass off")
+	if !strings.Contains(out, "отключён") {
+		t.Fatalf("setmumblepass off output: %s", out)
+	}
+	cfg = loadServerConfig(filepath.Join(dir, "fileserver.json"))
+	if cfg.MumblePass != "" {
+		t.Fatalf("mumble_pass не очищен: %+v", cfg)
+	}
+	murmur, _ = os.ReadFile(murmurPath)
+	if !strings.Contains(string(murmur), "serverpassword=\n") && !strings.HasSuffix(string(murmur), "serverpassword=") {
+		t.Fatalf("serverpassword не очищен: %q", murmur)
+	}
+	if strings.Contains(string(murmur), "NewSecret42") {
+		t.Fatalf("старый пароль остался в murmur.ini: %s", murmur)
+	}
+}

@@ -109,9 +109,59 @@ func (a *App) startConnect() {
 	a.updateStatus()
 
 	go func() {
+		mumblePass := strings.TrimSpace(srv.MumblePass)
+		if strings.TrimSpace(srv.InviteCode) != "" && strings.TrimSpace(srv.FileServerToken) == "" {
+			// Первый вход по инвайт-ссылке: сначала регистрируем сертификат на
+			// файловом сервере и получаем токен, пароль MediaMTX и пароль Mumble.
+			if resp, err := a.registerWithFileServer(srv, nick); err == nil {
+				mumblePass = strings.TrimSpace(resp.MumblePass)
+				if validClientPort(resp.MumblePort) {
+					addr = replaceHostPort(addr, resp.MumblePort)
+				}
+				srvID := srv.ID
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					if a.applyRegisterResponse(srvID, resp) {
+						go a.pollRoomFeedOnce()
+					}
+				})
+			}
+		}
 		// Результат (успех или ошибка) придёт через OnConnectionChange.
-		_ = a.mumble.Connect(addr, nick)
+		_ = a.mumble.Connect(addr, nick, mumblePass)
 	}()
+}
+
+// applyRegisterResponse сохраняет данные регистрации в config.json и обновляет
+// состояние сервера и P2P-менеджера. Вызывать в UI-потоке.
+func (a *App) applyRegisterResponse(srvID string, resp clientRegisterResponse) bool {
+	idx := a.serverIndexByID(srvID)
+	if idx < 0 {
+		return false
+	}
+	srv := &a.cfg.Servers[idx]
+	if token := strings.TrimSpace(resp.Token); token != "" {
+		srv.FileServerToken = token
+	}
+	if auth := strings.TrimSpace(resp.MTXAuth); auth != "" {
+		srv.MediaMTXAuth = auth
+	}
+	srv.MumblePass = strings.TrimSpace(resp.MumblePass)
+	if validClientPort(resp.FilePort) {
+		srv.FileServerPort = resp.FilePort
+	}
+	if validClientPort(resp.MTXPort) {
+		srv.MediaMTXIP = replaceHostPort(srv.MediaMTXIP, resp.MTXPort)
+	}
+	if validClientPort(resp.MumblePort) {
+		srv.MumbleAddr = replaceHostPort(srv.MumbleAddr, resp.MumblePort)
+	}
+	a.saveConfig()
+	a.updateServerUI()
+	a.syncP2PConfig()
+	return true
 }
 
 // setStatusNote задаёт/сбрасывает дополнительное сообщение в строке статуса.
@@ -225,6 +275,7 @@ type clientRegisterResponse struct {
 	MumblePort int    `json:"mumble_port"`
 	MTXPort    int    `json:"mtx_port"`
 	FilePort   int    `json:"file_port"`
+	MumblePass string `json:"mumble_pass"`
 }
 
 func hostOnlyFromAddr(addr string) string {
@@ -352,29 +403,9 @@ func (a *App) autoRegisterWithFileServer(force bool) {
 			if a.closing.Load() {
 				return
 			}
-			idx := a.serverIndexByID(srvID)
-			if idx < 0 {
-				return
+			if a.applyRegisterResponse(srvID, resp) {
+				go a.pollRoomFeedOnce()
 			}
-			if strings.TrimSpace(resp.Token) != "" {
-				a.cfg.Servers[idx].FileServerToken = strings.TrimSpace(resp.Token)
-			}
-			if strings.TrimSpace(resp.MTXAuth) != "" {
-				a.cfg.Servers[idx].MediaMTXAuth = strings.TrimSpace(resp.MTXAuth)
-			}
-			if validClientPort(resp.FilePort) {
-				a.cfg.Servers[idx].FileServerPort = resp.FilePort
-			}
-			if validClientPort(resp.MTXPort) {
-				a.cfg.Servers[idx].MediaMTXIP = replaceHostPort(a.cfg.Servers[idx].MediaMTXIP, resp.MTXPort)
-			}
-			if validClientPort(resp.MumblePort) {
-				a.cfg.Servers[idx].MumbleAddr = replaceHostPort(a.cfg.Servers[idx].MumbleAddr, resp.MumblePort)
-			}
-			a.saveConfig()
-			a.updateServerUI()
-			a.syncP2PConfig()
-			go a.pollRoomFeedOnce()
 		})
 	}()
 }

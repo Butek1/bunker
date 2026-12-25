@@ -156,6 +156,7 @@ type registerResponse struct {
 	MumblePort int    `json:"mumble_port"`
 	MTXPort    int    `json:"mtx_port"`
 	FilePort   int    `json:"file_port"`
+	MumblePass string `json:"mumble_pass"`
 }
 
 // serverConfig — настройки fileserver.json.
@@ -166,6 +167,7 @@ type serverConfig struct {
 	MumblePort   int                      `json:"mumble_port"`
 	MTXPort      int                      `json:"mtx_port"`
 	FilePort     int                      `json:"file_port"`
+	MumblePass   string                   `json:"mumble_pass"`
 	Users        map[string]*serverUser   `json:"users"`
 	Invites      map[string]*serverInvite `json:"invites"`
 }
@@ -185,6 +187,7 @@ type fileServer struct {
 	mumblePort int
 	mtxPort    int
 	filePort   int
+	mumblePass string
 	users      map[string]*serverUser
 	invites    map[string]*serverInvite
 
@@ -287,6 +290,7 @@ func main() {
 		mumblePort:   srvCfg.MumblePort,
 		mtxPort:      srvCfg.MTXPort,
 		filePort:     srvCfg.FilePort,
+		mumblePass:   srvCfg.MumblePass,
 		users:        srvCfg.Users,
 		invites:      srvCfg.Invites,
 		files:        make(map[string]*FileMeta),
@@ -513,6 +517,7 @@ func (s *fileServer) registerResponseLocked(nick string, u *serverUser) register
 		MumblePort: s.mumblePortOrDefault(),
 		MTXPort:    s.mtxPortOrDefault(),
 		FilePort:   s.filePortOrDefault(),
+		MumblePass: s.mumblePass,
 	}
 }
 
@@ -1375,6 +1380,29 @@ func (s *fileServer) executeConsoleCommand(line string, out io.Writer) {
 		} else {
 			fmt.Fprintf(out, "Файл %s не найден.\n", id)
 		}
+	case "setmumblepass":
+		if len(fields) < 2 {
+			fmt.Fprintln(out, "Использование: setmumblepass <пароль> | off")
+			return
+		}
+		pass := strings.TrimSpace(strings.Join(fields[1:], " "))
+		if strings.EqualFold(pass, "off") {
+			pass = ""
+		}
+		murmurUpdated, saveErr, updErr := s.setMumblePass(pass)
+		if saveErr != nil {
+			fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
+		} else if pass == "" {
+			fmt.Fprintln(out, "Пароль Mumble отключён.")
+		} else {
+			fmt.Fprintln(out, "Пароль Mumble сохранён.")
+		}
+		if murmurUpdated {
+			fmt.Fprintln(out, "murmur.ini обновлён (резервная копия murmur.ini.bak)")
+		}
+		if updErr != nil {
+			fmt.Fprintf(out, "Ошибка обновления murmur.ini: %v\n", updErr)
+		}
 	case "setip":
 		if len(fields) != 2 {
 			fmt.Fprintln(out, "Использование: setip <IP или домен>")
@@ -1503,6 +1531,7 @@ func consoleHelp() string {
 		"  del <ID>                         — удалить файл по ID\n" +
 		"  setip <IP или домен>             — сохранить внешний IP сервера\n" +
 		"  setports <mumble> <mtx> <files>  — сохранить порты и обновить murmur.ini/mediamtx.yml\n" +
+		"  setmumblepass <пароль> | off     — сохранить пароль Mumble и обновить murmur.ini\n" +
 		"  invite [ip] [активаций]          — создать инвайт-ссылку md://...\n" +
 		"  invites                          — показать активные инвайты\n" +
 		"  users                            — показать зарегистрированных друзей\n" +
@@ -1816,6 +1845,7 @@ func (s *fileServer) configSnapshotLocked() serverConfig {
 		MumblePort:   s.mumblePortOrDefault(),
 		MTXPort:      s.mtxPortOrDefault(),
 		FilePort:     s.filePortOrDefault(),
+		MumblePass:   s.mumblePass,
 		Users:        cloneUsers(s.users),
 		Invites:      cloneInvites(s.invites),
 	}
@@ -1844,6 +1874,33 @@ func (s *fileServer) setPublicIP(ip string) error {
 	snap := s.configSnapshotLocked()
 	s.cfgMu.Unlock()
 	return s.persistConfigSnapshot(snap)
+}
+
+// setMumblePass сохраняет пароль Mumble и обновляет serverpassword= в murmur.ini.
+func (s *fileServer) setMumblePass(pass string) (bool, error, error) {
+	pass = strings.TrimSpace(pass)
+	pass = strings.ReplaceAll(pass, "\r", "")
+	pass = strings.ReplaceAll(pass, "\n", "")
+	if strings.EqualFold(pass, "off") {
+		pass = ""
+	}
+	s.cfgMu.Lock()
+	s.mumblePass = pass
+	snap := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
+
+	saveErr := s.persistConfigSnapshot(snap)
+	murmurUpdated := false
+	var updErr error
+	murmurPath := filepath.Join(s.baseDirPath(), "murmur.ini")
+	if fileExists(murmurPath) {
+		if err := updateMurmurPassword(murmurPath, pass); err != nil {
+			updErr = fmt.Errorf("murmur.ini: %w", err)
+		} else {
+			murmurUpdated = true
+		}
+	}
+	return murmurUpdated, saveErr, updErr
 }
 
 func (s *fileServer) baseDirPath() string {
@@ -2090,6 +2147,7 @@ func writeFileWithBackup(path string, data []byte) error {
 
 var (
 	murmurPortRe = regexp.MustCompile(`^(\s*port\s*=\s*)(\d+)(.*)$`)
+	murmurPassRe = regexp.MustCompile(`^(\s*serverpassword\s*=\s*)([^\r\n]*)(\r?)$`)
 	mtxRTSPRe    = regexp.MustCompile(`^(\s*rtspAddress\s*:\s*)(.*?)(\r?)$`)
 )
 
@@ -2116,6 +2174,33 @@ func updateMurmurIni(path string, port int) error {
 			lines = append(lines, "")
 		}
 		lines = append(lines, fmt.Sprintf("port=%d", port))
+	}
+	return writeFileWithBackup(path, []byte(strings.Join(lines, "\n")))
+}
+
+func updateMurmurPassword(path, pass string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	updated := false
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if m := murmurPassRe.FindStringSubmatch(line); m != nil {
+			lines[i] = m[1] + pass + m[3]
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		if len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "serverpassword="+pass)
 	}
 	return writeFileWithBackup(path, []byte(strings.Join(lines, "\n")))
 }
@@ -2268,6 +2353,7 @@ func loadServerConfig(path string) serverConfig {
 		cfg.MaxStorageMB = 0
 	}
 	cfg.PublicIP = strings.TrimSpace(cfg.PublicIP)
+	cfg.MumblePass = strings.TrimSpace(cfg.MumblePass)
 	if !validPort(cfg.MumblePort) {
 		cfg.MumblePort = defaultMumblePort
 	}

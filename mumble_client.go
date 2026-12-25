@@ -310,10 +310,12 @@ func (m *MumbleClient) IsConnected() bool {
 }
 
 // Connect подключается к серверу Mumble через gumble.DialWithDialer с InsecureSkipVerify.
+// mumblePass — необязательный пароль сервера (serverpassword из murmur.ini).
 // Блокирующая функция: вызывайте из отдельной горутины.
-func (m *MumbleClient) Connect(addr, nick string) error {
+func (m *MumbleClient) Connect(addr, nick, mumblePass string) error {
 	addr = strings.TrimSpace(addr)
 	nick = strings.TrimSpace(nick)
+	mumblePass = strings.TrimSpace(mumblePass)
 	if addr == "" {
 		err := errors.New("не указан адрес сервера Mumble")
 		m.notifyConnection(false, err.Error())
@@ -338,6 +340,9 @@ func (m *MumbleClient) Connect(addr, nick string) error {
 
 	cfg := gumble.NewConfig()
 	cfg.Username = nick
+	if mumblePass != "" {
+		cfg.Password = mumblePass
+	}
 	// Указываем протокол Mumble 1.4.0 (major<<16 | minor<<8 | patch), иначе
 	// gumble представляется как 1.3.0 и Murmur присылает в чат предупреждение
 	// о неподдерживаемом ChannelListener.
@@ -710,6 +715,13 @@ func (m *MumbleClient) handleConnect(e *gumble.ConnectEvent) {
 	m.connected = true
 	m.connecting = false
 	m.mu.Unlock()
+
+	// Автоматически регистрируем сертификат нового пользователя на сервере Mumble.
+	e.Client.Do(func() {
+		if e.Client.Self != nil && !e.Client.Self.IsRegistered() {
+			e.Client.Self.Register()
+		}
+	})
 
 	m.stateMu.Lock()
 	m.roster = emptyRoster()

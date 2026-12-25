@@ -20,6 +20,7 @@ type ServerEntry struct {
 	FileServerPort  int    `json:"FileServerPort"`
 	FileServerToken string `json:"FileServerToken"`
 	InviteCode      string `json:"InviteCode"`
+	MumblePass      string `json:"MumblePass"`
 }
 
 // Порты по умолчанию для инвайт-ссылок md://IP:64738:8554:8443/CODE.
@@ -372,6 +373,7 @@ func normalizeConfig(c *Config) {
 		}
 		s.FileServerToken = strings.TrimSpace(s.FileServerToken)
 		s.InviteCode = strings.TrimSpace(s.InviteCode)
+		s.MumblePass = strings.TrimSpace(s.MumblePass)
 	}
 	c.ActiveServerID = strings.TrimSpace(c.ActiveServerID)
 	activeIdx := -1

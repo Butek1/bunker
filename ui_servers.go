@@ -176,6 +176,8 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	mediaEntry.SetPlaceHolder("127.0.0.1:8554")
 	authEntry := widget.NewEntry()
 	authEntry.SetPlaceHolder("user:pass (необязательно)")
+	mumblePassEntry := widget.NewEntry()
+	mumblePassEntry.SetPlaceHolder("Пароль Mumble (необязательно)")
 	filePortEntry := widget.NewEntry()
 	filePortEntry.SetPlaceHolder("8443")
 	fileTokenEntry := widget.NewEntry()
@@ -186,6 +188,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		addrEntry.SetText(existing.MumbleAddr)
 		mediaEntry.SetText(existing.MediaMTXIP)
 		authEntry.SetText(existing.MediaMTXAuth)
+		mumblePassEntry.SetText(existing.MumblePass)
 		port := existing.FileServerPort
 		if port <= 0 {
 			port = 8443
@@ -232,6 +235,8 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		nameEntry,
 		widget.NewLabel("Mumble (IP:Port):"),
 		addrEntry,
+		widget.NewLabel("Пароль Mumble:"),
+		mumblePassEntry,
 		widget.NewLabel("MediaMTX IP:"),
 		mediaEntry,
 		widget.NewLabel("MediaMTX (user:pass):"),
@@ -254,6 +259,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		}
 	}
 	authEntry.OnSubmitted = mediaEntry.OnSubmitted
+	mumblePassEntry.OnSubmitted = mediaEntry.OnSubmitted
 	filePortEntry.OnSubmitted = mediaEntry.OnSubmitted
 	fileTokenEntry.OnSubmitted = mediaEntry.OnSubmitted
 
@@ -281,6 +287,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 		addr := strings.TrimSpace(addrEntry.Text)
 		media := strings.TrimSpace(mediaEntry.Text)
 		auth := strings.TrimSpace(authEntry.Text)
+		mumblePass := strings.TrimSpace(mumblePassEntry.Text)
 		filePort, portErr := strconv.Atoi(strings.TrimSpace(filePortEntry.Text))
 		if portErr != nil || filePort < 1 || filePort > 65535 {
 			filePort = 8443
@@ -313,6 +320,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			a.cfg.Servers[idx].FileServerPort = filePort
 			a.cfg.Servers[idx].FileServerToken = fileToken
 			a.cfg.Servers[idx].InviteCode = inviteCode
+			a.cfg.Servers[idx].MumblePass = mumblePass
 			if a.cfg.ActiveServerID == existing.ID {
 				a.cfg.MumbleAddr = addr
 				a.cfg.MediaMTXIP = media
@@ -338,6 +346,7 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 			FileServerPort:  filePort,
 			FileServerToken: fileToken,
 			InviteCode:      inviteCode,
+			MumblePass:      mumblePass,
 		})
 		a.saveConfig()
 		a.updateServerUI()
