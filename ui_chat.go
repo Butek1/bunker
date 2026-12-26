@@ -276,23 +276,24 @@ func (r *delayedTipBtnRenderer) Refresh() {
 func (r *delayedTipBtnRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *delayedTipBtnRenderer) Destroy()                     { r.b.hideTooltip() }
 
-// overlayPlayBtn — полупрозрачная кнопка Play по центру фонового превью видео.
+// overlayPlayBtn — полупрозрачная тёмная кнопка Play/паузы по центру превью.
 type overlayPlayBtn struct {
 	widget.BaseWidget
 	onTap func()
-	bg    *canvas.Rectangle
+	bg    *canvas.Circle
 	icon  *canvas.Text
 }
+
+var overlayPlayBg = color.NRGBA{R: 18, G: 19, B: 22, A: 195}
 
 func newOverlayPlayBtn(onTap func()) *overlayPlayBtn {
 	p := &overlayPlayBtn{
 		onTap: onTap,
-		bg:    canvas.NewRectangle(color.NRGBA{R: 0x11, G: 0x12, B: 0x14, A: 0xA8}),
-		icon:  canvas.NewText("▶", color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xE6}),
+		bg:    canvas.NewCircle(overlayPlayBg),
+		icon:  canvas.NewText("▶", color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xEE}),
 	}
-	p.bg.CornerRadius = 26
-	p.bg.StrokeColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x55}
-	p.bg.StrokeWidth = 1.5
+	p.bg.StrokeWidth = 0
+	p.bg.StrokeColor = color.Transparent
 	p.icon.TextSize = 22
 	p.icon.Alignment = fyne.TextAlignCenter
 	p.ExtendBaseWidget(p)
@@ -300,13 +301,9 @@ func newOverlayPlayBtn(onTap func()) *overlayPlayBtn {
 }
 
 func (p *overlayPlayBtn) SetWatchPartyMode(active bool) {
-	if active {
-		p.bg.FillColor = color.NRGBA{R: 0x11, G: 0x12, B: 0x14, A: 0x85}
-		p.bg.StrokeColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x55}
-	} else {
-		p.bg.FillColor = color.NRGBA{R: 0x11, G: 0x12, B: 0x14, A: 0x85}
-		p.bg.StrokeColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x55}
-	}
+	p.bg.FillColor = overlayPlayBg
+	p.bg.StrokeWidth = 0
+	p.bg.StrokeColor = color.Transparent
 	p.bg.Refresh()
 }
 
@@ -339,7 +336,7 @@ func (r *overlayPlayRenderer) Layout(sz fyne.Size) {
 }
 
 func (r *overlayPlayRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(52, 52)
+	return fyne.NewSize(48, 48)
 }
 
 func (r *overlayPlayRenderer) Refresh() {
