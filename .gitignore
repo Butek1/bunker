@@ -1,15 +1,27 @@
-﻿*.exe
+﻿# Локальные конфиги и секреты
 config.json
-client_cert.pem
-client_key.pem
-Mumble/
-mediamtx_v1.22.0/
-
-server_cert.pem
-server_key.pem
 fileserver.json
+*.pem
+*.key
+*.crt
+*.sqlite
+*.bak
+
+# Пользовательские данные и временные файлы
 uploads/
 downloads/
+mpv_profile/
 test_user2/
 
+# Сборочные артефакты и тестовые/серверные сборки
+*.exe
 *.exe~
+*.zip
+MiniDiscord_Server/
+MiniDiscord_Client/
+Bunker_Server/
+Bunker_Client/
+
+# Сторонние бинарные дистрибутивы
+Mumble/
+mediamtx_v1.22.0/

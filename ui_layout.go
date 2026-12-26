@@ -18,7 +18,7 @@ const (
 // ---------- Построение интерфейса ----------
 
 func (a *App) buildUI() {
-	a.win = a.fyneApp.NewWindow("MiniDiscord")
+	a.win = a.fyneApp.NewWindow("Bunker")
 	a.win.Resize(fyne.NewSize(float32(a.cfg.WinWidth), float32(a.cfg.WinHeight)))
 	a.win.CenterOnScreen()
 

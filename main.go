@@ -28,7 +28,7 @@ const (
 	defaultOutputDeviceLabel = "Устройство по умолчанию"
 )
 
-// App — состояние и графический интерфейс MiniDiscord.
+// App — состояние и графический интерфейс Bunker.
 type App struct {
 	fyneApp fyne.App
 	win     fyne.Window

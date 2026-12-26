@@ -121,7 +121,7 @@ func parseInviteLink(raw string) (InviteLink, error) {
 	return link, nil
 }
 
-// Config хранит все пользовательские настройки MiniDiscord.
+// Config хранит все пользовательские настройки Bunker.
 // Файл config.json лежит рядом с исполняемым файлом программы.
 type Config struct {
 	MumbleAddr        string `json:"MumbleAddr"`

@@ -172,9 +172,9 @@ func (a *App) showServerDialog(existing *ServerEntry) {
 	}
 	isEdit := existing != nil
 
-	title := "Добавить сервер"
+	title := "Добавить сервер — Bunker"
 	if isEdit {
-		title = "Изменить сервер"
+		title = "Изменить сервер — Bunker"
 	}
 
 	// Закрываем предыдущее окно сервера, если оно уже открыто.

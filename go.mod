@@ -1,4 +1,4 @@
-module minidiscord
+module bunker
 
 go 1.27.5
 

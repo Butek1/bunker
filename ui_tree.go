@@ -400,7 +400,7 @@ func (a *App) showEmptySelection() {
 	if a.selTitle != nil {
 		name := a.activeServer().Name
 		if name == "" {
-			name = "MiniDiscord"
+			name = "Bunker"
 		}
 		a.selTitle.SetText(name)
 		a.selSubtitle.SetText("Выберите комнату или участника в списке слева (правый клик — меню)")

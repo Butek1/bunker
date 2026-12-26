@@ -36,7 +36,7 @@ func (a *App) openSettings(section string) {
 }
 
 func (a *App) buildSettingsWindow() {
-	w := a.fyneApp.NewWindow("Настройки")
+	w := a.fyneApp.NewWindow("Bunker — Настройки")
 	w.Resize(fyne.NewSize(float32(a.cfg.SettingsWinW), float32(a.cfg.SettingsWinH)))
 	a.settingsWin = w
 

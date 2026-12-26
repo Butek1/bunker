@@ -84,7 +84,7 @@ func getBinaryPath(name string) (string, error) {
 		return p, nil
 	}
 	return "", fmt.Errorf(
-		"не найден %s.\n\nПоложите %s рядом с MiniDiscord.exe или добавьте папку с ним в системную переменную PATH.",
+		"не найден %s.\n\nПоложите %s рядом с Bunker.exe или добавьте папку с ним в системную переменную PATH.",
 		name, name)
 }
 
@@ -520,7 +520,7 @@ func streamMPVIPCPipe(targetNick string) string {
 	if len(safe) > 24 {
 		safe = safe[:24]
 	}
-	return fmt.Sprintf(`\\.\pipe\minidiscord_stream_%s_%d`, safe, time.Now().UnixNano()%1000000)
+	return fmt.Sprintf(`\\.\pipe\bunker_stream_%s_%d`, safe, time.Now().UnixNano()%1000000)
 }
 
 // streamMPVController — лёгкий IPC-контроллер mpv для авто-догона прямого эфира.

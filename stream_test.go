@@ -32,7 +32,7 @@ func TestBuildFFplayArgs(t *testing.T) {
 }
 
 func TestBuildMPVArgs(t *testing.T) {
-	pipe := `\\.\pipe\minidiscord_stream_test_1`
+	pipe := `\\.\pipe\bunker_stream_test_1`
 	args, target := buildMPVArgs("user1", "127.0.0.1", "user:pass", pipe)
 	if target != "rtsp://user:pass@127.0.0.1:8554/user1_screen" {
 		t.Fatalf("некорректный RTSP-адрес: %s", target)

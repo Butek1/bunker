@@ -98,7 +98,7 @@ func StartMPVParty(fileID, localPath string, startPaused bool, startPos float64,
 	if safeID == "" {
 		safeID = "default"
 	}
-	pipePath := fmt.Sprintf(`\\.\pipe\minidiscord_mpv_%s_%d`, safeID, time.Now().UnixNano()%1000000)
+	pipePath := fmt.Sprintf(`\\.\pipe\bunker_mpv_%s_%d`, safeID, time.Now().UnixNano()%1000000)
 
 	args := []string{
 		"--force-window=yes",

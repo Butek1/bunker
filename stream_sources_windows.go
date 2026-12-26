@@ -104,7 +104,7 @@ func findCaptureMonitor(index int) (captureMonitor, bool) {
 	return captureMonitor{}, false
 }
 
-// isServiceWindowTitle отсекает служебные окна и окна самого MiniDiscord.
+// isServiceWindowTitle отсекает служебные окна и окна самого Bunker.
 func isServiceWindowTitle(title string) bool {
 	lower := strings.ToLower(strings.TrimSpace(title))
 	switch lower {
@@ -112,7 +112,7 @@ func isServiceWindowTitle(title string) bool {
 		"default ime", "msctfime ui":
 		return true
 	}
-	return strings.Contains(lower, "minidiscord")
+	return strings.Contains(lower, "bunker") || strings.Contains(lower, "minidiscord")
 }
 
 // windowTitle возвращает заголовок окна или пустую строку.

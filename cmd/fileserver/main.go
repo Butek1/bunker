@@ -1,8 +1,8 @@
-// Command fileserver — лёгкий HTTPS-сервер файлов и WebSeed для MiniDiscord.
+// Command bunker-server — лёгкий HTTPS-сервер файлов и WebSeed для Bunker.
 //
 // Запускается рядом с mumble-server.exe и mediamtx.exe на мини-ПК:
 //
-//	fileserver.exe -token secret
+//	bunker-server.exe -token secret
 //
 // Умеет принимать файлы потоково, хранить их чанками по 1 МБ с SHA256,
 // отдавать чанки как надёжный WebSeed-источник и собирать адреса живых
@@ -54,6 +54,10 @@ const (
 	defaultMumblePort = 64738
 	defaultMTXPort    = 8554
 	defaultFilePort   = 8443
+
+	// Репозиторий и имя бинарника по умолчанию для команды update.
+	defaultServerUpdateRepo   = "Butek1/bunker"
+	defaultServerReleaseAsset = "bunker-server.exe"
 )
 
 // FileMeta — метаданные загруженного файла (хранятся в uploads/<id>.json).
@@ -1648,6 +1652,14 @@ func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, 
 		} else {
 			fmt.Fprintf(out, "Пользователь %s удалён.\n", nick)
 		}
+	case "update":
+		repo := defaultServerUpdateRepo
+		if len(fields) > 1 {
+			repo = strings.TrimSpace(fields[1])
+		}
+		if err := s.updateServerBinary(context.Background(), repo, out); err != nil {
+			fmt.Fprintf(out, "Ошибка обновления: %v\n", err)
+		}
 	case "help", "?":
 		_, _ = io.WriteString(out, consoleHelp())
 	default:
@@ -1656,7 +1668,7 @@ func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, 
 }
 
 func consoleHelp() string {
-	return "Команды fileserver:\n" +
+	return "Команды bunker-server:\n" +
 		"  setup                            — интерактивный мастер первичной настройки\n" +
 		"  status                           — статус FileServer, Mumble и MediaMTX\n" +
 		"  startall / stopall / restart     — запуск, остановка и перезапуск всех служб\n" +
@@ -1672,6 +1684,7 @@ func consoleHelp() string {
 		"  delinvite <CODE>                 — удалить неиспользованный инвайт\n" +
 		"  users                            — показать зарегистрированных друзей\n" +
 		"  deluser <ник>                    — удалить друга и отозвать доступ\n" +
+		"  update [owner/repo]              — обновить bunker-server из GitHub-релиза (по умолчанию " + defaultServerUpdateRepo + ")\n" +
 		"  help, ?                          — справка\n"
 }
 
@@ -1879,7 +1892,7 @@ func ensureCert(certPath, keyPath string) error {
 
 	template := x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "MiniDiscord FileServer"},
+		Subject:               pkix.Name{CommonName: "Bunker Server"},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().AddDate(10, 0, 0),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
