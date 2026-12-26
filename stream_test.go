@@ -75,7 +75,15 @@ func TestStreamMPVAutoCatchUp(t *testing.T) {
 	}
 }
 
-func TestBuildFFmpegArgsUsesRTSPOverTCP(t *testing.T) {
+func forceDDAGrab(t *testing.T, ok bool) {
+	t.Helper()
+	old := ddagrabSupported
+	ddagrabSupported = func() bool { return ok }
+	t.Cleanup(func() { ddagrabSupported = old })
+}
+
+func TestBuildFFmpegArgsUsesDDAGrabAndRTSPOverTCP(t *testing.T) {
+	forceDDAGrab(t, true)
 	args, _, err := buildFFmpegArgs(StreamSettings{
 		FPS:     30,
 		Bitrate: 2500,
@@ -89,15 +97,42 @@ func TestBuildFFmpegArgsUsesRTSPOverTCP(t *testing.T) {
 	if !containsArgPair(args, "-rtsp_transport", "tcp") {
 		t.Fatalf("ffmpeg должен использовать RTSP поверх TCP: %v", args)
 	}
+	if !containsArgPair(args, "-f", "lavfi") {
+		t.Fatalf("для ddagrab нужен вход lavfi: %v", args)
+	}
+	if !containsArgPair(args, "-i", "ddagrab=output_idx=0:framerate=30:draw_mouse=1") {
+		t.Fatalf("ожидался вход ddagrab для основного экрана: %v", args)
+	}
 	if slices.Contains(args, "-video_size") {
-		t.Fatalf("gdigrab не должен получать жёсткий -video_size: %v", args)
+		t.Fatalf("ddagrab не должен получать жёсткий -video_size: %v", args)
+	}
+	if !containsArgPair(args, "-vf", "hwdownload,format=bgra,format=yuv420p") {
+		t.Fatalf("неверная цепочка фильтров ddagrab: %v", args)
+	}
+}
+
+func TestBuildFFmpegArgsGDIGrabFallback(t *testing.T) {
+	forceDDAGrab(t, false)
+	args, _, err := buildFFmpegArgs(StreamSettings{
+		FPS:     30,
+		Bitrate: 2500,
+		Encoder: "x264",
+		MediaIP: "127.0.0.1",
+		Nick:    "user1",
+	})
+	if err != nil {
+		t.Fatalf("buildFFmpegArgs fallback: %v", err)
+	}
+	if !containsArgPair(args, "-f", "gdigrab") || !containsArgPair(args, "-i", "desktop") {
+		t.Fatalf("ожидался резервный gdigrab: %v", args)
 	}
 	if slices.Contains(args, "-vf") {
-		t.Fatalf("для auto-разрешения фильтр масштабирования не нужен: %v", args)
+		t.Fatalf("для резервного gdigrab auto-разрешения фильтр не нужен: %v", args)
 	}
 }
 
 func TestAMFEncodersAndPixelFormat(t *testing.T) {
+	forceDDAGrab(t, true)
 	idxH264 := slices.Index(streamEncoders, "AMF H.264")
 	idxH265 := slices.Index(streamEncoders, "AMF H.265")
 	if idxH264 < 0 || idxH265 != idxH264+1 {
@@ -131,8 +166,8 @@ func TestAMFEncodersAndPixelFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("buildFFmpegArgs(%s): %v", tc.encoder, err)
 		}
-		if !containsArgPair(args, "-vf", "format=nv12") {
-			t.Fatalf("для %s нужен -vf format=nv12: %v", tc.encoder, args)
+		if !containsArgPair(args, "-vf", "hwdownload,format=bgra,format=nv12") {
+			t.Fatalf("для %s нужен -vf hwdownload,format=bgra,format=nv12: %v", tc.encoder, args)
 		}
 
 		args, _, err = buildFFmpegArgs(StreamSettings{
@@ -146,13 +181,14 @@ func TestAMFEncodersAndPixelFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("buildFFmpegArgs(%s, 720p): %v", tc.encoder, err)
 		}
-		if !containsArgPair(args, "-vf", "scale=1280:720:flags=fast_bilinear,format=nv12") {
-			t.Fatalf("для %s с 720p нужен scale+format=nv12: %v", tc.encoder, args)
+		if !containsArgPair(args, "-vf", "hwdownload,format=bgra,scale=1280:720:flags=fast_bilinear,format=nv12") {
+			t.Fatalf("для %s с 720p нужен hwdownload+scale+format=nv12: %v", tc.encoder, args)
 		}
 	}
 }
 
 func TestBuildFFmpegArgsResolution(t *testing.T) {
+	forceDDAGrab(t, true)
 	args, _, err := buildFFmpegArgs(StreamSettings{
 		FPS:        30,
 		Bitrate:    2500,
@@ -167,12 +203,13 @@ func TestBuildFFmpegArgsResolution(t *testing.T) {
 	if slices.Contains(args, "-video_size") {
 		t.Fatalf("не должно быть -video_size: %v", args)
 	}
-	if !containsArgPair(args, "-vf", "scale=1600:900:flags=fast_bilinear") {
+	if !containsArgPair(args, "-vf", "hwdownload,format=bgra,scale=1600:900:flags=fast_bilinear,format=yuv420p") {
 		t.Fatalf("нет фильтра масштабирования для 1600x900: %v", args)
 	}
 }
 
 func TestBuildFFmpegArgsMonitorSource(t *testing.T) {
+	forceDDAGrab(t, true)
 	monitors := listCaptureMonitors()
 	if len(monitors) == 0 {
 		t.Skip("мониторы не найдены")
@@ -189,23 +226,34 @@ func TestBuildFFmpegArgsMonitorSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildFFmpegArgs монитора: %v", err)
 	}
-	for _, want := range [][2]string{
-		{"-offset_x", fmt.Sprint(m.Left)},
-		{"-offset_y", fmt.Sprint(m.Top)},
-		{"-video_size", fmt.Sprintf("%dx%d", m.Width, m.Height)},
-		{"-i", "desktop"},
-	} {
-		if !containsArgPair(args, want[0], want[1]) {
-			t.Fatalf("нет аргумента %v: %v", want, args)
-		}
+	if !containsArgPair(args, "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=30:draw_mouse=1", m.Index)) {
+		t.Fatalf("нет входа ddagrab для монитора %d: %v", m.Index, args)
+	}
+	if !containsArgPair(args, "-vf", "hwdownload,format=bgra,format=yuv420p") {
+		t.Fatalf("нет цепочки фильтров ddagrab для монитора: %v", args)
+	}
+	if slices.Contains(args, "-offset_x") || slices.Contains(args, "-video_size") {
+		t.Fatalf("для ddagrab не нужны offset/video_size: %v", args)
 	}
 }
 
 func TestBuildFFmpegArgsWindowSourceAndMissingWindow(t *testing.T) {
-	oldExists := captureWindowExists
-	defer func() { captureWindowExists = oldExists }()
+	forceDDAGrab(t, true)
+	oldLookup := captureWindowLookup
+	defer func() { captureWindowLookup = oldLookup }()
 
-	captureWindowExists = func(title string) bool { return title == "Test Game" }
+	captureWindowLookup = func(title string) (captureWindowGeometry, bool) {
+		if title == "Test Game" {
+			return captureWindowGeometry{
+				MonitorIndex: 1,
+				X:            101,
+				Y:            51,
+				Width:        801,
+				Height:       601,
+			}, true
+		}
+		return captureWindowGeometry{}, false
+	}
 	args, _, err := buildFFmpegArgs(StreamSettings{
 		FPS:     30,
 		Bitrate: 2500,
@@ -217,11 +265,17 @@ func TestBuildFFmpegArgsWindowSourceAndMissingWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildFFmpegArgs окна: %v", err)
 	}
-	if !containsArgPair(args, "-i", "title=Test Game") {
-		t.Fatalf("для окна нужен -i title=...: %v", args)
+	if !containsArgPair(args, "-i", "ddagrab=output_idx=1:framerate=30:draw_mouse=1") {
+		t.Fatalf("окно должно захватываться с монитора через ddagrab: %v", args)
+	}
+	wantVF := "hwdownload,format=bgra,crop=800:600:100:50,format=yuv420p"
+	if !containsArgPair(args, "-vf", wantVF) {
+		t.Fatalf("ожидался фильтр %q: %v", wantVF, args)
 	}
 
-	captureWindowExists = func(string) bool { return false }
+	captureWindowLookup = func(string) (captureWindowGeometry, bool) {
+		return captureWindowGeometry{}, false
+	}
 	_, _, err = buildFFmpegArgs(StreamSettings{
 		FPS:     30,
 		Bitrate: 2500,
@@ -236,6 +290,7 @@ func TestBuildFFmpegArgsWindowSourceAndMissingWindow(t *testing.T) {
 }
 
 func TestBuildFFmpegArgsStreamAudio(t *testing.T) {
+	forceDDAGrab(t, true)
 	args, _, err := buildFFmpegArgs(StreamSettings{
 		FPS:         30,
 		Bitrate:     2500,
@@ -247,6 +302,9 @@ func TestBuildFFmpegArgsStreamAudio(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("buildFFmpegArgs со звуком: %v", err)
+	}
+	if !containsArgPair(args, "-i", "ddagrab=output_idx=0:framerate=30:draw_mouse=1") {
+		t.Fatalf("со звуком видео должно идти через ddagrab: %v", args)
 	}
 	for _, want := range [][2]string{
 		{"-f", "dshow"},

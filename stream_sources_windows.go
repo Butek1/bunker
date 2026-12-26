@@ -37,7 +37,19 @@ var (
 	procIsWindowVisible      = user32DLL.NewProc("IsWindowVisible")
 	procGetWindowTextLengthW = user32DLL.NewProc("GetWindowTextLengthW")
 	procGetWindowTextW       = user32DLL.NewProc("GetWindowTextW")
+	procGetWindowRect        = user32DLL.NewProc("GetWindowRect")
+	procMonitorFromWindow    = user32DLL.NewProc("MonitorFromWindow")
 )
+
+// captureWindowGeometry — область окна для захвата через ddagrab:
+// координаты и размеры относительно выбранного монитора (все значения чётные).
+type captureWindowGeometry struct {
+	MonitorIndex int
+	X            int
+	Y            int
+	Width        int
+	Height       int
+}
 
 type winRect struct {
 	Left   int32
@@ -100,6 +112,21 @@ func isServiceWindowTitle(title string) bool {
 	return strings.Contains(lower, "minidiscord")
 }
 
+// windowTitle возвращает заголовок окна или пустую строку.
+func windowTitle(hwnd uintptr) string {
+	n, _, _ := procGetWindowTextLengthW.Call(hwnd)
+	if n == 0 {
+		return ""
+	}
+	buf := make([]uint16, int(n)+1)
+	if copied, _, _ := procGetWindowTextW.Call(
+		hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)),
+	); copied == 0 {
+		return ""
+	}
+	return strings.TrimSpace(syscall.UTF16ToString(buf))
+}
+
 // listCaptureWindowTitles перечисляет заголовки видимых окон верхнего уровня.
 func listCaptureWindowTitles() []string {
 	seen := make(map[string]bool)
@@ -108,17 +135,7 @@ func listCaptureWindowTitles() []string {
 		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
 			return 1
 		}
-		n, _, _ := procGetWindowTextLengthW.Call(hwnd)
-		if n == 0 {
-			return 1
-		}
-		buf := make([]uint16, int(n)+1)
-		if copied, _, _ := procGetWindowTextW.Call(
-			hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)),
-		); copied == 0 {
-			return 1
-		}
-		title := strings.TrimSpace(syscall.UTF16ToString(buf))
+		title := windowTitle(hwnd)
 		if title == "" || isServiceWindowTitle(title) {
 			return 1
 		}
@@ -132,6 +149,102 @@ func listCaptureWindowTitles() []string {
 	})
 	_, _, _ = procEnumWindows.Call(cb, 0)
 	return titles
+}
+
+// findWindowHandleByTitle находит HWND видимого окна с указанным заголовком.
+func findWindowHandleByTitle(title string) uintptr {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return 0
+	}
+	var found uintptr
+	cb := syscall.NewCallback(func(hwnd, lParam uintptr) uintptr {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+			return 1
+		}
+		got := windowTitle(hwnd)
+		if got == "" || isServiceWindowTitle(got) {
+			return 1
+		}
+		if strings.EqualFold(got, title) {
+			found = hwnd
+			return 0
+		}
+		return 1
+	})
+	_, _, _ = procEnumWindows.Call(cb, 0)
+	return found
+}
+
+// findCaptureWindowGeometry вычисляет координаты окна относительно его монитора
+// через GetWindowRect + MonitorFromWindow и приводит их к чётным значениям,
+// пригодным для фильтра crop=W:H:X:Y.
+func findCaptureWindowGeometry(title string) (captureWindowGeometry, bool) {
+	hwnd := findWindowHandleByTitle(title)
+	if hwnd == 0 {
+		return captureWindowGeometry{}, false
+	}
+	var rect winRect
+	if ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rect))); ok == 0 {
+		return captureWindowGeometry{}, false
+	}
+	// MONITOR_DEFAULTTONEAREST = 2.
+	hmon, _, _ := procMonitorFromWindow.Call(hwnd, 2)
+	if hmon == 0 {
+		return captureWindowGeometry{}, false
+	}
+	var mi winMonitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if ok, _, _ := procGetMonitorInfoW.Call(hmon, uintptr(unsafe.Pointer(&mi))); ok == 0 {
+		return captureWindowGeometry{}, false
+	}
+	monLeft := int(mi.RcMonitor.Left)
+	monTop := int(mi.RcMonitor.Top)
+	monRight := int(mi.RcMonitor.Right)
+	monBottom := int(mi.RcMonitor.Bottom)
+	monW := monRight - monLeft
+	monH := monBottom - monTop
+	if monW < 2 || monH < 2 {
+		return captureWindowGeometry{}, false
+	}
+
+	monitorIndex := 0
+	for _, m := range listCaptureMonitors() {
+		if m.Left == monLeft && m.Top == monTop && m.Width == monW && m.Height == monH {
+			monitorIndex = m.Index
+			break
+		}
+	}
+
+	left := maxInt(int(rect.Left), monLeft)
+	top := maxInt(int(rect.Top), monTop)
+	right := minInt(int(rect.Right), monRight)
+	bottom := minInt(int(rect.Bottom), monBottom)
+	w := right - left
+	h := bottom - top
+	if w < 2 || h < 2 {
+		return captureWindowGeometry{}, false
+	}
+	x := evenFloor(left - monLeft)
+	y := evenFloor(top - monTop)
+	w = evenFloor(w)
+	h = evenFloor(h)
+	if x+w > monW {
+		w = evenFloor(monW - x)
+	}
+	if y+h > monH {
+		h = evenFloor(monH - y)
+	}
+	if w < 2 || h < 2 {
+		return captureWindowGeometry{}, false
+	}
+	return captureWindowGeometry{
+		MonitorIndex: monitorIndex,
+		X:            x,
+		Y:            y,
+		Width:        w,
+		Height:       h,
+	}, true
 }
 
 // windowExistsByTitle проверяет, что видимое окно с указанным заголовком ещё открыто.

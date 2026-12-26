@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -170,6 +171,29 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// evenFloor округляет неотрицательное число вниз до чётного. Чётные размеры и
+// координаты нужны для корректного crop/кодирования в yuv420p.
+func evenFloor(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	return v &^ 1
+}
+
 // StreamSettings — параметры запуска трансляции экрана.
 type StreamSettings struct {
 	FPS         int
@@ -183,8 +207,40 @@ type StreamSettings struct {
 	Nick        string
 }
 
-// captureWindowExists используется buildFFmpegArgs и подменяется в тестах.
-var captureWindowExists = windowExistsByTitle
+// captureWindowLookup используется buildFFmpegArgs и подменяется в тестах.
+var captureWindowLookup = findCaptureWindowGeometry
+
+// ddagrabSupported проверяет поддержку фильтра ddagrab в установленном ffmpeg.
+// При отсутствии ddagrab транслирование откатывается на резервный gdigrab.
+var ddagrabSupported = detectDDAGrabSupport
+
+var (
+	ddagrabCheckOnce sync.Once
+	ddagrabCheckOK   bool
+)
+
+func detectDDAGrabSupport() bool {
+	ddagrabCheckOnce.Do(func() {
+		ffmpegPath, err := getBinaryPath("ffmpeg.exe")
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-filters")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		out, _ := cmd.CombinedOutput()
+		ddagrabCheckOK = strings.Contains(string(out), "ddagrab")
+	})
+	return ddagrabCheckOK
+}
+
+func ddagrabInputArgs(outputIdx, fps int) []string {
+	return []string{
+		"-f", "lavfi",
+		"-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1", outputIdx, fps),
+	}
+}
 
 // streamScaleFilter возвращает фильтр масштабирования для выбранного разрешения.
 func streamScaleFilter(resolution string) string {
@@ -217,17 +273,26 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	if source == "" {
 		source = StreamSourceDesktop
 	}
-	videoInput := []string{
+	useDDAGrab := ddagrabSupported()
+	gdigrabBase := []string{
 		"-f", "gdigrab",
 		"-framerate", strconv.Itoa(fps),
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 	}
+	var videoInput []string
+	cropFilter := ""
 	switch {
 	case source == StreamSourceDesktop:
-		// Захватываем весь рабочий стол без жёсткого -video_size, чтобы не обрезать
-		// мониторы 2K/4K; при выбранном разрешении масштабируем фильтром.
-		videoInput = append(videoInput, "-i", "desktop")
+		if useDDAGrab {
+			// ddagrab (Desktop Duplication API) корректно захватывает браузеры
+			// и DirectX-игры с аппаратным ускорением, в отличие от gdigrab.
+			videoInput = ddagrabInputArgs(0, fps)
+		} else {
+			// Резервный gdigrab: весь рабочий стол без жёсткого -video_size,
+			// чтобы не обрезать мониторы 2K/4K.
+			videoInput = append(append([]string{}, gdigrabBase...), "-i", "desktop")
+		}
 	case strings.HasPrefix(source, StreamSourceMonitorPref):
 		idxStr := strings.TrimPrefix(source, StreamSourceMonitorPref)
 		idx, convErr := strconv.Atoi(idxStr)
@@ -238,21 +303,38 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 		if !ok {
 			return nil, "", fmt.Errorf("монитор %d не найден — выберите другой источник или обновите список источников", idx+1)
 		}
-		videoInput = append(videoInput,
-			"-offset_x", strconv.Itoa(mon.Left),
-			"-offset_y", strconv.Itoa(mon.Top),
-			"-video_size", fmt.Sprintf("%dx%d", mon.Width, mon.Height),
-			"-i", "desktop",
-		)
+		if useDDAGrab {
+			videoInput = ddagrabInputArgs(idx, fps)
+		} else {
+			videoInput = append(append([]string{}, gdigrabBase...),
+				"-offset_x", strconv.Itoa(mon.Left),
+				"-offset_y", strconv.Itoa(mon.Top),
+				"-video_size", fmt.Sprintf("%dx%d", mon.Width, mon.Height),
+				"-i", "desktop",
+			)
+		}
 	case strings.HasPrefix(source, StreamSourceWindowPref):
 		title := strings.TrimSpace(strings.TrimPrefix(source, StreamSourceWindowPref))
 		if title == "" {
 			return nil, "", errors.New("не указан заголовок окна для трансляции — выберите источник заново")
 		}
-		if !captureWindowExists(title) {
-			return nil, "", fmt.Errorf("окно «%s» не найдено или закрыто — выберите «Весь экран (основной)» или обновите список окон", title)
+		geo, ok := captureWindowLookup(title)
+		if !ok {
+			return nil, "", fmt.Errorf("окно «%s» не найдено, свёрнуто или закрыто — выберите «Весь экран (основной)» или обновите список окон", title)
 		}
-		videoInput = append(videoInput, "-i", "title="+title)
+		if useDDAGrab {
+			w := evenFloor(geo.Width)
+			h := evenFloor(geo.Height)
+			x := evenFloor(geo.X)
+			y := evenFloor(geo.Y)
+			if w < 2 || h < 2 {
+				return nil, "", fmt.Errorf("не удалось определить размеры окна «%s» — выберите другой источник или обновите список окон", title)
+			}
+			videoInput = ddagrabInputArgs(geo.MonitorIndex, fps)
+			cropFilter = fmt.Sprintf("crop=%d:%d:%d:%d", w, h, x, y)
+		} else {
+			videoInput = append(append([]string{}, gdigrabBase...), "-i", "title="+title)
+		}
 	default:
 		return nil, "", fmt.Errorf("неизвестный источник трансляции %q — обновите список источников", source)
 	}
@@ -264,12 +346,21 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	}
 
 	var vfParts []string
+	if useDDAGrab {
+		vfParts = append(vfParts, "hwdownload,format=bgra")
+		if cropFilter != "" {
+			vfParts = append(vfParts, cropFilter)
+		}
+	}
 	if vf := streamScaleFilter(s.Resolution); vf != "" {
 		vfParts = append(vfParts, vf)
 	}
-	if s.Encoder == "AMF H.264" || s.Encoder == "AMF H.265" {
-		// AMD VCN ожидает на входе nv12, а не bgra от gdigrab.
+	isAMF := s.Encoder == "AMF H.264" || s.Encoder == "AMF H.265"
+	if isAMF {
+		// AMD VCN ожидает на входе nv12.
 		vfParts = append(vfParts, "format=nv12")
+	} else if useDDAGrab {
+		vfParts = append(vfParts, "format=yuv420p")
 	}
 	if len(vfParts) > 0 {
 		args = append(args, "-vf", strings.Join(vfParts, ","))
