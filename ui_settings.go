@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -480,6 +482,7 @@ func (a *App) showAudioError(err error) {
 const (
 	streamPlayerMPVLabel    = "mpv (низкая задержка + авто-догон)"
 	streamPlayerFFplayLabel = "ffplay (минимальный буфер)"
+	streamAudioNoneLabel    = "Без звука"
 )
 
 func streamPlayerLabel(player string) string {
@@ -529,7 +532,123 @@ func streamResolutionFromLabel(label string) string {
 	}
 }
 
+// captureSourceLabelForID возвращает подпись источника, даже если он сейчас
+// не найден в списке (например, сохранённое окно уже закрыто).
+func captureSourceLabelForID(id string) string {
+	id = strings.TrimSpace(id)
+	switch {
+	case id == "" || id == StreamSourceDesktop:
+		return "Весь экран (основной)"
+	case strings.HasPrefix(id, StreamSourceMonitorPref):
+		n, err := strconv.Atoi(strings.TrimPrefix(id, StreamSourceMonitorPref))
+		if err == nil && n >= 0 {
+			return fmt.Sprintf("Монитор %d (недоступен)", n+1)
+		}
+		return id
+	case strings.HasPrefix(id, StreamSourceWindowPref):
+		return "Окно: " + strings.TrimPrefix(id, StreamSourceWindowPref) + " (не найдено)"
+	default:
+		return id
+	}
+}
+
+func (a *App) reloadStreamSources() {
+	if a.streamSourceSelect == nil {
+		return
+	}
+	sources := listCaptureSources()
+	a.streamSources = sources
+	cur := strings.TrimSpace(a.cfg.StreamSource)
+	if cur == "" {
+		cur = StreamSourceDesktop
+	}
+	labels := make([]string, 0, len(sources)+1)
+	selLabel := ""
+	for _, src := range sources {
+		labels = append(labels, src.Label)
+		if src.ID == cur {
+			selLabel = src.Label
+		}
+	}
+	if selLabel == "" {
+		selLabel = captureSourceLabelForID(cur)
+		labels = append(labels, selLabel)
+	}
+
+	a.updatingUI = true
+	defer func() { a.updatingUI = false }()
+	a.streamSourceSelect.SetOptions(labels)
+	a.streamSourceSelect.SetSelected(selLabel)
+}
+
+func (a *App) reloadStreamAudioDevices() {
+	if a.streamAudioSelect == nil {
+		return
+	}
+	devices := listStreamAudioDevices()
+	opts := append([]string{streamAudioNoneLabel}, devices...)
+	cur := strings.TrimSpace(a.cfg.StreamAudioDevice)
+	selLabel := streamAudioNoneLabel
+	if cur != "" {
+		found := false
+		for _, dev := range devices {
+			if dev == cur {
+				found = true
+				break
+			}
+		}
+		if !found {
+			opts = append(opts, cur)
+		}
+		selLabel = cur
+	}
+
+	a.updatingUI = true
+	defer func() { a.updatingUI = false }()
+	a.streamAudioSelect.SetOptions(opts)
+	a.streamAudioSelect.SetSelected(selLabel)
+}
+
 func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
+	a.streamSourceSelect = widget.NewSelect(nil, func(label string) {
+		if a.updatingUI || label == "" {
+			return
+		}
+		for _, src := range a.streamSources {
+			if src.Label == label {
+				if a.cfg.StreamSource == src.ID {
+					return
+				}
+				a.cfg.StreamSource = src.ID
+				a.saveConfig()
+				return
+			}
+		}
+	})
+	streamSourceRefreshBtn := widget.NewButton("🔄 Обновить", func() {
+		a.reloadStreamSources()
+		a.reloadStreamAudioDevices()
+	})
+	streamSourceRefreshBtn.Importance = widget.LowImportance
+	sourceRow := container.NewBorder(nil, nil, nil, streamSourceRefreshBtn, a.streamSourceSelect)
+
+	a.streamAudioSelect = widget.NewSelect([]string{streamAudioNoneLabel}, func(label string) {
+		if a.updatingUI || label == "" {
+			return
+		}
+		dev := ""
+		if label != streamAudioNoneLabel {
+			dev = label
+		}
+		if dev == a.cfg.StreamAudioDevice {
+			return
+		}
+		a.cfg.StreamAudioDevice = dev
+		a.saveConfig()
+	})
+	a.reloadStreamSources()
+	a.reloadStreamAudioDevices()
+
 	enc := a.cfg.StreamEncoder
 	if !isSupportedEncoder(enc) {
 		enc = "x264"
@@ -621,7 +740,12 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 
 	content := container.NewVBox(
 		sectionTitle("Стрим экрана"),
-		mutedLabel("Кодировщик, разрешение, частота кадров, битрейт трансляции и плеер просмотра."),
+		mutedLabel("Источник видео, звук, кодировщик, разрешение, частота кадров, битрейт трансляции и плеер просмотра."),
+		widget.NewLabel("Источник видео"),
+		sourceRow,
+		widget.NewLabel("Звук на стриме"),
+		a.streamAudioSelect,
+		mutedLabel("Для захвата звука игр без виртуального кабеля в Windows можно включить «Стерео микшер» (Stereo Mix) в параметрах звука и выбрать его в списке."),
 		widget.NewLabel("Кодировщик"),
 		a.streamEncSelect,
 		widget.NewLabel("Разрешение стрима"),

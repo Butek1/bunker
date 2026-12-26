@@ -581,13 +581,15 @@ func (a *App) startScreenStream() {
 	ip := a.currentMediaIP()
 
 	settings := StreamSettings{
-		FPS:        a.cfg.StreamFPS,
-		Bitrate:    a.cfg.StreamBitrate,
-		Encoder:    a.cfg.StreamEncoder,
-		Resolution: normalizeStreamResolution(a.cfg.StreamResolution),
-		MediaIP:    ip,
-		MediaAuth:  a.currentMediaAuth(),
-		Nick:       nick,
+		FPS:         a.cfg.StreamFPS,
+		Bitrate:     a.cfg.StreamBitrate,
+		Encoder:     a.cfg.StreamEncoder,
+		Resolution:  normalizeStreamResolution(a.cfg.StreamResolution),
+		Source:      a.cfg.StreamSource,
+		AudioDevice: a.cfg.StreamAudioDevice,
+		MediaIP:     ip,
+		MediaAuth:   a.currentMediaAuth(),
+		Nick:        nick,
 	}
 	target, err := a.streamer.StartStream(settings)
 	if err != nil {

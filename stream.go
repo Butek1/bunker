@@ -172,14 +172,19 @@ func clampInt(v, lo, hi int) int {
 
 // StreamSettings — параметры запуска трансляции экрана.
 type StreamSettings struct {
-	FPS        int
-	Bitrate    int
-	Encoder    string
-	Resolution string // "auto" или "1920x1080"/"1600x900"/"1280x720"
-	MediaIP    string
-	MediaAuth  string // "user:pass" для MediaMTX, пусто — без авторизации
-	Nick       string
+	FPS         int
+	Bitrate     int
+	Encoder     string
+	Resolution  string // "auto" или "1920x1080"/"1600x900"/"1280x720"
+	Source      string // "desktop", "monitor:<index>" или "window:<заголовок>"
+	AudioDevice string // имя dshow-устройства захвата звука; пусто — без звука
+	MediaIP     string
+	MediaAuth   string // "user:pass" для MediaMTX, пусто — без авторизации
+	Nick        string
 }
+
+// captureWindowExists используется buildFFmpegArgs и подменяется в тестах.
+var captureWindowExists = windowExistsByTitle
 
 // streamScaleFilter возвращает фильтр масштабирования для выбранного разрешения.
 func streamScaleFilter(resolution string) string {
@@ -208,15 +213,56 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	}
 	target = screenStreamURL(s.MediaIP, s.Nick, s.MediaAuth)
 
-	// Захватываем весь рабочий стол без жёсткого -video_size, чтобы не обрезать
-	// мониторы 2K/4K; при выбранном разрешении масштабируем фильтром.
-	args = []string{
+	source := strings.TrimSpace(s.Source)
+	if source == "" {
+		source = StreamSourceDesktop
+	}
+	videoInput := []string{
 		"-f", "gdigrab",
 		"-framerate", strconv.Itoa(fps),
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
-		"-i", "desktop",
 	}
+	switch {
+	case source == StreamSourceDesktop:
+		// Захватываем весь рабочий стол без жёсткого -video_size, чтобы не обрезать
+		// мониторы 2K/4K; при выбранном разрешении масштабируем фильтром.
+		videoInput = append(videoInput, "-i", "desktop")
+	case strings.HasPrefix(source, StreamSourceMonitorPref):
+		idxStr := strings.TrimPrefix(source, StreamSourceMonitorPref)
+		idx, convErr := strconv.Atoi(idxStr)
+		if convErr != nil || idx < 0 {
+			return nil, "", fmt.Errorf("некорректный источник монитора %q — обновите список источников", source)
+		}
+		mon, ok := findCaptureMonitor(idx)
+		if !ok {
+			return nil, "", fmt.Errorf("монитор %d не найден — выберите другой источник или обновите список источников", idx+1)
+		}
+		videoInput = append(videoInput,
+			"-offset_x", strconv.Itoa(mon.Left),
+			"-offset_y", strconv.Itoa(mon.Top),
+			"-video_size", fmt.Sprintf("%dx%d", mon.Width, mon.Height),
+			"-i", "desktop",
+		)
+	case strings.HasPrefix(source, StreamSourceWindowPref):
+		title := strings.TrimSpace(strings.TrimPrefix(source, StreamSourceWindowPref))
+		if title == "" {
+			return nil, "", errors.New("не указан заголовок окна для трансляции — выберите источник заново")
+		}
+		if !captureWindowExists(title) {
+			return nil, "", fmt.Errorf("окно «%s» не найдено или закрыто — выберите «Весь экран (основной)» или обновите список окон", title)
+		}
+		videoInput = append(videoInput, "-i", "title="+title)
+	default:
+		return nil, "", fmt.Errorf("неизвестный источник трансляции %q — обновите список источников", source)
+	}
+
+	args = append(args, videoInput...)
+	audioDevice := strings.TrimSpace(s.AudioDevice)
+	if audioDevice != "" {
+		args = append(args, "-f", "dshow", "-i", "audio="+audioDevice)
+	}
+
 	var vfParts []string
 	if vf := streamScaleFilter(s.Resolution); vf != "" {
 		vfParts = append(vfParts, vf)
@@ -228,12 +274,25 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	if len(vfParts) > 0 {
 		args = append(args, "-vf", strings.Join(vfParts, ","))
 	}
+	if audioDevice != "" {
+		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
+	}
 	args = append(args, codec...)
 	args = append(args,
 		"-pix_fmt", "yuv420p",
 		"-g", strconv.Itoa(fps),
 		"-bf", "0",
 		"-b:v", fmt.Sprintf("%dk", bitrate),
+	)
+	if audioDevice != "" {
+		args = append(args,
+			"-c:a", "aac",
+			"-b:a", "128k",
+			"-ar", "48000",
+			"-ac", "2",
+		)
+	}
+	args = append(args,
 		"-f", "rtsp",
 		"-rtsp_transport", "tcp",
 		target,

@@ -155,6 +155,9 @@ type App struct {
 	masterLabel        *widget.Label
 	bufferSlider       *widget.Slider
 	bufferLabel        *widget.Label
+	streamSourceSelect *widget.Select
+	streamAudioSelect  *widget.Select
+	streamSources      []captureSource
 	streamEncSelect    *widget.Select
 	streamPlayerSelect *widget.Select
 	streamResSelect    *widget.Select

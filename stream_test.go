@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -167,6 +169,112 @@ func TestBuildFFmpegArgsResolution(t *testing.T) {
 	}
 	if !containsArgPair(args, "-vf", "scale=1600:900:flags=fast_bilinear") {
 		t.Fatalf("нет фильтра масштабирования для 1600x900: %v", args)
+	}
+}
+
+func TestBuildFFmpegArgsMonitorSource(t *testing.T) {
+	monitors := listCaptureMonitors()
+	if len(monitors) == 0 {
+		t.Skip("мониторы не найдены")
+	}
+	m := monitors[0]
+	args, _, err := buildFFmpegArgs(StreamSettings{
+		FPS:     30,
+		Bitrate: 2500,
+		Encoder: "x264",
+		Source:  fmt.Sprintf("%s%d", StreamSourceMonitorPref, m.Index),
+		MediaIP: "127.0.0.1",
+		Nick:    "user1",
+	})
+	if err != nil {
+		t.Fatalf("buildFFmpegArgs монитора: %v", err)
+	}
+	for _, want := range [][2]string{
+		{"-offset_x", fmt.Sprint(m.Left)},
+		{"-offset_y", fmt.Sprint(m.Top)},
+		{"-video_size", fmt.Sprintf("%dx%d", m.Width, m.Height)},
+		{"-i", "desktop"},
+	} {
+		if !containsArgPair(args, want[0], want[1]) {
+			t.Fatalf("нет аргумента %v: %v", want, args)
+		}
+	}
+}
+
+func TestBuildFFmpegArgsWindowSourceAndMissingWindow(t *testing.T) {
+	oldExists := captureWindowExists
+	defer func() { captureWindowExists = oldExists }()
+
+	captureWindowExists = func(title string) bool { return title == "Test Game" }
+	args, _, err := buildFFmpegArgs(StreamSettings{
+		FPS:     30,
+		Bitrate: 2500,
+		Encoder: "x264",
+		Source:  "window:Test Game",
+		MediaIP: "127.0.0.1",
+		Nick:    "user1",
+	})
+	if err != nil {
+		t.Fatalf("buildFFmpegArgs окна: %v", err)
+	}
+	if !containsArgPair(args, "-i", "title=Test Game") {
+		t.Fatalf("для окна нужен -i title=...: %v", args)
+	}
+
+	captureWindowExists = func(string) bool { return false }
+	_, _, err = buildFFmpegArgs(StreamSettings{
+		FPS:     30,
+		Bitrate: 2500,
+		Encoder: "x264",
+		Source:  "window:Closed Game",
+		MediaIP: "127.0.0.1",
+		Nick:    "user1",
+	})
+	if err == nil || !strings.Contains(err.Error(), "не найдено") {
+		t.Fatalf("ожидалась понятная ошибка для закрытого окна, получено: %v", err)
+	}
+}
+
+func TestBuildFFmpegArgsStreamAudio(t *testing.T) {
+	args, _, err := buildFFmpegArgs(StreamSettings{
+		FPS:         30,
+		Bitrate:     2500,
+		Encoder:     "x264",
+		Source:      StreamSourceDesktop,
+		AudioDevice: "Stereo Mix (Realtek(R) Audio)",
+		MediaIP:     "127.0.0.1",
+		Nick:        "user1",
+	})
+	if err != nil {
+		t.Fatalf("buildFFmpegArgs со звуком: %v", err)
+	}
+	for _, want := range [][2]string{
+		{"-f", "dshow"},
+		{"-i", "audio=Stereo Mix (Realtek(R) Audio)"},
+		{"-c:a", "aac"},
+	} {
+		if !containsArgPair(args, want[0], want[1]) {
+			t.Fatalf("нет аргумента звука %v: %v", want, args)
+		}
+	}
+	if !containsArgPair(args, "-map", "0:v:0") || !containsArgPair(args, "-map", "1:a:0") {
+		t.Fatalf("нет -map для видео и звука: %v", args)
+	}
+}
+
+func TestParseDshowAudioDevices(t *testing.T) {
+	output := strings.Join([]string{
+		`[dshow @ 000] "Microphone (Realtek(R) Audio)" (audio)`,
+		`[dshow @ 000]   Alternative name "@device_cm_{123}"`,
+		`[dshow @ 000] "USB Camera" (video)`,
+		`[dshow @ 000]   Alternative name "@device_pv_{456}"`,
+		`[dshow @ 000] "Stereo Mix (Realtek(R) Audio)" (audio)`,
+		`[dshow @ 000] "Stereo Mix (Realtek(R) Audio)" (audio)`,
+	}, "\n")
+	got := parseDshowAudioDevices(output)
+	want := []string{"Microphone (Realtek(R) Audio)", "Stereo Mix (Realtek(R) Audio)"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("устройства dshow = %v, ожидалось %v", got, want)
 	}
 }
 

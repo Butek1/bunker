@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeStreamPlayerConfig(t *testing.T) {
 	if got := normalizeStreamPlayer(""); got != StreamPlayerMPV {
@@ -25,6 +28,53 @@ func TestNormalizeStreamPlayerConfig(t *testing.T) {
 	}
 	if DefaultConfig().StreamPlayer != StreamPlayerMPV {
 		t.Fatalf("по умолчанию StreamPlayer должен быть mpv")
+	}
+}
+
+func TestNormalizeStreamSourceAndAudioConfig(t *testing.T) {
+	def := DefaultConfig()
+	if def.StreamSource != StreamSourceDesktop {
+		t.Fatalf("по умолчанию StreamSource должен быть desktop, получено %q", def.StreamSource)
+	}
+	if def.StreamAudioDevice != "" {
+		t.Fatalf("по умолчанию StreamAudioDevice должен быть пустым, получено %q", def.StreamAudioDevice)
+	}
+
+	cfg := &Config{StreamSource: "", StreamAudioDevice: "  Stereo Mix  "}
+	normalizeConfig(cfg)
+	if cfg.StreamSource != StreamSourceDesktop {
+		t.Fatalf("пустой StreamSource должен стать desktop, получено %q", cfg.StreamSource)
+	}
+	if cfg.StreamAudioDevice != "Stereo Mix" {
+		t.Fatalf("StreamAudioDevice должен быть обрезан от пробелов, получено %q", cfg.StreamAudioDevice)
+	}
+
+	cfg.StreamSource = "window:Test Game"
+	normalizeConfig(cfg)
+	if cfg.StreamSource != "window:Test Game" {
+		t.Fatalf("StreamSource окна не должен меняться: %q", cfg.StreamSource)
+	}
+	cfg.StreamSource = "monitor:1"
+	normalizeConfig(cfg)
+	if cfg.StreamSource != "monitor:1" {
+		t.Fatalf("StreamSource монитора не должен меняться: %q", cfg.StreamSource)
+	}
+	cfg.StreamSource = "invalid"
+	normalizeConfig(cfg)
+	if cfg.StreamSource != StreamSourceDesktop {
+		t.Fatalf("неизвестный StreamSource должен стать desktop, получено %q", cfg.StreamSource)
+	}
+}
+
+func TestStreamSourceLabels(t *testing.T) {
+	if got := captureSourceLabelForID(StreamSourceDesktop); !strings.Contains(got, "Весь экран") {
+		t.Fatalf("неожиданная подпись desktop: %q", got)
+	}
+	if got := captureSourceLabelForID("monitor:2"); !strings.Contains(got, "Монитор 3") {
+		t.Fatalf("неожиданная подпись monitor:2: %q", got)
+	}
+	if got := captureSourceLabelForID("window:Game"); !strings.Contains(got, "Окно: Game") {
+		t.Fatalf("неожиданная подпись window:Game: %q", got)
 	}
 }
 
