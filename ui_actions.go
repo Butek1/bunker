@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -9,12 +10,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/widget"
 )
 
 // ---------- Подключение ----------
@@ -644,4 +647,174 @@ func (a *App) handleStreamExit(err error, logTail string) {
 		msg += "\n\nЖурнал ffmpeg:\n" + strings.TrimSpace(logTail)
 	}
 	dialog.ShowInformation("Стрим экрана", msg, a.win)
+}
+
+// ---------- Обновление клиента ----------
+
+// setUpdateStatus обновляет строку состояния на странице «Обновления».
+func (a *App) setUpdateStatus(text string, isError bool) {
+	if a.updateStatusLabel == nil {
+		return
+	}
+	a.updateStatusLabel.SetText(text)
+	if isError {
+		a.updateStatusLabel.Importance = widget.DangerImportance
+	} else {
+		a.updateStatusLabel.Importance = widget.MediumImportance
+	}
+	a.updateStatusLabel.Refresh()
+}
+
+// setUpdateBusyUI блокирует кнопку проверки/установки на время сетевых операций.
+func (a *App) setUpdateBusyUI(busy bool) {
+	if a.updateCheckBtn == nil {
+		return
+	}
+	if busy {
+		a.updateCheckBtn.SetText("Обновление...")
+		a.updateCheckBtn.Disable()
+	} else {
+		a.updateCheckBtn.SetText("Проверить обновления")
+		a.updateCheckBtn.Enable()
+	}
+}
+
+// startAutomaticUpdateCheck проверяет обновления при запуске и предлагает
+// установить новую версию. Ошибки проверки при старте не показываются.
+func (a *App) startAutomaticUpdateCheck() {
+	time.Sleep(2 * time.Second)
+	if a.closing.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	info, err := checkClientUpdate(ctx, defaultUpdateRepo, AppVersion)
+	if err != nil || a.closing.Load() || !info.Available {
+		return
+	}
+	fyne.Do(func() {
+		if a.closing.Load() {
+			return
+		}
+		a.setUpdateStatus(fmt.Sprintf("Доступна новая версия Bunker %s (установлена %s).",
+			displayVersion(info.Version), displayVersion(AppVersion)), false)
+		a.promptClientUpdate(info)
+	})
+}
+
+// checkForUpdatesManual запускает ручную проверку обновлений из настроек.
+func (a *App) checkForUpdatesManual() {
+	if a.closing.Load() {
+		return
+	}
+	if !a.updateBusy.CompareAndSwap(false, true) {
+		return
+	}
+	a.setUpdateBusyUI(true)
+	a.setUpdateStatus("Проверка обновлений на GitHub...", false)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		info, err := checkClientUpdate(ctx, defaultUpdateRepo, AppVersion)
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.updateBusy.Store(false)
+			a.setUpdateBusyUI(false)
+			if err != nil {
+				msg := fmt.Sprintf("Не удалось проверить обновления: %v", err)
+				a.setUpdateStatus(msg, true)
+				dialog.ShowError(errors.New(msg), a.uiParent())
+				return
+			}
+			if !info.Available {
+				msg := fmt.Sprintf("У вас установлена последняя версия Bunker %s.", displayVersion(AppVersion))
+				a.setUpdateStatus(msg, false)
+				dialog.ShowInformation("Обновления", msg, a.uiParent())
+				return
+			}
+			a.setUpdateStatus(fmt.Sprintf("Доступна новая версия Bunker %s (установлена %s).",
+				displayVersion(info.Version), displayVersion(AppVersion)), false)
+			a.promptClientUpdate(info)
+		})
+	}()
+}
+
+// promptClientUpdate предлагает пользователю установить найденное обновление.
+func (a *App) promptClientUpdate(info clientUpdateInfo) {
+	if !info.Available || a.closing.Load() {
+		return
+	}
+	msg := fmt.Sprintf(
+		"Доступна новая версия Bunker %s.\nУстановлена версия %s.\n\nОбновить сейчас? Bunker будет перезапущен.",
+		displayVersion(info.Version), displayVersion(AppVersion))
+	if url := strings.TrimSpace(info.Release.HTMLURL); url != "" {
+		msg += "\n\n" + url
+	}
+	dialog.ShowConfirm("Доступно обновление Bunker", msg, func(ok bool) {
+		if !ok || a.closing.Load() {
+			return
+		}
+		a.installClientUpdate(info)
+	}, a.uiParent())
+}
+
+// installClientUpdate скачивает и устанавливает обновление, затем перезапускает клиент.
+func (a *App) installClientUpdate(info clientUpdateInfo) {
+	if a.closing.Load() {
+		return
+	}
+	if !a.updateBusy.CompareAndSwap(false, true) {
+		return
+	}
+	a.setUpdateBusyUI(true)
+	a.setUpdateStatus(fmt.Sprintf("Загрузка Bunker %s...", displayVersion(info.Version)), false)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		err := installClientUpdateRelease(ctx, info, nil)
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			if err != nil {
+				a.updateBusy.Store(false)
+				a.setUpdateBusyUI(false)
+				msg := fmt.Sprintf("Не удалось обновить Bunker: %v", err)
+				a.setUpdateStatus(msg, true)
+				dialog.ShowError(errors.New(msg), a.uiParent())
+				return
+			}
+			a.setUpdateStatus("Обновление установлено. Перезапуск Bunker...", false)
+			if err := a.restartClientAfterUpdate(); err != nil {
+				a.updateBusy.Store(false)
+				a.setUpdateBusyUI(false)
+				msg := fmt.Sprintf("Обновление установлено, но не удалось перезапустить Bunker: %v", err)
+				a.setUpdateStatus(msg, true)
+				dialog.ShowError(errors.New(msg), a.uiParent())
+			}
+		})
+	}()
+}
+
+// restartClientAfterUpdate запускает новую версию Bunker.exe и завершает текущую.
+func (a *App) restartClientAfterUpdate() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	a.saveWindowState()
+	if err := startDetachedClientProcess(exe, os.Args[1:]); err != nil {
+		return err
+	}
+	a.shutdown()
+	a.fyneApp.Quit()
+	return nil
 }

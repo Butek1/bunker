@@ -46,6 +46,9 @@ import (
 )
 
 const (
+	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
+	ServerVersion = "1.0.2"
+
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
 	copyBuffer = 64 * 1024
@@ -210,6 +213,7 @@ type fileServer struct {
 	sup              *processSupervisor
 	procLauncher     processLauncher
 	procRestartDelay time.Duration
+	restartCh        chan struct{}
 
 	mu    sync.Mutex
 	files map[string]*FileMeta
@@ -224,6 +228,7 @@ type fileServer struct {
 
 func main() {
 	log.SetFlags(log.LstdFlags)
+	log.Printf("Bunker Server %s", displayServerVersion(ServerVersion))
 
 	addr := flag.String("addr", ":8443", "адрес HTTPS-сервера")
 	dir := flag.String("dir", ".", "рабочая папка (uploads, сертификаты)")
@@ -327,6 +332,7 @@ func main() {
 		seeds:            make(map[string]map[string]time.Time),
 		seedOwners:       make(map[string]map[string]string),
 		watchParties:     make(map[string]*wpState),
+		restartCh:        make(chan struct{}, 1),
 	}
 	s.loadMeta()
 	s.enforceStorageLimit()
@@ -351,9 +357,14 @@ func main() {
 	go s.runConsole(ctx)
 	go s.cleanupLoop(ctx)
 
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+		log.Printf("получен сигнал завершения")
+	case <-s.restartCh:
+		log.Printf("перезапуск Bunker Server...")
+	}
 	s.stopAllServices()
-	log.Printf("fileserver остановлен")
+	log.Printf("Bunker Server остановлен")
 }
 
 // resolveListenAddr выбирает адрес HTTPS-сервера: явный флаг -addr имеет приоритет,
@@ -1653,11 +1664,23 @@ func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, 
 			fmt.Fprintf(out, "Пользователь %s удалён.\n", nick)
 		}
 	case "update":
+		force := false
 		repo := defaultServerUpdateRepo
-		if len(fields) > 1 {
-			repo = strings.TrimSpace(fields[1])
+		for _, arg := range fields[1:] {
+			arg = strings.TrimSpace(arg)
+			if arg == "" {
+				continue
+			}
+			if strings.EqualFold(arg, "force") {
+				force = true
+				continue
+			}
+			repo = arg
 		}
-		if err := s.updateServerBinary(context.Background(), repo, out); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		err := s.updateServerBinaryWithOptions(ctx, repo, force, out)
+		cancel()
+		if err != nil {
 			fmt.Fprintf(out, "Ошибка обновления: %v\n", err)
 		}
 	case "help", "?":
@@ -1684,7 +1707,7 @@ func consoleHelp() string {
 		"  delinvite <CODE>                 — удалить неиспользованный инвайт\n" +
 		"  users                            — показать зарегистрированных друзей\n" +
 		"  deluser <ник>                    — удалить друга и отозвать доступ\n" +
-		"  update [owner/repo]              — обновить bunker-server из GitHub-релиза (по умолчанию " + defaultServerUpdateRepo + ")\n" +
+		"  update [force] [owner/repo]      — обновить bunker-server из GitHub-релиза (по умолчанию " + defaultServerUpdateRepo + ")\n" +
 		"  help, ?                          — справка\n"
 }
 

@@ -41,9 +41,10 @@ func (a *App) buildSettingsWindow() {
 	a.settingsWin = w
 
 	a.settingsPages = map[string]fyne.CanvasObject{
-		"mic":    a.buildMicSettingsPage(),
-		"output": a.buildOutputSettingsPage(),
-		"stream": a.buildStreamSettingsPage(),
+		"mic":     a.buildMicSettingsPage(),
+		"output":  a.buildOutputSettingsPage(),
+		"stream":  a.buildStreamSettingsPage(),
+		"updates": a.buildUpdateSettingsPage(),
 	}
 	a.settingsSection = "mic"
 	a.settingsRight = container.NewStack(a.settingsPages["mic"])
@@ -73,6 +74,7 @@ func (a *App) buildSettingsNav() fyne.CanvasObject {
 		{"mic", "Исходящий звук (Микрофон)"},
 		{"output", "Входящий звук (Вывод)"},
 		{"stream", "Стрим экрана"},
+		{"updates", "Обновления"},
 	}
 	for _, s := range sections {
 		id := s.id
@@ -767,6 +769,29 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 			widget.NewButton("Игры", func() { preset(60, 7500) }),
 		),
 		mutedLabel("Изменения применяются при следующем запуске стрима."),
+	)
+	return content
+}
+
+// ---------- Раздел «Обновления» ----------
+
+func (a *App) buildUpdateSettingsPage() fyne.CanvasObject {
+	a.updateVersionLabel = widget.NewLabelWithStyle(
+		"Текущая версия: Bunker "+displayVersion(AppVersion),
+		fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	a.updateStatusLabel = widget.NewLabel("Проверка обновлений с GitHub (" + defaultUpdateRepo + ")")
+	a.updateStatusLabel.Wrapping = fyne.TextWrapWord
+	a.updateCheckBtn = widget.NewButton("Проверить обновления", func() {
+		a.checkForUpdatesManual()
+	})
+
+	content := container.NewVBox(
+		sectionTitle("Обновления"),
+		mutedLabel("Bunker автоматически проверяет новые релизы на GitHub при запуске. Обновление безопасно заменяет Bunker.exe через .old с проверкой SHA-256 и перезапускает приложение."),
+		a.updateVersionLabel,
+		a.updateCheckBtn,
+		a.updateStatusLabel,
+		mutedLabel("Репозиторий релизов: github.com/"+defaultUpdateRepo),
 	)
 	return content
 }

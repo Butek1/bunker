@@ -538,6 +538,7 @@ func (s *fileServer) reloadService(key string) error {
 func (s *fileServer) formatStatus() string {
 	var b strings.Builder
 
+	fmt.Fprintf(&b, "Bunker Server: %s\n", displayServerVersion(ServerVersion))
 	httpRunning, httpPort := s.httpsInfo()
 	filePort := httpPort
 	if filePort == 0 {

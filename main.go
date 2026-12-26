@@ -166,6 +166,12 @@ type App struct {
 	streamFPSLabel     *widget.Label
 	streamBitLabel     *widget.Label
 
+	// Обновления клиента в окне «Настройки».
+	updateBusy         atomic.Bool
+	updateVersionLabel *widget.Label
+	updateStatusLabel  *widget.Label
+	updateCheckBtn     *widget.Button
+
 	// Состояние.
 	connected     bool
 	connecting    bool
@@ -356,6 +362,8 @@ func main() {
 	go a.roomFeedLoop()
 	// Фоновая синхронизация Watch Party через FileServer.
 	go a.watchPartyPollLoop()
+	// Проверка обновлений Bunker на GitHub при запуске.
+	go a.startAutomaticUpdateCheck()
 
 	// Авто-вход при старте, если включён в настройках.
 	if cfg.AutoOnline {
