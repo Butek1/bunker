@@ -286,20 +286,22 @@ type chatMessageRow struct {
 	text     *widget.Label
 
 	// Карточка файла/видео.
-	fileCard     *fyne.Container
-	fileBgLayer  *fyne.Container
-	lastThumbRes fyne.Resource
-	fileShade    *canvas.Rectangle
-	fileIcon     *widget.Label
-	fileName     *widget.Label
-	fileMeta     *widget.Label
-	wpMembers    *widget.Label
-	fileStatus   *widget.Label
-	thinBar      *thinProgressBar
-	wpActionBtn  *delayedTooltipIconBtn
-	fileDlBtn    *delayedTooltipIconBtn
-	fileWatchBtn *delayedTooltipIconBtn
-	bottomBtns   *fyne.Container
+	fileCard      *fyne.Container
+	fileBgLayer   *fyne.Container
+	lastThumbRes  fyne.Resource
+	fileShade     *canvas.Rectangle
+	fileIcon      *widget.Label
+	fileName      *widget.Label
+	fileMeta      *widget.Label
+	wpMembers     *widget.Label
+	fileStatus    *widget.Label
+	thinBar       *thinProgressBar
+	centerPlayBg  *canvas.Circle
+	centerPlayBtn *widget.Button
+	centerBox     *fyne.Container
+	wpActionBtn   *delayedTooltipIconBtn
+	fileDlBtn     *delayedTooltipIconBtn
+	bottomBtns    *fyne.Container
 }
 
 func newChatMessageRow(app *App) *chatMessageRow {
@@ -355,7 +357,11 @@ func newChatMessageRow(app *App) *chatMessageRow {
 		}
 	})
 
-	r.fileWatchBtn = newDelayedTooltipIconBtn(app, "▶", "Смотреть", func() {
+	// Центральная кнопка Play поверх тёмной полупрозрачной круглой подложки.
+	r.centerPlayBg = canvas.NewCircle(color.NRGBA{R: 18, G: 19, B: 22, A: 205})
+	r.centerPlayBg.StrokeWidth = 0
+	r.centerPlayBg.StrokeColor = color.Transparent
+	r.centerPlayBtn = widget.NewButton("▶", func() {
 		if r.app == nil {
 			return
 		}
@@ -367,10 +373,10 @@ func newChatMessageRow(app *App) *chatMessageRow {
 		}
 		r.app.onFileCardWatch(r.msg)
 	})
-	// Тёмная кнопка Play с серой обводкой.
-	r.fileWatchBtn.bg.StrokeColor = color.NRGBA{R: 0x8A, G: 0x8F, B: 0x98, A: 0xCC}
-	r.fileWatchBtn.bg.StrokeWidth = 1
-	r.fileWatchBtn.bg.Refresh()
+	r.centerPlayBtn.Importance = widget.LowImportance
+	centerStack := container.NewStack(r.centerPlayBg, r.centerPlayBtn)
+	centerSized := container.NewGridWrap(fyne.NewSize(52, 52), centerStack)
+	r.centerBox = container.NewCenter(centerSized)
 
 	r.bottomBtns = container.NewHBox(r.wpActionBtn, r.fileDlBtn)
 	r.thinBar = newThinProgressBar()
@@ -386,7 +392,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	baseBg.StrokeColor = discordCardBorder
 	baseBg.StrokeWidth = 1
 
-	r.fileCard = container.NewStack(baseBg, r.fileBgLayer, r.fileShade, fg)
+	r.fileCard = container.NewStack(baseBg, r.fileBgLayer, r.fileShade, fg, r.centerBox)
 	r.fileCard.Hide()
 
 	r.ExtendBaseWidget(r)
@@ -529,6 +535,13 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	}
 	r.fileDlBtn.SetDisabled(st.Downloading)
 
+	if kind == "video" || kind == "image" {
+		r.centerBox.Show()
+		r.centerPlayBtn.SetText("▶")
+	} else {
+		r.centerBox.Hide()
+	}
+
 	if kind == "video" {
 		r.wpMembers.Show()
 		wp, active := watchPartyState{}, false
@@ -551,16 +564,15 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 				r.wpActionBtn.SetDisabled(false)
 				r.wpActionBtn.SetActive(true)
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр включён (нажмите, чтобы выключить)")
+				if wp.Playing {
+					r.centerPlayBtn.SetText("⏸")
+				}
 			}
 		}
-		r.bottomBtns.Objects = []fyne.CanvasObject{r.fileWatchBtn, r.wpActionBtn, r.fileDlBtn}
+		r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 	} else {
 		r.wpMembers.Hide()
-		if kind == "image" {
-			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileWatchBtn, r.fileDlBtn}
-		} else {
-			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
-		}
+		r.bottomBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
 	}
 
 	r.bottomBtns.Refresh()
