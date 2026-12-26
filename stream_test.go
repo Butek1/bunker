@@ -320,6 +320,67 @@ func TestBuildFFmpegArgsStreamAudio(t *testing.T) {
 	}
 }
 
+func TestBuildWGCFFmpegArgs(t *testing.T) {
+	args, target, err := buildWGCFFmpegArgs(StreamSettings{
+		FPS:         30,
+		Bitrate:     2500,
+		Encoder:     "x264",
+		Resolution:  "1280x720",
+		Source:      "window:Test Game",
+		AudioDevice: "Stereo Mix (Realtek(R) Audio)",
+		MediaIP:     "127.0.0.1",
+		Nick:        "user1",
+	}, 1600, 900)
+	if err != nil {
+		t.Fatalf("buildWGCFFmpegArgs: %v", err)
+	}
+	if target != "rtsp://127.0.0.1:8554/user1_screen" {
+		t.Fatalf("некорректный RTSP-адрес WGC: %s", target)
+	}
+	for _, want := range [][2]string{
+		{"-f", "rawvideo"},
+		{"-pix_fmt", "bgra"},
+		{"-s", "1600x900"},
+		{"-framerate", "30"},
+		{"-i", "pipe:0"},
+		{"-f", "dshow"},
+		{"-i", "audio=Stereo Mix (Realtek(R) Audio)"},
+		{"-vf", "scale=1280:720:flags=fast_bilinear,format=yuv420p"},
+		{"-map", "0:v:0"},
+		{"-map", "1:a:0"},
+		{"-c:a", "aac"},
+	} {
+		if !containsArgPair(args, want[0], want[1]) {
+			t.Fatalf("в аргументах WGC нет %v: %v", want, args)
+		}
+	}
+
+	args, _, err = buildWGCFFmpegArgs(StreamSettings{
+		FPS:     30,
+		Bitrate: 2500,
+		Encoder: "AMF H.264",
+		Source:  "window:Test Game",
+		MediaIP: "127.0.0.1",
+		Nick:    "user1",
+	}, 1280, 720)
+	if err != nil {
+		t.Fatalf("buildWGCFFmpegArgs AMF: %v", err)
+	}
+	if !containsArgPair(args, "-vf", "format=nv12") {
+		t.Fatalf("для AMF WGC нужен format=nv12: %v", args)
+	}
+	if _, _, err := buildWGCFFmpegArgs(StreamSettings{
+		FPS:     30,
+		Bitrate: 2500,
+		Encoder: "x264",
+		Source:  "window:Test Game",
+		MediaIP: "127.0.0.1",
+		Nick:    "user1",
+	}, 0, 720); err == nil {
+		t.Fatalf("ожидалась ошибка для нулевого размера окна WGC")
+	}
+}
+
 func TestParseDshowAudioDevices(t *testing.T) {
 	output := strings.Join([]string{
 		`[dshow @ 000] "Microphone (Realtek(R) Audio)" (audio)`,

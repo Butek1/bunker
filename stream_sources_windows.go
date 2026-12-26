@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -39,6 +40,8 @@ var (
 	procGetWindowTextW       = user32DLL.NewProc("GetWindowTextW")
 	procGetWindowRect        = user32DLL.NewProc("GetWindowRect")
 	procMonitorFromWindow    = user32DLL.NewProc("MonitorFromWindow")
+	procIsIconic             = user32DLL.NewProc("IsIconic")
+	procShowWindow           = user32DLL.NewProc("ShowWindow")
 )
 
 // captureWindowGeometry — область окна для захвата через ddagrab:
@@ -151,8 +154,8 @@ func listCaptureWindowTitles() []string {
 	return titles
 }
 
-// findWindowHandleByTitle находит HWND видимого окна с указанным заголовком.
-func findWindowHandleByTitle(title string) uintptr {
+// findWindowByTitle находит HWND видимого окна с указанным заголовком.
+func findWindowByTitle(title string) uintptr {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return 0
@@ -176,11 +179,31 @@ func findWindowHandleByTitle(title string) uintptr {
 	return found
 }
 
+// restoreWindowIfMinimized разворачивает свёрнутое в панель задач окно,
+// чтобы Windows Graphics Capture мог начать захват его содержимого.
+func restoreWindowIfMinimized(hwnd uintptr) error {
+	if hwnd == 0 {
+		return errors.New("некорректный дескриптор окна")
+	}
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
+		return nil
+	}
+	// SW_RESTORE = 9.
+	_, _, _ = procShowWindow.Call(hwnd, 9)
+	for i := 0; i < 20; i++ {
+		if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return errors.New("окно свёрнуто в панель задач — разверните его и повторите запуск стрима")
+}
+
 // findCaptureWindowGeometry вычисляет координаты окна относительно его монитора
 // через GetWindowRect + MonitorFromWindow и приводит их к чётным значениям,
 // пригодным для фильтра crop=W:H:X:Y.
 func findCaptureWindowGeometry(title string) (captureWindowGeometry, bool) {
-	hwnd := findWindowHandleByTitle(title)
+	hwnd := findWindowByTitle(title)
 	if hwnd == 0 {
 		return captureWindowGeometry{}, false
 	}

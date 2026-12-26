@@ -391,6 +391,74 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	return args, target, nil
 }
 
+// buildWGCFFmpegArgs собирает аргументы ffmpeg для сырых BGRA-кадров,
+// которые нативный захват Windows Graphics Capture пишет в pipe:0.
+func buildWGCFFmpegArgs(s StreamSettings, width, height int) (args []string, target string, err error) {
+	fps := clampInt(s.FPS, 5, 60)
+	bitrate := clampInt(s.Bitrate, 500, 10000)
+	if width < 2 || height < 2 {
+		return nil, "", fmt.Errorf("некорректный размер окна для WGC: %dx%d", width, height)
+	}
+	codec, err := codecArgs(s.Encoder)
+	if err != nil {
+		return nil, "", err
+	}
+	if strings.TrimSpace(s.Nick) == "" {
+		return nil, "", errors.New("не указан ник для трансляции")
+	}
+	target = screenStreamURL(s.MediaIP, s.Nick, s.MediaAuth)
+
+	args = []string{
+		"-f", "rawvideo",
+		"-pix_fmt", "bgra",
+		"-s", fmt.Sprintf("%dx%d", width, height),
+		"-framerate", strconv.Itoa(fps),
+		"-i", "pipe:0",
+	}
+	audioDevice := strings.TrimSpace(s.AudioDevice)
+	if audioDevice != "" {
+		args = append(args, "-f", "dshow", "-i", "audio="+audioDevice)
+	}
+
+	var vfParts []string
+	if vf := streamScaleFilter(s.Resolution); vf != "" {
+		vfParts = append(vfParts, vf)
+	}
+	isAMF := s.Encoder == "AMF H.264" || s.Encoder == "AMF H.265"
+	if isAMF {
+		vfParts = append(vfParts, "format=nv12")
+	} else {
+		vfParts = append(vfParts, "format=yuv420p")
+	}
+	if len(vfParts) > 0 {
+		args = append(args, "-vf", strings.Join(vfParts, ","))
+	}
+	if audioDevice != "" {
+		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
+	}
+	args = append(args, codec...)
+	args = append(args,
+		"-pix_fmt", "yuv420p",
+		"-g", strconv.Itoa(fps),
+		"-bf", "0",
+		"-b:v", fmt.Sprintf("%dk", bitrate),
+	)
+	if audioDevice != "" {
+		args = append(args,
+			"-c:a", "aac",
+			"-b:a", "128k",
+			"-ar", "48000",
+			"-ac", "2",
+		)
+	}
+	args = append(args,
+		"-f", "rtsp",
+		"-rtsp_transport", "tcp",
+		target,
+	)
+	return args, target, nil
+}
+
 // buildMPVArgs собирает аргументы mpv для низколатентного просмотра стрима.
 func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe string) ([]string, string) {
 	targetNick = strings.TrimSpace(targetNick)
@@ -677,6 +745,7 @@ type runningProc struct {
 	intentional atomic.Bool
 	stderr      *limitedBuffer
 	ipc         *streamMPVController
+	stopCapture func()
 }
 
 // Streamer управляет ffmpeg (трансляция своего экрана) и плеером просмотра чужих стримов.
@@ -710,33 +779,101 @@ func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	args, _, err := buildFFmpegArgs(settings)
-	if err != nil {
-		return "", err
-	}
 	displayURL := screenStreamDisplayURL(settings.MediaIP, settings.Nick)
+
+	var (
+		args       []string
+		wgcStop    func()
+		wgcIn      *os.File
+		wgcWidth   int
+		wgcHeight  int
+		wgcStarted bool
+	)
+	source := strings.TrimSpace(settings.Source)
+	if strings.HasPrefix(source, StreamSourceWindowPref) {
+		title := strings.TrimSpace(strings.TrimPrefix(source, StreamSourceWindowPref))
+		if title != "" {
+			if hwnd := findWindowByTitle(title); hwnd != 0 {
+				pr, pw, pipeErr := os.Pipe()
+				if pipeErr == nil {
+					fps := clampInt(settings.FPS, 5, 60)
+					stopFn, w, h, wgcErr := startWindowWGCStream(hwnd, fps, pw)
+					if wgcErr == nil && w > 0 && h > 0 {
+						wgcArgs, _, argsErr := buildWGCFFmpegArgs(settings, w, h)
+						if argsErr == nil {
+							args = wgcArgs
+							wgcStop = stopFn
+							wgcIn = pr
+							wgcWidth, wgcHeight = w, h
+							wgcStarted = true
+						} else {
+							if stopFn != nil {
+								stopFn()
+							} else {
+								_ = pw.Close()
+							}
+							_ = pr.Close()
+						}
+					} else {
+						// При ошибке startWindowWGCStream сам закрывает pw.
+						_ = pr.Close()
+					}
+				}
+			}
+		}
+	}
+	if !wgcStarted {
+		args, _, err = buildFFmpegArgs(settings)
+		if err != nil {
+			return "", err
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.stream != nil {
+		if wgcStop != nil {
+			wgcStop()
+		}
+		if wgcIn != nil {
+			_ = wgcIn.Close()
+		}
 		return displayURL, errors.New("трансляция уже запущена")
 	}
 
 	cmd := exec.Command(ffmpegPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if wgcIn != nil {
+		cmd.Stdin = wgcIn
+	}
 	stderr := &limitedBuffer{max: 8192}
+	if wgcStarted {
+		_, _ = stderr.Write([]byte(fmt.Sprintf("capture: Windows Graphics Capture (WGC) %dx%d\n", wgcWidth, wgcHeight)))
+	}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
+		if wgcStop != nil {
+			wgcStop()
+		}
+		if wgcIn != nil {
+			_ = wgcIn.Close()
+		}
 		return "", fmt.Errorf("не удалось запустить ffmpeg: %w", err)
 	}
+	if wgcIn != nil {
+		_ = wgcIn.Close()
+	}
 
-	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr}
+	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr, stopCapture: wgcStop}
 	s.stream = p
 
 	go func() {
 		waitErr := cmd.Wait()
+		if p.stopCapture != nil {
+			p.stopCapture()
+		}
 		close(p.done)
 
 		s.mu.Lock()
@@ -767,6 +904,9 @@ func (s *Streamer) StopStream() {
 		return
 	}
 	p.intentional.Store(true)
+	if p.stopCapture != nil {
+		p.stopCapture()
+	}
 	if p.cmd.Process != nil {
 		_ = p.cmd.Process.Kill()
 	}
