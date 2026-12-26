@@ -276,6 +276,11 @@ func (r *delayedTipBtnRenderer) Refresh() {
 func (r *delayedTipBtnRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *delayedTipBtnRenderer) Destroy()                     { r.b.hideTooltip() }
 
+var (
+	centerPlayIconRes  = fyne.NewStaticResource("center_play.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><polygon points="8,5 19,12 8,19" fill="#FFFFFF"/></svg>`))
+	centerPauseIconRes = fyne.NewStaticResource("center_pause.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1" fill="#FFFFFF"/><rect x="14" y="5" width="4" height="14" rx="1" fill="#FFFFFF"/></svg>`))
+)
+
 type chatMessageRow struct {
 	widget.BaseWidget
 
@@ -361,7 +366,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.centerPlayBg = canvas.NewCircle(color.NRGBA{R: 18, G: 19, B: 22, A: 205})
 	r.centerPlayBg.StrokeWidth = 0
 	r.centerPlayBg.StrokeColor = color.Transparent
-	r.centerPlayBtn = widget.NewButton("▶", func() {
+	r.centerPlayBtn = widget.NewButtonWithIcon("", centerPlayIconRes, func() {
 		if r.app == nil {
 			return
 		}
@@ -537,7 +542,8 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 
 	if kind == "video" || kind == "image" {
 		r.centerBox.Show()
-		r.centerPlayBtn.SetText("▶")
+		r.centerPlayBtn.SetText("")
+		r.centerPlayBtn.SetIcon(centerPlayIconRes)
 	} else {
 		r.centerBox.Hide()
 	}
@@ -565,7 +571,8 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 				r.wpActionBtn.SetActive(true)
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр включён (нажмите, чтобы выключить)")
 				if wp.Playing {
-					r.centerPlayBtn.SetText("⏸")
+					r.centerPlayBtn.SetText("")
+					r.centerPlayBtn.SetIcon(centerPauseIconRes)
 				}
 			}
 		}
