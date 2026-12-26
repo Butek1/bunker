@@ -276,77 +276,6 @@ func (r *delayedTipBtnRenderer) Refresh() {
 func (r *delayedTipBtnRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *delayedTipBtnRenderer) Destroy()                     { r.b.hideTooltip() }
 
-// overlayPlayBtn — полупрозрачная тёмная кнопка Play/паузы по центру превью.
-type overlayPlayBtn struct {
-	widget.BaseWidget
-	onTap func()
-	bg    *canvas.Circle
-	icon  *canvas.Text
-}
-
-var overlayPlayBg = color.NRGBA{R: 18, G: 19, B: 22, A: 195}
-
-func newOverlayPlayBtn(onTap func()) *overlayPlayBtn {
-	p := &overlayPlayBtn{
-		onTap: onTap,
-		bg:    canvas.NewCircle(overlayPlayBg),
-		icon:  canvas.NewText("▶", color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xEE}),
-	}
-	p.bg.StrokeWidth = 0
-	p.bg.StrokeColor = color.Transparent
-	p.icon.TextSize = 22
-	p.icon.Alignment = fyne.TextAlignCenter
-	p.ExtendBaseWidget(p)
-	return p
-}
-
-func (p *overlayPlayBtn) SetWatchPartyMode(active bool) {
-	p.bg.FillColor = overlayPlayBg
-	p.bg.StrokeWidth = 0
-	p.bg.StrokeColor = color.Transparent
-	p.bg.Refresh()
-}
-
-func (p *overlayPlayBtn) SetLabel(s string) {
-	p.icon.Text = s
-	p.icon.Refresh()
-}
-
-func (p *overlayPlayBtn) Tapped(*fyne.PointEvent) {
-	if p.onTap != nil {
-		p.onTap()
-	}
-}
-
-func (p *overlayPlayBtn) CreateRenderer() fyne.WidgetRenderer {
-	return &overlayPlayRenderer{p: p, objs: []fyne.CanvasObject{p.bg, p.icon}}
-}
-
-type overlayPlayRenderer struct {
-	p    *overlayPlayBtn
-	objs []fyne.CanvasObject
-}
-
-func (r *overlayPlayRenderer) Layout(sz fyne.Size) {
-	r.p.bg.Resize(sz)
-	r.p.bg.Move(fyne.NewPos(0, 0))
-	ts := r.p.icon.MinSize()
-	r.p.icon.Resize(ts)
-	r.p.icon.Move(fyne.NewPos((sz.Width-ts.Width)/2+1, (sz.Height-ts.Height)/2))
-}
-
-func (r *overlayPlayRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(48, 48)
-}
-
-func (r *overlayPlayRenderer) Refresh() {
-	r.p.bg.Refresh()
-	r.p.icon.Refresh()
-}
-
-func (r *overlayPlayRenderer) Objects() []fyne.CanvasObject { return r.objs }
-func (r *overlayPlayRenderer) Destroy()                     {}
-
 type chatMessageRow struct {
 	widget.BaseWidget
 
@@ -357,22 +286,20 @@ type chatMessageRow struct {
 	text     *widget.Label
 
 	// Карточка файла/видео.
-	fileCard      *fyne.Container
-	fileBgLayer   *fyne.Container
-	lastThumbRes  fyne.Resource
-	fileShade     *canvas.Rectangle
-	fileIcon      *widget.Label
-	fileName      *widget.Label
-	fileMeta      *widget.Label
-	wpMembers     *widget.Label
-	fileStatus    *widget.Label
-	centerPlayBtn *overlayPlayBtn
-	centerBox     *fyne.Container
-	thinBar       *thinProgressBar
-	wpActionBtn   *delayedTooltipIconBtn
-	fileDlBtn     *delayedTooltipIconBtn
-	fileWatchBtn  *delayedTooltipIconBtn
-	bottomBtns    *fyne.Container
+	fileCard     *fyne.Container
+	fileBgLayer  *fyne.Container
+	lastThumbRes fyne.Resource
+	fileShade    *canvas.Rectangle
+	fileIcon     *widget.Label
+	fileName     *widget.Label
+	fileMeta     *widget.Label
+	wpMembers    *widget.Label
+	fileStatus   *widget.Label
+	thinBar      *thinProgressBar
+	wpActionBtn  *delayedTooltipIconBtn
+	fileDlBtn    *delayedTooltipIconBtn
+	fileWatchBtn *delayedTooltipIconBtn
+	bottomBtns   *fyne.Container
 }
 
 func newChatMessageRow(app *App) *chatMessageRow {
@@ -406,20 +333,6 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.fileStatus = widget.NewLabel("Не скачано")
 	r.fileStatus.SizeName = theme.SizeNameCaptionText
 	r.fileStatus.Truncation = fyne.TextTruncateEllipsis
-
-	r.centerPlayBtn = newOverlayPlayBtn(func() {
-		if r.app == nil {
-			return
-		}
-		if r.msg.FileKind == "video" {
-			if st, ok := r.app.getWatchPartySnapshot(r.msg.FileID); ok && st.Active && st.Joined {
-				r.app.onWatchPartyTogglePlay(r.msg)
-				return
-			}
-		}
-		r.app.onFileCardWatch(r.msg)
-	})
-	r.centerBox = container.NewCenter(r.centerPlayBtn)
 
 	r.wpActionBtn = newDelayedTooltipIconBtn(app, "🍿", "Создать общий просмотр", func() {
 		if r.app == nil {
@@ -455,7 +368,7 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	topOverlay := container.NewPadded(container.NewVBox(titleRow, r.fileMeta, r.wpMembers))
 	bottomOverlay := container.NewVBox(container.NewPadded(r.bottomBtns), r.thinBar)
 
-	fg := container.NewBorder(topOverlay, bottomOverlay, nil, nil, r.centerBox)
+	fg := container.NewBorder(topOverlay, bottomOverlay, nil, nil, nil)
 
 	baseBg := canvas.NewRectangle(color.NRGBA{R: 0x23, G: 0x24, B: 0x28, A: 0xFF})
 	baseBg.CornerRadius = 8
@@ -606,7 +519,6 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	r.fileDlBtn.SetDisabled(st.Downloading)
 
 	if kind == "video" {
-		r.centerBox.Show()
 		r.wpMembers.Show()
 		wp, active := watchPartyState{}, false
 		if r.app != nil {
@@ -617,32 +529,21 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			r.wpActionBtn.SetIconAndTip("🍿", "Создать общий просмотр")
 			r.wpActionBtn.SetDisabled(false)
 			r.wpActionBtn.SetActive(false)
-			r.centerPlayBtn.SetWatchPartyMode(false)
-			r.centerPlayBtn.SetLabel("▶")
 		} else {
 			r.wpMembers.SetText("Зрители:\n" + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
 				r.wpActionBtn.SetIconAndTip("➕", "Присоединиться к просмотру")
 				r.wpActionBtn.SetDisabled(false)
 				r.wpActionBtn.SetActive(false)
-				r.centerPlayBtn.SetWatchPartyMode(false)
-				r.centerPlayBtn.SetLabel("▶")
 			} else {
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр (включён — нажмите, чтобы выйти)")
 				r.wpActionBtn.SetDisabled(false)
-				r.centerPlayBtn.SetWatchPartyMode(false)
 				r.wpActionBtn.SetActive(true)
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр включён (нажмите, чтобы выключить)")
-				if wp.Playing {
-					r.centerPlayBtn.SetLabel("⏸")
-				} else {
-					r.centerPlayBtn.SetLabel("▶")
-				}
 			}
 		}
 		r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 	} else {
-		r.centerBox.Hide()
 		r.wpMembers.Hide()
 		if kind == "image" {
 			r.bottomBtns.Objects = []fyne.CanvasObject{r.fileWatchBtn, r.fileDlBtn}
