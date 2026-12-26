@@ -356,10 +356,21 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	})
 
 	r.fileWatchBtn = newDelayedTooltipIconBtn(app, "▶", "Смотреть", func() {
-		if r.app != nil {
-			r.app.onFileCardWatch(r.msg)
+		if r.app == nil {
+			return
 		}
+		if r.msg.FileKind == "video" {
+			if st, ok := r.app.getWatchPartySnapshot(r.msg.FileID); ok && st.Active && st.Joined {
+				r.app.onWatchPartyTogglePlay(r.msg)
+				return
+			}
+		}
+		r.app.onFileCardWatch(r.msg)
 	})
+	// Тёмная кнопка Play с серой обводкой.
+	r.fileWatchBtn.bg.StrokeColor = color.NRGBA{R: 0x8A, G: 0x8F, B: 0x98, A: 0xCC}
+	r.fileWatchBtn.bg.StrokeWidth = 1
+	r.fileWatchBtn.bg.Refresh()
 
 	r.bottomBtns = container.NewHBox(r.wpActionBtn, r.fileDlBtn)
 	r.thinBar = newThinProgressBar()
@@ -542,7 +553,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр включён (нажмите, чтобы выключить)")
 			}
 		}
-		r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
+		r.bottomBtns.Objects = []fyne.CanvasObject{r.fileWatchBtn, r.wpActionBtn, r.fileDlBtn}
 	} else {
 		r.wpMembers.Hide()
 		if kind == "image" {
