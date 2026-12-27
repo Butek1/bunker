@@ -10,6 +10,30 @@ import (
 	"testing"
 )
 
+func TestStreamNickUsesConnectedMumbleNick(t *testing.T) {
+	mc := &MumbleClient{
+		roster: &Roster{
+			SelfSession: 7,
+			Users: map[uint32]RosterUser{
+				7: {Session: 7, Name: "sessionNick", IsSelf: true},
+			},
+		},
+		selfSession: 7,
+	}
+	cfg := DefaultConfig()
+	cfg.Nickname = "editedNick"
+	a := &App{cfg: cfg, mumble: mc, connected: true}
+
+	if got := a.streamNick(); got != "sessionNick" {
+		t.Fatalf("при активной сессии должен использоваться ник Mumble: получили %q", got)
+	}
+
+	a.connected = false
+	if got := a.streamNick(); got != "editedNick" {
+		t.Fatalf("вне подключения должен использоваться сохранённый ник: получили %q", got)
+	}
+}
+
 func TestRegisterWithFileServerForbiddenNickTaken(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden: cert_fp mismatch", http.StatusForbidden)

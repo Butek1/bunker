@@ -88,17 +88,35 @@ type d3d11MappedSubresource struct {
 
 // wgcVtblCall вызывает метод COM-объекта по индексу в vtable.
 // Указатели COM хранятся как unsafe.Pointer, чтобы не делать обратное
-// преобразование uintptr -> unsafe.Pointer.
+// преобразование uintptr -> unsafe.Pointer. Для типовых вызовов (до 5
+// аргументов) не создаётся промежуточный срез в куче — аргументы идут на стек.
 func wgcVtblCall(obj unsafe.Pointer, index int, args ...uintptr) uintptr {
 	if obj == nil {
 		return uintptr(0x80004003) // E_POINTER
 	}
 	vtbl := *(*unsafe.Pointer)(obj)
 	fn := *(*uintptr)(unsafe.Add(vtbl, uintptr(index)*unsafe.Sizeof(uintptr(0))))
-	callArgs := make([]uintptr, 0, len(args)+1)
-	callArgs = append(callArgs, uintptr(obj))
-	callArgs = append(callArgs, args...)
-	r1, _, _ := syscall.SyscallN(fn, callArgs...)
+	o := uintptr(obj)
+	var r1 uintptr
+	switch len(args) {
+	case 0:
+		r1, _, _ = syscall.SyscallN(fn, o)
+	case 1:
+		r1, _, _ = syscall.SyscallN(fn, o, args[0])
+	case 2:
+		r1, _, _ = syscall.SyscallN(fn, o, args[0], args[1])
+	case 3:
+		r1, _, _ = syscall.SyscallN(fn, o, args[0], args[1], args[2])
+	case 4:
+		r1, _, _ = syscall.SyscallN(fn, o, args[0], args[1], args[2], args[3])
+	case 5:
+		r1, _, _ = syscall.SyscallN(fn, o, args[0], args[1], args[2], args[3], args[4])
+	default:
+		callArgs := make([]uintptr, 0, len(args)+1)
+		callArgs = append(callArgs, o)
+		callArgs = append(callArgs, args...)
+		r1, _, _ = syscall.SyscallN(fn, callArgs...)
+	}
 	return r1
 }
 
@@ -538,6 +556,11 @@ func wgcCopyFrameToBGRA(frame, context, staging unsafe.Pointer, width, height in
 	}
 	srcLen := rowPitch * height
 	src := unsafe.Slice((*byte)(mapped.Data), srcLen)
+	if rowPitch == frameBytes {
+		// Без выравнивания строк — один непрерывный быстрый copy.
+		copy(dst[:srcLen], src)
+		return true, true
+	}
 	for y := 0; y < height; y++ {
 		copy(dst[y*frameBytes:(y+1)*frameBytes], src[y*rowPitch:y*rowPitch+frameBytes])
 	}

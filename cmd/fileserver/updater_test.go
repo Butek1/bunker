@@ -12,8 +12,8 @@ import (
 )
 
 func TestServerVersionsAndTagPrefixes(t *testing.T) {
-	if ServerVersion != "1.0.2" {
-		t.Fatalf("ServerVersion = %q, ожидалось 1.0.2", ServerVersion)
+	if ServerVersion != "1.0.3" {
+		t.Fatalf("ServerVersion = %q, ожидалось 1.0.3", ServerVersion)
 	}
 	if compareServerVersions("v1.0.2", "1.0.2") != 0 {
 		t.Fatal("теги v1.0.2 и 1.0.2 должны считаться одной версией")

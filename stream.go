@@ -25,6 +25,7 @@ const (
 	createNoWindow = 0x08000000 // CREATE_NO_WINDOW: без консоли, но SDL-окно ffplay видно
 
 	streamMPVPollInterval = 300 * time.Millisecond
+	streamMPVGeomTicks    = 3 // опрос геометрии окна раз в ~0.9 с
 	streamMPVCacheHigh    = 0.8
 	streamMPVCacheLow     = 0.25
 	streamMPVSpeedFast    = 1.35
@@ -459,8 +460,60 @@ func buildWGCFFmpegArgs(s StreamSettings, width, height int) (args []string, tar
 	return args, target, nil
 }
 
+// isValidStreamGeometry проверяет формат геометрии окна mpv: "WxH+X+Y"
+// или "WxH-X-Y" (знаки координат независимы).
+func isValidStreamGeometry(geometry string) bool {
+	geometry = strings.TrimSpace(geometry)
+	if geometry == "" {
+		return false
+	}
+	lower := strings.ToLower(geometry)
+	parts := strings.Split(lower, "x")
+	if len(parts) != 2 {
+		return false
+	}
+	w, errW := strconv.Atoi(parts[0])
+	if errW != nil || w <= 0 {
+		return false
+	}
+	rest := parts[1]
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return false
+	}
+	h, errH := strconv.Atoi(rest[:i])
+	if errH != nil || h <= 0 {
+		return false
+	}
+	rest = rest[i:]
+	if len(rest) < 2 || (rest[0] != '+' && rest[0] != '-') {
+		return false
+	}
+	i = 1
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if i == 1 {
+		return false
+	}
+	if _, err := strconv.Atoi(rest[:i]); err != nil {
+		return false
+	}
+	rest = rest[i:]
+	if len(rest) < 2 || (rest[0] != '+' && rest[0] != '-') {
+		return false
+	}
+	if _, err := strconv.Atoi(rest[1:]); err != nil {
+		return false
+	}
+	return true
+}
+
 // buildMPVArgs собирает аргументы mpv для низколатентного просмотра стрима.
-func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe string) ([]string, string) {
+func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe, geometry string) ([]string, string) {
 	targetNick = strings.TrimSpace(targetNick)
 	target := screenStreamURL(mediaIP, targetNick, mediaAuth)
 	args := []string{
@@ -477,6 +530,9 @@ func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe string) ([]string, str
 	}
 	if strings.TrimSpace(ipcPipe) != "" {
 		args = append(args, "--input-ipc-server="+ipcPipe)
+	}
+	if geometry = strings.TrimSpace(geometry); isValidStreamGeometry(geometry) {
+		args = append(args, "--geometry="+geometry)
 	}
 	args = append(args, target)
 	return args, target
@@ -532,10 +588,20 @@ type streamMPVController struct {
 	pipe   *os.File
 	closed bool
 	speed  float64
+
+	// Актуальная геометрия окна mpv, полученная через WinAPI по PID процесса.
+	pid              int
+	onGeometryChange func(geom string)
+	lastGeom         string
 }
 
-func newStreamMPVController(pipePath string) *streamMPVController {
-	c := &streamMPVController{pipePath: pipePath, speed: streamMPVSpeedNormal}
+func newStreamMPVController(pipePath string, pid int, onGeometryChange func(geom string)) *streamMPVController {
+	c := &streamMPVController{
+		pipePath:         pipePath,
+		pid:              pid,
+		speed:            streamMPVSpeedNormal,
+		onGeometryChange: onGeometryChange,
+	}
 	go c.run()
 	return c
 }
@@ -607,11 +673,14 @@ func (c *streamMPVController) run() {
 		if json.Unmarshal(scanner.Bytes(), &resp) != nil {
 			continue
 		}
-		if resp.RequestID != 1 || resp.Error != "success" {
+		if resp.Error != "success" {
 			continue
 		}
 		data := strings.TrimSpace(string(resp.Data))
 		if data == "" || data == "null" {
+			continue
+		}
+		if resp.RequestID != 1 {
 			continue
 		}
 		var cache float64
@@ -622,12 +691,38 @@ func (c *streamMPVController) run() {
 	}
 }
 
-// pollLoop раз в 300 мс запрашивает у mpv demuxer-cache-duration.
+// pollGeometry запрашивает актуальную геометрию окна mpv через WinAPI
+// (свойство window-pos в mpv отсутствует) и сообщает об изменении.
+func (c *streamMPVController) pollGeometry() {
+	geom, ok := streamMPVWindowGeometry(c.pid)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	if geom == c.lastGeom {
+		c.mu.Unlock()
+		return
+	}
+	c.lastGeom = geom
+	cb := c.onGeometryChange
+	c.mu.Unlock()
+	if cb != nil {
+		cb(geom)
+	}
+}
+
+// pollLoop раз в 300 мс запрашивает у mpv demuxer-cache-duration, а раз
+// в ~0.9 с — геометрию окна для сохранения в config.json.
 func (c *streamMPVController) pollLoop(done <-chan struct{}) {
 	ticker := time.NewTicker(streamMPVPollInterval)
 	defer ticker.Stop()
+	geomTick := 0
 	for {
 		c.sendRaw(`{"command":["get_property","demuxer-cache-duration"],"request_id":1}`)
+		if geomTick == 0 {
+			c.pollGeometry()
+		}
+		geomTick = (geomTick + 1) % streamMPVGeomTicks
 		select {
 		case <-done:
 			return
@@ -758,6 +853,10 @@ type Streamer struct {
 	OnStreamExit func(err error, logTail string)
 	// OnViewerExit вызывается, когда окно просмотра закрылось (err != nil при ошибке запуска/потока).
 	OnViewerExit func(target string, err error, logTail string)
+	// OnViewerClosed вызывается при закрытии любого окна просмотра.
+	OnViewerClosed func(target string)
+	// OnGeometryChange вызывается при изменении геометрии окна mpv-просмотрщика.
+	OnGeometryChange func(geom string)
 }
 
 // NewStreamer создаёт менеджер трансляций.
@@ -914,7 +1013,7 @@ func (s *Streamer) StopStream() {
 }
 
 // WatchStream открывает окно выбранного плеера для просмотра стрима пользователя targetNick.
-func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player string) error {
+func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player, geometry string) error {
 	targetNick = strings.TrimSpace(targetNick)
 	if targetNick == "" {
 		return errors.New("не указан пользователь для просмотра")
@@ -947,7 +1046,7 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player string) er
 			return err
 		}
 		ipcPipe = streamMPVIPCPipe(targetNick)
-		args, _ = buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe)
+		args, _ = buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe, geometry)
 	}
 
 	cmd := exec.Command(binaryPath, args...)
@@ -966,7 +1065,8 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player string) er
 
 	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr}
 	if ipcPipe != "" {
-		p.ipc = newStreamMPVController(ipcPipe)
+		onGeom := s.OnGeometryChange
+		p.ipc = newStreamMPVController(ipcPipe, cmd.Process.Pid, onGeom)
 	}
 	if s.viewers == nil {
 		s.viewers = make(map[string]*runningProc)
@@ -984,9 +1084,13 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player string) er
 		if s.viewers[targetNick] == p {
 			delete(s.viewers, targetNick)
 		}
+		closedCB := s.OnViewerClosed
 		cb := s.OnViewerExit
 		s.mu.Unlock()
 
+		if closedCB != nil {
+			closedCB(targetNick)
+		}
 		if p.intentional.Load() {
 			return
 		}

@@ -24,13 +24,14 @@ func (a *App) openSettings(section string) {
 	if a.settingsWin == nil {
 		a.buildSettingsWindow()
 	}
-	a.reloadMicrophones()
-	a.reloadOutputDevices()
-	a.selectSettingsSection(section)
 	if !a.settingsOpen {
 		a.settingsOpen = true
 		a.startSettingsTicker()
+		a.syncAudioDevices()
 	}
+	a.reloadMicrophones()
+	a.reloadOutputDevices()
+	a.selectSettingsSection(section)
 	a.settingsWin.Show()
 	a.settingsWin.RequestFocus()
 }
@@ -180,6 +181,7 @@ func (a *App) closeSettings() {
 		}
 		a.settingsWin.Hide()
 	}
+	a.syncAudioDevices()
 }
 
 // ---------- Раздел «Исходящий звук (Микрофон)» ----------

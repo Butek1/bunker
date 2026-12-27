@@ -59,10 +59,17 @@ func NewVUMeter() *VUMeter {
 	return v
 }
 
+// roundDB01 округляет уровень до 0.1 dB — шаг отображения VU-метра.
+func roundDB01(db float64) float64 {
+	return math.Round(db*10) / 10
+}
+
 // SetLevels задаёт текущий и пиковый уровень в dBFS (-60..0).
+// Уровни округляются до 0.1 dB, чтобы не перерисовывать виджет
+// при изменениях меньше шага отображения.
 func (v *VUMeter) SetLevels(current, peak float64) {
-	current = clampFloat(current, micDBFloor, micDBCeil)
-	peak = clampFloat(peak, micDBFloor, micDBCeil)
+	current = roundDB01(clampFloat(current, micDBFloor, micDBCeil))
+	peak = roundDB01(clampFloat(peak, micDBFloor, micDBCeil))
 
 	v.mu.Lock()
 	changed := v.currentDB != current || v.peakDB != peak

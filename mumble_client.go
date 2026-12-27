@@ -98,10 +98,11 @@ type MumbleCallbacks struct {
 // outgoingPipe — буфер между аудиопотоком захвата и gumble.AudioOutgoing().
 // Захват никогда не блокируется: при переполнении буфера кадры отбрасываются.
 type outgoingPipe struct {
-	queue chan gumble.AudioBuffer
-	stop  chan struct{}
-	done  chan struct{}
-	once  sync.Once
+	queue  chan gumble.AudioBuffer
+	stop   chan struct{}
+	done   chan struct{}
+	once   sync.Once
+	closed atomic.Bool
 }
 
 func newOutgoingPipe(c *gumble.Client) *outgoingPipe {
@@ -131,14 +132,17 @@ func newOutgoingPipe(c *gumble.Client) *outgoingPipe {
 }
 
 // Send неблокирующе ставит буфер в очередь отправки.
-func (p *outgoingPipe) Send(buf gumble.AudioBuffer) {
-	if p == nil || len(buf) == 0 {
-		return
+// Возвращает true, если кадр принят очередью (буфер теперь удерживается gumble).
+func (p *outgoingPipe) Send(buf gumble.AudioBuffer) bool {
+	if p == nil || len(buf) == 0 || p.closed.Load() {
+		return false
 	}
 	select {
 	case p.queue <- buf:
+		return true
 	default:
 		// Очередь переполнена — пропускаем кадр, чтобы не тормозить аудиопоток.
+		return false
 	}
 }
 
@@ -148,6 +152,7 @@ func (p *outgoingPipe) Close() {
 		return
 	}
 	p.once.Do(func() {
+		p.closed.Store(true)
 		close(p.stop)
 		<-p.done
 	})
@@ -188,11 +193,14 @@ func (l *mumbleAudioListener) OnAudioStream(e *gumble.AudioStreamEvent) {
 				// Соединение закрывается. Некоторое время продолжаем вычитывать канал,
 				// чтобы не заблокировать readRoutine gumble, но звук уже не микшируем.
 				drain := time.NewTimer(2 * time.Second)
+				defer drain.Stop()
 				for {
 					select {
-					case <-e.C:
+					case _, ok := <-e.C:
+						if !ok {
+							return
+						}
 					case <-drain.C:
-						drain.Stop()
 						return
 					}
 				}
@@ -424,13 +432,15 @@ func (m *MumbleClient) CanTransmit() bool {
 
 // SendAudio отправляет буфер PCM (48000 Hz, mono, int16) в client.AudioOutgoing().
 // Неблокирующая; при отсутствии активного канала отправки кадр отбрасывается.
-func (m *MumbleClient) SendAudio(buf gumble.AudioBuffer) {
+// Возвращает true, если кадр принят к отправке.
+func (m *MumbleClient) SendAudio(buf gumble.AudioBuffer) bool {
 	m.outMu.Lock()
 	p := m.outgoing
 	m.outMu.Unlock()
 	if p != nil {
-		p.Send(buf)
+		return p.Send(buf)
 	}
+	return false
 }
 
 // syncOutgoing открывает client.AudioOutgoing() при входе в комнату и закрывает при выходе.

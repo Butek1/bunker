@@ -86,13 +86,15 @@ type App struct {
 	chatLastWidth       float32
 
 	// Зона файлов и Watch Party: P2P-менеджер, состояния карточек и плеер mpv.
-	p2p        *P2PManager
-	fileMu     sync.Mutex
-	fileCards  map[string]*fileCardRuntime
-	wpMu       sync.Mutex
-	wpSessions map[string]*watchPartyState
-	wpPlayer   *mpvPartyPlayer
-	soloMPVCmd *exec.Cmd
+	p2p              *P2PManager
+	fileMu           sync.Mutex
+	fileCards        map[string]*fileCardRuntime
+	fileSeedMu       sync.Mutex
+	fileSeedInFlight map[string]bool
+	wpMu             sync.Mutex
+	wpSessions       map[string]*watchPartyState
+	wpPlayer         *mpvPartyPlayer
+	soloMPVCmd       *exec.Cmd
 
 	// Состояние установки внешних зависимостей (ffmpeg/mpv).
 	depsBusy atomic.Bool
@@ -173,16 +175,32 @@ type App struct {
 	updateCheckBtn     *widget.Button
 
 	// Состояние.
-	connected     bool
-	connecting    bool
-	disconnecting bool
-	streaming     bool
-	streamURL     string
-	closing       atomic.Bool
-	registering   atomic.Bool
+	connected       bool
+	connectedAtomic atomic.Bool
+	connecting      bool
+	disconnecting   bool
+	streaming       bool
+	streamURL       string
+	closing         atomic.Bool
+	registering     atomic.Bool
+
+	// Сигналы пробуждения фоновых циклов и их завершения при закрытии приложения.
+	done         chan struct{}
+	roomFeedWake chan struct{}
+	wpPollWake   chan struct{}
+
+	// Ленивый жизненный цикл аудиоустройств: активны только при подключении
+	// к Mumble или при открытом окне настроек.
+	audioStateMu sync.Mutex
+	audioDesired bool
+	audioApplied bool
+	audioSyncing bool
 
 	// Время последней попытки авторегистрации на файловом сервере (UI-поток).
 	lastRegisterAttempt time.Time
+
+	// Время последнего сохранения геометрии окна mpv (UI-поток).
+	streamGeomLastSave time.Time
 
 	// Сообщение в строке статуса (успех/ошибка действия).
 	statusNote      string
@@ -206,6 +224,34 @@ type App struct {
 	micReq  atomic.Int64
 }
 
+// wakeRoomFeed неблокирующе будит цикл обновления ленты комнаты.
+func (a *App) wakeRoomFeed() {
+	if a == nil {
+		return
+	}
+	select {
+	case a.roomFeedWake <- struct{}{}:
+	default:
+	}
+}
+
+// wakeWatchPartyPoll неблокирующе будит цикл опроса Watch Party.
+func (a *App) wakeWatchPartyPoll() {
+	if a == nil {
+		return
+	}
+	select {
+	case a.wpPollWake <- struct{}{}:
+	default:
+	}
+}
+
+// roomFeedActive сообщает, есть ли смысл опрашивать ленту комнаты:
+// только при активном подключении к Mumble и наличии P2P-менеджера.
+func (a *App) roomFeedActive() bool {
+	return a != nil && !a.closing.Load() && a.connectedAtomic.Load() && a.p2p != nil
+}
+
 func main() {
 	debug.SetGCPercent(50)
 	debug.SetMemoryLimit(120 * 1024 * 1024)
@@ -218,6 +264,9 @@ func main() {
 		chatHistory:    make(map[uint32][]ChatMessage),
 		fileCards:      make(map[string]*fileCardRuntime),
 		wpSessions:     make(map[string]*watchPartyState),
+		done:           make(chan struct{}),
+		roomFeedWake:   make(chan struct{}, 1),
+		wpPollWake:     make(chan struct{}, 1),
 	}
 
 	// Fyne: тёмная тема в цветах Discord.
@@ -255,12 +304,20 @@ func main() {
 			a.handleStreamExit(err, logTail)
 		})
 	}
+	a.streamer.OnGeometryChange = a.queueStreamWindowGeometry
+	a.streamer.OnViewerClosed = func(target string) {
+		a.flushStreamWindowGeometry()
+	}
 	a.streamer.OnViewerExit = func(target string, err error, logTail string) {
-		if err == nil || a.closing.Load() {
+		if a.closing.Load() {
 			return
 		}
 		fyne.Do(func() {
 			if a.closing.Load() {
+				return
+			}
+			a.applyStreamWindowGeometry(a.cfg.StreamWindowGeometry, true)
+			if err == nil {
 				return
 			}
 			msg := fmt.Sprintf("Просмотр стрима «%s» завершился с ошибкой: %v", target, err)
@@ -342,15 +399,8 @@ func main() {
 		a.notifyAfterStart("Файловый сервер", p2pStartErr)
 	}
 
-	// Запуск воспроизведения и захвата микрофона.
-	if err := a.audio.InitError(); err != nil {
-		a.notifyAfterStart("Аудио", err)
-	} else {
-		if err := a.audio.StartPlayback(cfg.SelectedOutputDevice, cfg.OutputBufferMs); err != nil {
-			a.notifyAfterStart("Воспроизведение звука", err)
-		}
-		a.applyMicrophone(cfg.SelectedMic)
-	}
+	// Аудиоустройства запускаются лениво — при подключении к Mumble или
+	// открытии окна настроек (syncAudioDevices). В простое они не активны.
 
 	// Живые индикаторы (точка статуса, рамка VAD на аватаре).
 	go a.uiTickerLoop()
@@ -664,6 +714,92 @@ func (a *App) toggleSelfDeafen() {
 
 // ---------- Микрофон ----------
 
+// syncAudioDevices приводит активность аудиоустройств в соответствие с
+// состоянием приложения: звук нужен только при подключении к Mumble или
+// при открытом окне настроек. В простое устройства и контекст miniaudio
+// не инициализируются/останавливаются.
+func (a *App) syncAudioDevices() {
+	if a == nil || a.audio == nil {
+		return
+	}
+	want := !a.closing.Load() && (a.connected || a.settingsOpen)
+	a.audioStateMu.Lock()
+	if a.audioDesired == want {
+		a.audioStateMu.Unlock()
+		return
+	}
+	a.audioDesired = want
+	if a.audioSyncing {
+		a.audioStateMu.Unlock()
+		return
+	}
+	a.audioSyncing = true
+	a.audioStateMu.Unlock()
+	go a.audioSyncLoop()
+}
+
+func (a *App) audioSyncLoop() {
+	for {
+		a.audioStateMu.Lock()
+		want := a.audioDesired
+		if want == a.audioApplied {
+			a.audioSyncing = false
+			a.audioStateMu.Unlock()
+			return
+		}
+		a.audioStateMu.Unlock()
+
+		if want {
+			if !a.closing.Load() {
+				a.startAudioDevices()
+			}
+		} else {
+			a.stopAudioDevices()
+		}
+
+		a.audioStateMu.Lock()
+		a.audioApplied = want
+		if a.audioDesired == a.audioApplied {
+			a.audioSyncing = false
+			a.audioStateMu.Unlock()
+			return
+		}
+		a.audioStateMu.Unlock()
+	}
+}
+
+func (a *App) startAudioDevices() {
+	if a.audio == nil {
+		return
+	}
+	if !a.audio.HasPlayback() {
+		if err := a.audio.StartPlayback(a.cfg.SelectedOutputDevice, a.cfg.OutputBufferMs); err != nil {
+			a.showAudioError(err)
+		}
+	}
+	if a.audio.InitError() == nil && !a.audio.HasCapture() {
+		a.applyMicrophone(a.cfg.SelectedMic)
+	}
+}
+
+func (a *App) stopAudioDevices() {
+	if a.audio == nil {
+		return
+	}
+	a.stopMicrophone()
+	a.audio.StopPlayback()
+}
+
+// stopMicrophone отменяет отложенный запуск захвата и останавливает его.
+func (a *App) stopMicrophone() {
+	a.micReq.Add(1)
+	a.micOpMu.Lock()
+	if a.audio != nil {
+		a.audio.StopCapture()
+	}
+	a.micOpMu.Unlock()
+}
+
 // applyMicrophone запускает захват с выбранного микрофона в фоне.
 // Запросы сериализуются, применяется только последний выбор.
 func (a *App) applyMicrophone(name string) {
@@ -697,10 +833,57 @@ func (a *App) saveConfig() {
 	_ = SaveConfig(a.cfg)
 }
 
+// applyStreamWindowGeometry обновляет сохранённую геометрию окна mpv и
+// записывает config.json не чаще раза в 2 секунды (force — при закрытии окна).
+func (a *App) applyStreamWindowGeometry(geom string, force bool) {
+	geom = strings.TrimSpace(geom)
+	if a.cfg == nil || geom == "" {
+		return
+	}
+	changed := a.cfg.StreamWindowGeometry != geom
+	if changed {
+		a.cfg.StreamWindowGeometry = geom
+	}
+	if !force && (!changed || time.Since(a.streamGeomLastSave) < 2*time.Second) {
+		return
+	}
+	a.streamGeomLastSave = time.Now()
+	a.saveConfig()
+}
+
+// queueStreamWindowGeometry применяет геометрию окна mpv в UI-потоке.
+func (a *App) queueStreamWindowGeometry(geom string) {
+	if a == nil || a.closing.Load() {
+		return
+	}
+	fyne.Do(func() {
+		if a.closing.Load() {
+			return
+		}
+		a.applyStreamWindowGeometry(geom, false)
+	})
+}
+
+// flushStreamWindowGeometry принудительно сохраняет геометрию при закрытии окна.
+func (a *App) flushStreamWindowGeometry() {
+	if a == nil || a.closing.Load() {
+		return
+	}
+	fyne.Do(func() {
+		if a.closing.Load() {
+			return
+		}
+		a.applyStreamWindowGeometry(a.cfg.StreamWindowGeometry, true)
+	})
+}
+
 // shutdown корректно останавливает захват экрана, аудиодвижок и отключается от Mumble.
 func (a *App) shutdown() {
 	if !a.closing.CompareAndSwap(false, true) {
 		return
+	}
+	if a.done != nil {
+		close(a.done)
 	}
 
 	a.closeSettings()
@@ -714,6 +897,7 @@ func (a *App) shutdown() {
 	}
 
 	a.saveWindowState()
+	a.applyStreamWindowGeometry(a.cfg.StreamWindowGeometry, true)
 	a.cancelAutoReconnect()
 
 	a.stopAllVideoPlayers("")

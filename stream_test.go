@@ -33,7 +33,7 @@ func TestBuildFFplayArgs(t *testing.T) {
 
 func TestBuildMPVArgs(t *testing.T) {
 	pipe := `\\.\pipe\bunker_stream_test_1`
-	args, target := buildMPVArgs("user1", "127.0.0.1", "user:pass", pipe)
+	args, target := buildMPVArgs("user1", "127.0.0.1", "user:pass", pipe, "")
 	if target != "rtsp://user:pass@127.0.0.1:8554/user1_screen" {
 		t.Fatalf("некорректный RTSP-адрес: %s", target)
 	}
@@ -56,6 +56,44 @@ func TestBuildMPVArgs(t *testing.T) {
 	}
 	if args[len(args)-1] != target {
 		t.Fatalf("RTSP-адрес должен быть последним аргументом mpv: %v", args)
+	}
+}
+
+func TestBuildMPVArgsGeometry(t *testing.T) {
+	pipe := `\\.\pipe\bunker_stream_test_geom`
+	valid := []string{
+		"1280x720+100+100",
+		"1280x720-50-20",
+		"1920x1080+0-40",
+	}
+	for _, geom := range valid {
+		args, target := buildMPVArgs("user1", "127.0.0.1", "user:pass", pipe, geom)
+		if !slices.Contains(args, "--geometry="+geom) {
+			t.Fatalf("для геометрии %q не найден флаг --geometry: %v", geom, args)
+		}
+		if args[len(args)-1] != target {
+			t.Fatalf("RTSP-адрес должен быть последним аргументом mpv: %v", args)
+		}
+	}
+	trimmedArgs, _ := buildMPVArgs("user1", "127.0.0.1", "", pipe, " 1280x720+10+20 ")
+	if !slices.Contains(trimmedArgs, "--geometry=1280x720+10+20") {
+		t.Fatalf("геометрия с пробелами должна обрезаться: %v", trimmedArgs)
+	}
+	for _, geom := range []string{
+		"",
+		"bad",
+		"1280x720",
+		"1280x720+100",
+		"0x720+1+1",
+		"1280x0+1+1",
+		"1280x720+1+2+3",
+	} {
+		args, _ := buildMPVArgs("user1", "127.0.0.1", "", pipe, geom)
+		for _, a := range args {
+			if strings.HasPrefix(a, "--geometry=") {
+				t.Fatalf("невалидная геометрия %q не должна передаваться в mpv: %v", geom, args)
+			}
+		}
 	}
 }
 

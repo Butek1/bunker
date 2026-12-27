@@ -84,7 +84,7 @@ type MPVController struct {
 }
 
 // StartMPVParty запускает mpv.exe для файла localPath с открытым JSON IPC-пайпом.
-func StartMPVParty(fileID, localPath string, startPaused bool, startPos float64, onAction func(string, string, float64), onExit func(string)) (*MPVController, error) {
+func StartMPVParty(fileID, localPath, geometry string, startPaused bool, startPos float64, onAction func(string, string, float64), onExit func(string), onGeometryChange func(string)) (*MPVController, error) {
 	mpvPath, err := getBinaryPath("mpv.exe")
 	if err != nil {
 		return nil, err
@@ -113,6 +113,9 @@ func StartMPVParty(fileID, localPath string, startPaused bool, startPos float64,
 	if startPos > 0.5 {
 		args = append(args, fmt.Sprintf("--start=%.2f", startPos))
 	}
+	if geometry = strings.TrimSpace(geometry); isValidStreamGeometry(geometry) {
+		args = append(args, "--geometry="+geometry)
+	}
 	args = append(args, localPath)
 
 	cmd := exec.Command(mpvPath, args...)
@@ -132,9 +135,12 @@ func StartMPVParty(fileID, localPath string, startPaused bool, startPos float64,
 		OnExit:        onExit,
 	}
 
+	geomDone := make(chan struct{})
 	go ctrl.connectAndLoop()
+	go watchMPVWindowGeometry(cmd.Process.Pid, geomDone, onGeometryChange)
 	go func() {
 		_ = cmd.Wait()
+		close(geomDone)
 		ctrl.Close()
 		if ctrl.OnExit != nil {
 			ctrl.OnExit(fileID)
@@ -556,6 +562,7 @@ func (a *App) onWatchPartyCreate(msg ChatMessage) {
 	a.wpMu.Unlock()
 
 	a.postWatchPartyAction(msg.FileID, selfNick, "create", pct, 0, false, msg.ChannelID, msg.FileName)
+	a.wakeWatchPartyPoll()
 
 	if pct < 100 {
 		a.startFileDownload(msg, false)
@@ -598,6 +605,7 @@ func (a *App) onWatchPartyJoin(msg ChatMessage) {
 	a.wpMu.Unlock()
 
 	a.postWatchPartyAction(msg.FileID, selfNick, "join", pct, 0, true, msg.ChannelID, msg.FileName)
+	a.wakeWatchPartyPoll()
 
 	if pct < 100 {
 		a.startFileDownload(msg, false)
@@ -652,6 +660,7 @@ func (a *App) onWatchPartyTogglePlay(msg ChatMessage) {
 	}
 
 	a.postWatchPartyAction(msg.FileID, selfNick, action, 100, pos, false, msg.ChannelID, msg.FileName)
+	a.wakeWatchPartyPoll()
 	a.refreshChatList(false)
 }
 
@@ -896,18 +905,95 @@ type wpPollTarget struct {
 	pct       int
 }
 
+// watchPartyPollActive сообщает, есть ли активный локальный сеанс Watch Party,
+// и есть ли видеокарточки открытой комнаты для редкого фонового опроса.
+func (a *App) watchPartyPollActive() (active, room bool) {
+	if a == nil || a.p2p == nil {
+		return false, false
+	}
+	a.wpMu.Lock()
+	for id, st := range a.wpSessions {
+		if st == nil {
+			continue
+		}
+		if st.Joined || (a.wpPlayer != nil && a.wpPlayer.fileID == id) {
+			active = true
+			break
+		}
+	}
+	a.wpMu.Unlock()
+	if active {
+		return true, true
+	}
+	a.wpRoomMu.Lock()
+	room = len(a.wpRoomVideos) > 0
+	a.wpRoomMu.Unlock()
+	return false, room
+}
+
 // watchPartyPollLoop опрашивает FileServer: активный просмотр каждые 250 мс,
-// видеокарточки открытой комнаты — раз в ~1.75 с.
+// видеокарточки открытой комнаты — раз в ~1.75 с. В простое (нет активных
+// сеансов и видеокарточек) тикер остановлен, цикл ждёт пробуждения.
 func (a *App) watchPartyPollLoop() {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	tick := 0
-	for range ticker.C {
+	const (
+		fastInterval = 250 * time.Millisecond
+		slowInterval = 1750 * time.Millisecond
+	)
+	var ticker *time.Ticker
+	var tick <-chan time.Time
+	fastMode := false
+	tickCount := 0
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+			tick = nil
+		}
+	}
+	defer stopTicker()
+
+	for {
 		if a.closing.Load() {
 			return
 		}
-		tick++
-		a.pollWatchPartiesOnce(tick%7 == 1)
+		active, room := a.watchPartyPollActive()
+		if !active && !room {
+			fastMode = false
+			stopTicker()
+			select {
+			case <-a.done:
+				return
+			case <-a.wpPollWake:
+			}
+			continue
+		}
+		wantFast := active
+		if ticker == nil || fastMode != wantFast {
+			stopTicker()
+			interval := slowInterval
+			if wantFast {
+				interval = fastInterval
+			}
+			ticker = time.NewTicker(interval)
+			tick = ticker.C
+			fastMode = wantFast
+			tickCount = 0
+		}
+		select {
+		case <-a.done:
+			return
+		case <-a.wpPollWake:
+		case <-tick:
+			if a.closing.Load() {
+				return
+			}
+			if fastMode {
+				tickCount++
+				a.pollWatchPartiesOnce(tickCount%7 == 1)
+			} else {
+				a.pollWatchPartiesOnce(true)
+			}
+		}
 	}
 }
 
@@ -1074,7 +1160,7 @@ func (a *App) ensureWatchPartyMPV(msg ChatMessage, startPaused bool, startPos fl
 	}
 
 	a.stopAllVideoPlayers(msg.FileID)
-	ctrl, err := StartMPVParty(msg.FileID, path, startPaused, startPos,
+	ctrl, err := StartMPVParty(msg.FileID, path, a.cfg.StreamWindowGeometry, startPaused, startPos,
 		func(fileID, action string, pos float64) {
 			if a.closing.Load() {
 				return
@@ -1095,6 +1181,9 @@ func (a *App) ensureWatchPartyMPV(msg ChatMessage, startPaused bool, startPos fl
 			}
 			a.wpMu.Unlock()
 
+			if wasActive {
+				a.flushStreamWindowGeometry()
+			}
 			if wasActive && !a.closing.Load() {
 				fyne.Do(func() {
 					if a.closing.Load() {
@@ -1104,6 +1193,7 @@ func (a *App) ensureWatchPartyMPV(msg ChatMessage, startPaused bool, startPos fl
 				})
 			}
 		},
+		a.queueStreamWindowGeometry,
 	)
 	if err != nil {
 		dialog.ShowError(err, a.win)
@@ -1225,6 +1315,7 @@ func (a *App) onWatchPartyLeave(msg ChatMessage) {
 	if playerToClose != nil {
 		playerToClose.Close()
 	}
+	a.wakeWatchPartyPoll()
 	if a.p2p != nil {
 		p2p := a.p2p
 		go func() {

@@ -570,7 +570,7 @@ func (a *App) watchStream(nick string) {
 		return
 	}
 	ip := a.currentMediaIP()
-	if err := a.streamer.WatchStream(nick, ip, a.currentMediaAuth(), player); err != nil {
+	if err := a.streamer.WatchStream(nick, ip, a.currentMediaAuth(), player, a.cfg.StreamWindowGeometry); err != nil {
 		dialog.ShowError(err, a.win)
 	}
 }

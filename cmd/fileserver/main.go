@@ -37,6 +37,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,7 +48,7 @@ import (
 
 const (
 	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
-	ServerVersion = "1.0.2"
+	ServerVersion = "1.0.3"
 
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
@@ -61,7 +62,39 @@ const (
 	// Репозиторий и имя бинарника по умолчанию для команды update.
 	defaultServerUpdateRepo   = "Butek1/bunker"
 	defaultServerReleaseAsset = "bunker-server.exe"
+
+	// Мягкий лимит памяти Go для fileserver: ограничивает рост кучи при
+	// параллельных загрузках/раздаче чанков. Переопределяется через GOMEMLIMIT.
+	defaultServerMemoryLimit = 256 << 20
 )
+
+// Буферы горячих HTTP-обработчиков переиспользуются через sync.Pool,
+// чтобы не выделять 64 КБ / 1 МБ на каждый запрос.
+var (
+	uploadCopyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, copyBuffer)
+			return &buf
+		},
+	}
+	chunkReadBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, chunkSize)
+			return &buf
+		},
+	}
+)
+
+// applyMemoryLimit задаёт мягкий лимит памяти Go, если он не задан
+// пользователем через GOMEMLIMIT. Возвращает действующий лимит в байтах.
+func applyMemoryLimit() int64 {
+	current := debug.SetMemoryLimit(-1)
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return current
+	}
+	debug.SetMemoryLimit(defaultServerMemoryLimit)
+	return defaultServerMemoryLimit
+}
 
 // FileMeta — метаданные загруженного файла (хранятся в uploads/<id>.json).
 type FileMeta struct {
@@ -228,6 +261,9 @@ type fileServer struct {
 
 func main() {
 	log.SetFlags(log.LstdFlags)
+	if limit := applyMemoryLimit(); limit > 0 && limit < 1<<60 {
+		log.Printf("лимит памяти Go: %d МБ", limit>>20)
+	}
 	log.Printf("Bunker Server %s", displayServerVersion(ServerVersion))
 
 	addr := flag.String("addr", ":8443", "адрес HTTPS-сервера")
@@ -642,7 +678,9 @@ func (s *fileServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hasher := newChunkHasher(chunkSize)
-	size, copyErr := io.CopyBuffer(io.MultiWriter(f, hasher), body, make([]byte, copyBuffer))
+	copyBuf := uploadCopyBufPool.Get().(*[]byte)
+	size, copyErr := io.CopyBuffer(io.MultiWriter(f, hasher), body, *copyBuf)
+	uploadCopyBufPool.Put(copyBuf)
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
@@ -1030,9 +1068,19 @@ func (s *fileServer) handleChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	buf := make([]byte, length)
+	var buf []byte
+	var pooledBuf *[]byte
+	if length <= chunkSize {
+		pooledBuf = chunkReadBufPool.Get().(*[]byte)
+		buf = (*pooledBuf)[:length]
+	} else {
+		buf = make([]byte, length)
+	}
 	n, readErr := f.ReadAt(buf, offset)
 	if readErr != nil && readErr != io.EOF {
+		if pooledBuf != nil {
+			chunkReadBufPool.Put(pooledBuf)
+		}
 		http.Error(w, "read failed", http.StatusInternalServerError)
 		return
 	}
@@ -1043,6 +1091,9 @@ func (s *fileServer) handleChunk(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Chunk-SHA256", meta.ChunkHashes[index])
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf[:n])
+	if pooledBuf != nil {
+		chunkReadBufPool.Put(pooledBuf)
+	}
 }
 
 // handleAnnounce запоминает, что клиент раздаёт файл на указанном порту.

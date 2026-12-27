@@ -23,6 +23,10 @@ const (
 	// Максимальное количество сэмплов, буферизуемых на одного пользователя (0.5 c).
 	// Если буфер переполнен (воспроизведение затормозило), старые сэмплы отбрасываются.
 	maxPendingSamples = audioSampleRate / 2
+
+	// Кольцо исходящих PCM-кадров: переиспользует буферы между кадрами захвата.
+	// Слотов с запасом больше, чем очередь outgoingPipe (32) + удержание gumble.
+	outgoingRingSlots = 48
 )
 
 // Режимы передачи звука.
@@ -52,6 +56,9 @@ type mixStream struct {
 // AudioEngine отвечает за захват микрофона, воспроизведение и микширование
 // входящего звука Mumble через malgo (miniaudio).
 type AudioEngine struct {
+	// Ленивая инициализация контекста miniaudio: syncAudioDevices вызывается
+	// только при первом реальном обращении к устройствам/воспроизведению/захвату.
+	initMu  sync.Mutex
 	initErr error
 
 	ctx   *malgo.AllocatedContext
@@ -105,6 +112,10 @@ type AudioEngine struct {
 	peakDB  atomic.Uint32 // пиковый уровень, -60..0 dB
 	sending atomic.Bool   // микрофон реально отправляет звук в Mumble
 
+	// Кольцо буферов исходящего аудио (используется только из onCapture).
+	pcmRing     [outgoingRingSlots][audioPeriodFrames]int16
+	pcmRingNext int
+
 	// Громкость вывода и локальные состояния микрофона/наушников.
 	masterVolume atomic.Int32 // 0..200 %, 100 = 1.0
 	selfMuted    atomic.Bool
@@ -116,9 +127,9 @@ type AudioEngine struct {
 	peakLast  time.Time
 }
 
-// NewAudioEngine инициализирует аудиоподсистему malgo.
-// Даже при ошибке инициализации возвращается пригодный к использованию объект:
-// методы будут возвращать эту ошибку, а приложение сможет работать без звука.
+// NewAudioEngine создаёт аудиодвижок с ленивой инициализацией malgo.
+// Контекст miniaudio создаётся только при первом обращении к устройствам,
+// воспроизведению или захвату (syncAudioDevices).
 func NewAudioEngine() *AudioEngine {
 	e := &AudioEngine{
 		streams:      make(map[uint32]*mixStream),
@@ -132,17 +143,41 @@ func NewAudioEngine() *AudioEngine {
 		playBufferMs: 50,
 	}
 	e.masterVolume.Store(100)
-	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
-	if err != nil {
-		e.initErr = fmt.Errorf("не удалось инициализировать аудио (miniaudio): %w", err)
-		return e
-	}
-	e.ctx = ctx
 	return e
 }
 
+// syncAudioDevices лениво инициализирует контекст miniaudio, если он ещё не создан.
+// Потокобезопасно; при ошибке инициализации возвращает сохранённую ошибку,
+// чтобы приложение могло работать без звука.
+func (e *AudioEngine) syncAudioDevices() error {
+	if e.closed.Load() {
+		return errors.New("аудиодвижок остановлен")
+	}
+	e.initMu.Lock()
+	defer e.initMu.Unlock()
+	if e.closed.Load() {
+		return errors.New("аудиодвижок остановлен")
+	}
+	if e.ctx != nil {
+		return nil
+	}
+	if e.initErr != nil {
+		return e.initErr
+	}
+	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
+	if err != nil {
+		e.initErr = fmt.Errorf("не удалось инициализировать аудио (miniaudio): %w", err)
+		return e.initErr
+	}
+	e.ctx = ctx
+	return nil
+}
+
 // InitError возвращает ошибку инициализации аудиоподсистемы (nil, если всё в порядке).
+// Не запускает ленивую инициализацию: до первого обращения к устройствам ошибка ещё неизвестна.
 func (e *AudioEngine) InitError() error {
+	e.initMu.Lock()
+	defer e.initMu.Unlock()
 	return e.initErr
 }
 
@@ -407,8 +442,8 @@ func clampFloat(v, lo, hi float64) float64 {
 
 // ListCaptureDevices возвращает имена доступных устройств захвата звука.
 func (e *AudioEngine) ListCaptureDevices() ([]string, error) {
-	if e.initErr != nil {
-		return nil, e.initErr
+	if err := e.syncAudioDevices(); err != nil {
+		return nil, err
 	}
 	e.ctxMu.RLock()
 	defer e.ctxMu.RUnlock()
@@ -428,8 +463,8 @@ func (e *AudioEngine) ListCaptureDevices() ([]string, error) {
 
 // ListPlaybackDevices возвращает имена доступных устройств воспроизведения.
 func (e *AudioEngine) ListPlaybackDevices() ([]string, error) {
-	if e.initErr != nil {
-		return nil, e.initErr
+	if err := e.syncAudioDevices(); err != nil {
+		return nil, err
 	}
 	e.ctxMu.RLock()
 	defer e.ctxMu.RUnlock()
@@ -447,12 +482,33 @@ func (e *AudioEngine) ListPlaybackDevices() ([]string, error) {
 	return names, nil
 }
 
+// HasPlayback сообщает, запущено ли устройство воспроизведения.
+func (e *AudioEngine) HasPlayback() bool {
+	e.playMu.Lock()
+	defer e.playMu.Unlock()
+	return e.playDev != nil
+}
+
+// HasCapture сообщает, запущен ли захват микрофона.
+func (e *AudioEngine) HasCapture() bool {
+	e.capMu.Lock()
+	defer e.capMu.Unlock()
+	return e.capDev != nil
+}
+
+// StopPlayback останавливает устройство воспроизведения, не сбрасывая контекст.
+func (e *AudioEngine) StopPlayback() {
+	e.playMu.Lock()
+	e.stopPlaybackLocked()
+	e.playMu.Unlock()
+}
+
 // StartPlayback открывает и запускает устройство воспроизведения
 // (48000 Hz, 1 канал, S16). deviceName == "" — устройство по умолчанию;
 // bufferMs задаёт размер периода/буфера вывода (10..150 мс).
 func (e *AudioEngine) StartPlayback(deviceName string, bufferMs int) error {
-	if e.initErr != nil {
-		return e.initErr
+	if err := e.syncAudioDevices(); err != nil {
+		return err
 	}
 	e.playMu.Lock()
 	defer e.playMu.Unlock()
@@ -461,8 +517,8 @@ func (e *AudioEngine) StartPlayback(deviceName string, bufferMs int) error {
 
 // SetPlaybackDevice переключает устройство вывода на лету (перезапуск playback).
 func (e *AudioEngine) SetPlaybackDevice(deviceName string) error {
-	if e.initErr != nil {
-		return e.initErr
+	if err := e.syncAudioDevices(); err != nil {
+		return err
 	}
 	e.playMu.Lock()
 	defer e.playMu.Unlock()
@@ -471,8 +527,8 @@ func (e *AudioEngine) SetPlaybackDevice(deviceName string) error {
 
 // SetOutputBufferMs меняет задержку вывода (PeriodSizeInFrames) на лету.
 func (e *AudioEngine) SetOutputBufferMs(ms int) error {
-	if e.initErr != nil {
-		return e.initErr
+	if err := e.syncAudioDevices(); err != nil {
+		return err
 	}
 	e.playMu.Lock()
 	defer e.playMu.Unlock()
@@ -774,8 +830,8 @@ func (e *AudioEngine) IsUserMuted(nick string) bool {
 // Захват идёт постоянно, а отправка в Mumble происходит только при CanTransmit()
 // (клиент подключён и находится НЕ в корневом канале).
 func (e *AudioEngine) StartCapture(micName string) error {
-	if e.initErr != nil {
-		return e.initErr
+	if err := e.syncAudioDevices(); err != nil {
+		return err
 	}
 	micName = strings.TrimSpace(micName)
 
@@ -907,10 +963,28 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 		return
 	}
 
-	buf := make(gumble.AudioBuffer, n)
-	copy(buf, raw)
-	mc.SendAudio(buf)
+	buf := e.nextOutgoingBuffer(raw)
+	if mc.SendAudio(buf) {
+		e.pcmRingNext = (e.pcmRingNext + 1) % outgoingRingSlots
+	}
 	e.sending.Store(true)
+}
+
+// nextOutgoingBuffer копирует кадр в очередной слот кольца исходящих PCM-буферов.
+// Индекс слота сдвигается только после успешной постановки кадра в очередь
+// (см. onCapture), поэтому буферы, ещё удерживаемые очередью/gumble, не перезаписываются.
+func (e *AudioEngine) nextOutgoingBuffer(samples []int16) gumble.AudioBuffer {
+	n := len(samples)
+	if n > audioPeriodFrames {
+		// Нестандартно большой кадр — редкий случай, выделяем временный буфер.
+		buf := make(gumble.AudioBuffer, n)
+		copy(buf, samples)
+		return buf
+	}
+	slot := &e.pcmRing[e.pcmRingNext]
+	buf := gumble.AudioBuffer(slot[:n])
+	copy(buf, samples)
+	return buf
 }
 
 // Close останавливает захват и воспроизведение и освобождает ресурсы malgo.
@@ -928,6 +1002,7 @@ func (e *AudioEngine) Close() {
 	e.stopPlaybackLocked()
 	e.playMu.Unlock()
 
+	e.initMu.Lock()
 	e.ctxMu.Lock()
 	if e.ctx != nil {
 		_ = e.ctx.Uninit()
@@ -935,6 +1010,7 @@ func (e *AudioEngine) Close() {
 		e.ctx = nil
 	}
 	e.ctxMu.Unlock()
+	e.initMu.Unlock()
 
 	e.mixMu.Lock()
 	e.streams = make(map[uint32]*mixStream)

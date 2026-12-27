@@ -137,6 +137,9 @@ type Config struct {
 	StreamSource      string `json:"StreamSource"`      // "desktop", "monitor:<index>" или "window:<заголовок>"
 	StreamAudioDevice string `json:"StreamAudioDevice"` // имя устройства dshow; пусто — без звука
 
+	// Геометрия окна mpv при просмотре стримов экрана: "WxH+X+Y".
+	StreamWindowGeometry string `json:"stream_window_geometry,omitempty"`
+
 	// Серверы (панель серверов слева) и активный сервер.
 	Servers        []ServerEntry `json:"Servers"`
 	ActiveServerID string        `json:"ActiveServerID"`
@@ -354,6 +357,7 @@ func normalizeConfig(c *Config) {
 		c.StreamSource = def.StreamSource
 	}
 	c.StreamAudioDevice = strings.TrimSpace(c.StreamAudioDevice)
+	c.StreamWindowGeometry = strings.TrimSpace(c.StreamWindowGeometry)
 
 	// Серверы: при первом запуске (или миграции старого config.json)
 	// создаём запись из текущих MumbleAddr/MediaMTXIP.

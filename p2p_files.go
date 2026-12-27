@@ -40,6 +40,9 @@ const (
 	fileDownloadWorkers  = 4
 	fileAnnounceInterval = 25 * time.Second
 	fileSeedTTL          = 60 * time.Second
+	// Интервал батч-сохранения .meta.json: прогресс по чанкам копится в памяти
+	// и сбрасывается на диск не чаще раза в секунду, а не на каждый чанк.
+	fileStateFlushDelay = time.Second
 )
 
 // FileMeta — метаданные файла на FileServer (совпадает с форматом cmd/fileserver).
@@ -84,8 +87,10 @@ type P2PManager struct {
 	dir        string
 	httpClient *http.Client
 
-	stateMu sync.Mutex
-	states  map[string]*localFileState
+	stateMu         sync.Mutex
+	states          map[string]*localFileState
+	stateDirty      map[string]bool
+	stateFlushTimer *time.Timer
 
 	activeMu sync.Mutex
 	active   map[string]bool
@@ -233,6 +238,7 @@ func (p *P2PManager) Start() error {
 func (p *P2PManager) Stop() {
 	p.stopOnce.Do(func() {
 		close(p.stopCh)
+		p.flushAllStates()
 		p.mu.Lock()
 		srv := p.seedServer
 		p.mu.Unlock()
@@ -331,7 +337,7 @@ func (p *P2PManager) saveStateLocked(st *localFileState) error {
 	if st == nil || st.Meta.ID == "" {
 		return errors.New("пустое состояние файла")
 	}
-	data, err := json.MarshalIndent(st, "", "  ")
+	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
@@ -344,6 +350,67 @@ func (p *P2PManager) saveStateLocked(st *localFileState) error {
 		return err
 	}
 	return nil
+}
+
+// saveStateNowLocked немедленно сохраняет состояние и снимает его с отложенного
+// сброса (важные переходы: регистрация метаданных, завершение загрузки).
+// Вызывается под stateMu.
+func (p *P2PManager) saveStateNowLocked(st *localFileState) error {
+	if p.stateDirty != nil && st != nil {
+		delete(p.stateDirty, st.Meta.ID)
+	}
+	return p.saveStateLocked(st)
+}
+
+// markStateDirtyLocked планирует отложенное сохранение состояния (батчинг
+// прогресса по чанкам). Вызывается под stateMu.
+func (p *P2PManager) markStateDirtyLocked(st *localFileState) {
+	if st == nil || st.Meta.ID == "" {
+		return
+	}
+	select {
+	case <-p.stopCh:
+		// После остановки менеджера не оставляем таймер и пишем сразу.
+		_ = p.saveStateLocked(st)
+		return
+	default:
+	}
+	if p.stateDirty == nil {
+		p.stateDirty = make(map[string]bool)
+	}
+	p.stateDirty[st.Meta.ID] = true
+	if p.stateFlushTimer == nil {
+		p.stateFlushTimer = time.AfterFunc(fileStateFlushDelay, p.flushDirtyStates)
+	}
+}
+
+// flushDirtyStates сбрасывает накопленные изменения состояний на диск.
+func (p *P2PManager) flushDirtyStates() {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	p.stateFlushTimer = nil
+	for id := range p.stateDirty {
+		if st := p.states[id]; st != nil {
+			_ = p.saveStateLocked(st)
+		}
+		delete(p.stateDirty, id)
+	}
+}
+
+// flushAllStates останавливает таймер и сбрасывает все отложенные записи.
+func (p *P2PManager) flushAllStates() {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if p.stateFlushTimer != nil {
+		p.stateFlushTimer.Stop()
+		p.stateFlushTimer = nil
+	}
+	for id := range p.stateDirty {
+		if st := p.states[id]; st != nil {
+			_ = p.saveStateLocked(st)
+		}
+		delete(p.stateDirty, id)
+	}
 }
 
 // registerMeta сохраняет/обновляет метаданные файла в локальном состоянии.
@@ -385,7 +452,7 @@ func (p *P2PManager) registerMetaWithToken(meta FileMeta, complete bool, p2pToke
 			st.Chunks = append(st.Chunks, i)
 		}
 	}
-	_ = p.saveStateLocked(st)
+	_ = p.saveStateNowLocked(st)
 }
 
 func (p *P2PManager) getStateMeta(id string) (FileMeta, bool) {
@@ -1018,7 +1085,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 			missing = append(missing, i)
 		}
 	}
-	p.saveStateLocked(st)
+	_ = p.saveStateNowLocked(st)
 	p.stateMu.Unlock()
 
 	// Все чанки уже на месте.
@@ -1029,7 +1096,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 		p.stateMu.Lock()
 		if st := p.states[id]; st != nil {
 			st.Complete = true
-			_ = p.saveStateLocked(st)
+			_ = p.saveStateNowLocked(st)
 		}
 		p.stateMu.Unlock()
 		p.triggerAnnounce()
@@ -1161,7 +1228,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 	if st := p.states[id]; st != nil {
 		st.Complete = true
 		st.Meta = meta
-		_ = p.saveStateLocked(st)
+		_ = p.saveStateNowLocked(st)
 	}
 	p.stateMu.Unlock()
 	p.triggerAnnounce()
@@ -1197,8 +1264,10 @@ func (p *P2PManager) markChunk(meta *FileMeta, idx int) {
 	}
 	if len(st.chunkSet) >= len(meta.ChunkHashes) {
 		st.Complete = true
+		_ = p.saveStateNowLocked(st)
+		return
 	}
-	_ = p.saveStateLocked(st)
+	p.markStateDirtyLocked(st)
 }
 
 // chunkHTTPError — ошибка HTTP-статуса при получении чанка.

@@ -827,6 +827,7 @@ func (a *App) setChatChannel(channelID uint32) {
 	a.chatChannelIDAtomic.Store(channelID)
 	a.updateChatHeader()
 	a.refreshChatList(true)
+	a.wakeRoomFeed()
 	go a.pollRoomFeedOnce()
 }
 
@@ -942,8 +943,22 @@ func (a *App) cacheWPRoomVideos() {
 		}
 	}
 	a.wpRoomMu.Lock()
-	a.wpRoomVideos = videos
+	changed := len(a.wpRoomVideos) != len(videos)
+	if !changed {
+		for i := range videos {
+			if a.wpRoomVideos[i].FileID != videos[i].FileID {
+				changed = true
+				break
+			}
+		}
+	}
+	if changed {
+		a.wpRoomVideos = videos
+	}
 	a.wpRoomMu.Unlock()
+	if changed {
+		a.wakeWatchPartyPoll()
+	}
 }
 
 // ---------- История и отправка ----------
@@ -976,7 +991,7 @@ func (a *App) handleChatMessage(msg ChatMessage) {
 	}
 	if msg.Kind == "file" && msg.FileID != "" {
 		a.updateFileCard(msg.FileID, func(s *fileCardRuntime) {})
-		go a.refreshFileSeeds(msg.FileID)
+		a.refreshFileSeeds(msg.FileID)
 	}
 	a.appendChatMessage(msg)
 	if msg.ChannelID != a.chatChannelID {
@@ -1078,6 +1093,7 @@ func (a *App) syncP2PConfig() {
 		host = "127.0.0.1"
 	}
 	a.p2p.SetServer(mediaHostOnly(host), srv.FileServerPort, srv.FileServerToken)
+	a.wakeRoomFeed()
 }
 
 func (a *App) getFileCard(id string) fileCardRuntime {
@@ -1107,11 +1123,30 @@ func (a *App) updateFileCard(id string, fn func(*fileCardRuntime)) {
 }
 
 // refreshFileSeeds запрашивает у FileServer актуальное число сидов файла.
+// Повторные вызовы для того же файла, пока предыдущий запрос ещё выполняется,
+// игнорируются — не плодим лишние HTTP-запросы и горутины.
 func (a *App) refreshFileSeeds(id string) {
-	if a.p2p == nil || strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if a.p2p == nil || id == "" || a.closing.Load() {
 		return
 	}
+	a.fileSeedMu.Lock()
+	if a.fileSeedInFlight == nil {
+		a.fileSeedInFlight = make(map[string]bool)
+	}
+	if a.fileSeedInFlight[id] {
+		a.fileSeedMu.Unlock()
+		return
+	}
+	a.fileSeedInFlight[id] = true
+	a.fileSeedMu.Unlock()
+
 	go func() {
+		defer func() {
+			a.fileSeedMu.Lock()
+			delete(a.fileSeedInFlight, id)
+			a.fileSeedMu.Unlock()
+		}()
 		meta, seeds, err := a.p2p.FetchMeta(id)
 		if err != nil {
 			return
@@ -1212,20 +1247,53 @@ func (a *App) refreshCurrentChatFileSeeds() {
 		}
 		seen[msg.FileID] = true
 		count++
-		go a.refreshFileSeeds(msg.FileID)
+		a.refreshFileSeeds(msg.FileID)
 	}
 }
 
 // roomFeedLoop опрашивает ленту файлов открытой комнаты на FileServer
 // и добавляет новые карточки в чат в хронологическом порядке.
+// В простое (нет подключения) тикер не крутится: цикл спит до пробуждения.
 func (a *App) roomFeedLoop() {
-	ticker := time.NewTicker(1800 * time.Millisecond)
-	defer ticker.Stop()
-	for range ticker.C {
+	const interval = 1800 * time.Millisecond
+	var ticker *time.Ticker
+	var tick <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	for {
 		if a.closing.Load() {
 			return
 		}
-		a.pollRoomFeedOnce()
+		if !a.roomFeedActive() {
+			if ticker != nil {
+				ticker.Stop()
+				ticker = nil
+				tick = nil
+			}
+			select {
+			case <-a.done:
+				return
+			case <-a.roomFeedWake:
+			}
+			continue
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(interval)
+			tick = ticker.C
+		}
+		select {
+		case <-a.done:
+			return
+		case <-a.roomFeedWake:
+		case <-tick:
+			if a.closing.Load() {
+				return
+			}
+			a.pollRoomFeedOnce()
+		}
 	}
 }
 
@@ -1336,7 +1404,7 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) {
 		existing[meta.ID] = len(hist) - 1
 		added = true
 		changed = true
-		go a.refreshFileSeeds(meta.ID)
+		a.refreshFileSeeds(meta.ID)
 	}
 
 	if changed {
@@ -1489,7 +1557,7 @@ func (a *App) startFileUpload(localPath string) {
 				s.Meta = &m
 			})
 			a.mergeFeedFiles(chID, []FileMeta{*meta})
-			go a.refreshFileSeeds(meta.ID)
+			a.refreshFileSeeds(meta.ID)
 			if chID == a.chatChannelID && a.win != nil && a.chatEntry != nil {
 				a.win.Canvas().Focus(a.chatEntry)
 			}
@@ -1592,7 +1660,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 					s.OpenWhenDone = false
 				})
 				a.refreshChatList(false)
-				go a.refreshFileSeeds(id)
+				a.refreshFileSeeds(id)
 				dialog.ShowError(fmt.Errorf("Не удалось скачать «%s»: %w", msg.FileName, err), a.win)
 			})
 			return
@@ -1620,7 +1688,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 			})
 			a.reportWatchPartyProgress(id, 100)
 			a.refreshChatList(false)
-			go a.refreshFileSeeds(id)
+			a.refreshFileSeeds(id)
 			if shouldOpen {
 				a.openDownloadedFile(msg)
 			}
@@ -1690,13 +1758,17 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 		dialog.ShowError(err, a.win)
 		return
 	}
-	cmd := exec.Command(mpvPath,
+	mpvArgs := []string{
 		"--force-window=yes",
 		"--keep-open=yes",
 		"--osc=yes",
-		"--title=Видео: "+filepath.Base(path),
-		path,
-	)
+		"--title=Видео: " + filepath.Base(path),
+	}
+	if geom := strings.TrimSpace(a.cfg.StreamWindowGeometry); isValidStreamGeometry(geom) {
+		mpvArgs = append(mpvArgs, "--geometry="+geom)
+	}
+	mpvArgs = append(mpvArgs, path)
+	cmd := exec.Command(mpvPath, mpvArgs...)
 	a.stopAllVideoPlayers("")
 	if err := cmd.Start(); err != nil {
 		dialog.ShowError(fmt.Errorf("Не удалось запустить mpv: %w", err), a.win)
@@ -1705,12 +1777,19 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 	a.wpMu.Lock()
 	a.soloMPVCmd = cmd
 	a.wpMu.Unlock()
+	geomDone := make(chan struct{})
+	go watchMPVWindowGeometry(cmd.Process.Pid, geomDone, a.queueStreamWindowGeometry)
 	go func(proc *exec.Cmd) {
 		_ = proc.Wait()
+		close(geomDone)
 		a.wpMu.Lock()
-		if a.soloMPVCmd == proc {
+		wasActive := a.soloMPVCmd == proc
+		if wasActive {
 			a.soloMPVCmd = nil
 		}
 		a.wpMu.Unlock()
+		if wasActive {
+			a.flushStreamWindowGeometry()
+		}
 	}(cmd)
 }

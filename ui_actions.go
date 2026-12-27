@@ -20,6 +20,19 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+// registerHTTPClient переиспользует одно TLS-соединение с FileServer
+// вместо создания нового http.Transport на каждую регистрацию.
+var registerHTTPClient = &http.Client{
+	Timeout: 12 * time.Second,
+	Transport: &http.Transport{
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     60 * time.Second,
+	},
+}
+
 // ---------- Подключение ----------
 
 func (a *App) onConnectClick() {
@@ -155,6 +168,7 @@ func (a *App) startConnect() {
 				}
 				ok := a.applyRegisterResponse(srvID, resp)
 				if ok {
+					a.wakeRoomFeed()
 					go a.pollRoomFeedOnce()
 				}
 				applied <- ok
@@ -267,6 +281,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 
 	a.connecting = false
 	a.disconnecting = false
+	a.connectedAtomic.Store(connected)
 	a.statusNote = ""
 	a.statusNoteErr = false
 	a.pendingJoinNote = ""
@@ -278,6 +293,9 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		a.cancelAutoReconnect()
 		a.connectBackground = false
 		a.connected = true
+		// Будим фоновые циклы и сразу запрашиваем ленту файлов комнаты.
+		a.wakeRoomFeed()
+		go a.pollRoomFeedOnce()
 		// После подключения/авто-переподключения оставляем активным не более
 		// одного Watch Party, чтобы в интерфейсе светилась одна кнопка 🍿.
 		a.leaveOtherWatchParties(a.primaryWatchPartyFileID())
@@ -293,6 +311,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		}()
 	} else {
 		a.connected = false
+		a.wakeRoomFeed()
 		authFailure := !a.closing.Load() && isMumbleAuthFailure(reason)
 		if authFailure {
 			// Неверный пароль/запрет доступа: не повторяем подключение, чтобы
@@ -333,6 +352,7 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 	a.updateStreamUI()
 	a.updateRoomButtons()
 	a.updateChatInputState()
+	a.syncAudioDevices()
 
 	if !connected && reconnect && !a.closing.Load() {
 		a.cancelAutoReconnect()
@@ -452,18 +472,12 @@ func (a *App) registerWithFileServer(srv ServerEntry, nick string) (clientRegist
 	if err != nil {
 		return resp, err
 	}
-	client := &http.Client{
-		Timeout: 12 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
 	req, err := http.NewRequest(http.MethodPost, base+"/api/register", bytes.NewReader(body))
 	if err != nil {
 		return resp, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	httpResp, err := client.Do(req)
+	httpResp, err := registerHTTPClient.Do(req)
 	if err != nil {
 		return resp, fmt.Errorf("сервер регистрации недоступен: %w", err)
 	}
@@ -558,6 +572,7 @@ func (a *App) autoRegisterWithFileServer(force bool) {
 				return
 			}
 			if a.applyRegisterResponse(srvID, resp) {
+				a.wakeRoomFeed()
 				go a.pollRoomFeedOnce()
 			}
 		})
@@ -572,8 +587,28 @@ func (a *App) toggleStream() {
 	a.startScreenStream()
 }
 
+// streamNick возвращает ник, под которым текущая сессия Mumble реально
+// присутствует на сервере. Пока клиент подключён, это фактический ник из
+// ростера Mumble, а не cfg.Nickname (который после правки применяется только
+// при следующем подключении). Вне подключения используется сохранённый ник.
+func (a *App) streamNick() string {
+	if a.connected && a.mumble != nil {
+		if nick, _, _, _ := a.mumble.SelfInfo(); strings.TrimSpace(nick) != "" {
+			return strings.TrimSpace(nick)
+		}
+		if a.roster != nil {
+			if u, ok := a.roster.Users[a.roster.SelfSession]; ok {
+				if nick := strings.TrimSpace(u.Name); nick != "" {
+					return nick
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(a.cfg.Nickname)
+}
+
 func (a *App) startScreenStream() {
-	nick := strings.TrimSpace(a.cfg.Nickname)
+	nick := a.streamNick()
 	if nick == "" {
 		dialog.ShowInformation("Стрим экрана", "Укажите ник — он используется в адресе трансляции.", a.win)
 		return
