@@ -822,24 +822,42 @@ func (p *P2PManager) FetchMeta(id string) (FileMeta, []string, error) {
 	return mr.FileMeta, mr.Seeds, nil
 }
 
+const (
+	uploadProgressInterval = 150 * time.Millisecond
+	uploadProgressPctStep  = int64(1)
+)
+
 // progressReader вызывает onProgress по мере чтения файла при отправке.
+// Счётчик отправленных байт атомарный; колбэк вызывается не чаще раза в
+// 150 мс и только когда процент прогресса вырос хотя бы на 1.
 type progressReader struct {
 	r          io.Reader
 	total      int64
-	sent       int64
-	last       time.Time
+	sentBytes  atomic.Int64
+	lastCall   time.Time
+	lastPct    int64
 	onProgress func(sent, total int64)
 }
 
 func (pr *progressReader) Read(p []byte) (int, error) {
 	n, err := pr.r.Read(p)
 	if n > 0 {
-		pr.sent += int64(n)
+		sent := pr.sentBytes.Add(int64(n))
 		if pr.onProgress != nil {
-			now := time.Now()
-			if now.Sub(pr.last) >= 100*time.Millisecond || err == io.EOF || pr.sent == pr.total {
-				pr.last = now
-				pr.onProgress(pr.sent, pr.total)
+			pct := int64(0)
+			if pr.total > 0 {
+				pct = sent * 100 / pr.total
+				if pct > 100 {
+					pct = 100
+				}
+			}
+			if pct-pr.lastPct >= uploadProgressPctStep {
+				now := time.Now()
+				if pr.lastCall.IsZero() || now.Sub(pr.lastCall) >= uploadProgressInterval {
+					pr.lastCall = now
+					pr.lastPct = pct
+					pr.onProgress(sent, pr.total)
+				}
 			}
 		}
 	}
@@ -849,6 +867,9 @@ func (pr *progressReader) Read(p []byte) (int, error) {
 // UploadFile потоково отправляет файл на FileServer, сообщая прогресс 0–100%,
 // а затем сохраняет копию в ./downloads/<id>_<Name> и начинает раздавать его.
 func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID uint32, sender string, onProgress func(sent, total int64)) (*FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	base, token := p.apiBase()
 	if base == "" {
 		return nil, errors.New("не настроен адрес файлового сервера")
@@ -883,6 +904,9 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("не удалось отправить файл: %w", err)
 	}
 	defer resp.Body.Close()
@@ -910,9 +934,6 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID
 	if err := p.cacheLocalCopy(&meta, localPath); err != nil {
 		log.Printf("не удалось сохранить локальную копию %s: %v", meta.ID, err)
 		copied = false
-	}
-	if onProgress != nil {
-		onProgress(total, total)
 	}
 	p.registerMeta(meta, copied)
 	p.triggerAnnounce()

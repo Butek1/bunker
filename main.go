@@ -85,6 +85,12 @@ type App struct {
 	chatWidth           float32
 	chatLastWidth       float32
 
+	// Активные исходящие загрузки в ленте чата.
+	pendingMu        sync.Mutex
+	pendingUploads   map[string]*pendingUpload
+	pendingRows      map[string]*chatMessageRow // только UI-поток
+	pendingUploadSeq atomic.Uint64
+
 	// Зона файлов и Watch Party: P2P-менеджер, состояния карточек и плеер mpv.
 	p2p              *P2PManager
 	fileMu           sync.Mutex
@@ -262,6 +268,8 @@ func main() {
 		closedBranches: make(map[string]bool),
 		roster:         emptyRoster(),
 		chatHistory:    make(map[uint32][]ChatMessage),
+		pendingUploads: make(map[string]*pendingUpload),
+		pendingRows:    make(map[string]*chatMessageRow),
 		fileCards:      make(map[string]*fileCardRuntime),
 		wpSessions:     make(map[string]*watchPartyState),
 		done:           make(chan struct{}),
@@ -899,6 +907,7 @@ func (a *App) shutdown() {
 	a.saveWindowState()
 	a.applyStreamWindowGeometry(a.cfg.StreamWindowGeometry, true)
 	a.cancelAutoReconnect()
+	a.cancelPendingUploads()
 
 	a.stopAllVideoPlayers("")
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
 	"math"
@@ -41,6 +42,7 @@ const (
 	chatFileCardH    float32 = 160
 	chatVideoCardH   float32 = 280
 	chatImageCardH   float32 = 240
+	chatUploadCardH  float32 = 112
 	chatTimeTextSize float32 = 12
 	chatNickTextSize float32 = 14
 	chatNickGap      float32 = 8
@@ -59,6 +61,31 @@ type fileCardRuntime struct {
 	ThumbRes     fyne.Resource
 	ThumbTried   bool
 	OpenWhenDone bool
+}
+
+// pendingUploadState — стадия исходящей отправки файла в ленте чата.
+type pendingUploadState int
+
+const (
+	pendingUploadSending pendingUploadState = iota
+	pendingUploadProcessing
+	pendingUploadFailed
+)
+
+// pendingUpload — активная исходящая загрузка, временно показанная в ленте чата.
+type pendingUpload struct {
+	ID        string
+	ChannelID uint32
+	Sender    string
+	Name      string
+	Size      int64
+	FileID    string
+	Time      time.Time
+	Seq       uint64
+	Progress  float64 // 0..1
+	State     pendingUploadState
+	ErrMsg    string
+	cancel    context.CancelFunc
 }
 
 // ---------- Строка сообщения чата ----------
@@ -307,6 +334,16 @@ type chatMessageRow struct {
 	wpActionBtn   *delayedTooltipIconBtn
 	fileDlBtn     *delayedTooltipIconBtn
 	bottomBtns    *fyne.Container
+
+	// Карточка исходящей загрузки.
+	uploadCard        *fyne.Container
+	uploadName        *widget.Label
+	uploadStatus      *widget.Label
+	uploadBar         *widget.ProgressBar
+	uploadCancelBtn   *widget.Button
+	uploadID          string
+	uploadBtnText     string
+	uploadBtnDisabled bool
 }
 
 func newChatMessageRow(app *App) *chatMessageRow {
@@ -321,6 +358,9 @@ func newChatMessageRow(app *App) *chatMessageRow {
 
 	r.text = widget.NewLabel("")
 	r.text.Wrapping = fyne.TextWrapWord
+	// Позволяет выделять текст сообщения мышью и копировать его (Ctrl+C
+	// или «Copy» в контекстном меню правого клика).
+	r.text.Selectable = true
 
 	r.fileBgLayer = container.NewStack()
 	r.fileShade = canvas.NewRectangle(color.NRGBA{R: 0x14, G: 0x15, B: 0x18, A: 0x9E})
@@ -400,6 +440,31 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	r.fileCard = container.NewStack(baseBg, r.fileBgLayer, r.fileShade, fg, r.centerBox)
 	r.fileCard.Hide()
 
+	// Компактная карточка исходящей загрузки.
+	r.uploadName = widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	r.uploadName.Truncation = fyne.TextTruncateEllipsis
+	r.uploadStatus = widget.NewLabel("")
+	r.uploadStatus.SizeName = theme.SizeNameCaptionText
+	r.uploadStatus.Truncation = fyne.TextTruncateEllipsis
+	r.uploadBar = widget.NewProgressBar()
+	r.uploadBar.Min = 0
+	r.uploadBar.Max = 1
+	r.uploadCancelBtn = widget.NewButton("Отмена", func() {
+		if r.app != nil && r.uploadID != "" {
+			r.app.onPendingUploadAction(r.uploadID)
+		}
+	})
+	r.uploadCancelBtn.Importance = widget.LowImportance
+	r.uploadBtnText = "Отмена"
+	uploadHeader := container.NewBorder(nil, nil, nil, r.uploadCancelBtn, r.uploadName)
+	uploadBg := canvas.NewRectangle(color.NRGBA{R: 0x23, G: 0x24, B: 0x28, A: 0xFF})
+	uploadBg.CornerRadius = 8
+	uploadBg.StrokeColor = discordCardBorder
+	uploadBg.StrokeWidth = 1
+	r.uploadCard = container.NewStack(uploadBg,
+		container.NewPadded(container.NewVBox(uploadHeader, r.uploadStatus, r.uploadBar)))
+	r.uploadCard.Hide()
+
 	r.ExtendBaseWidget(r)
 	return r
 }
@@ -413,6 +478,7 @@ func (r *chatMessageRow) Tapped(*fyne.PointEvent) {
 }
 
 func (r *chatMessageRow) SetMessage(msg ChatMessage) {
+	r.unbindUpload()
 	r.msg = msg
 	r.timeText.Text = msg.Time.Format("15:04")
 	r.nickText.Text = truncateRunes(msg.Sender, 32)
@@ -421,6 +487,7 @@ func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	} else {
 		r.nickText.Color = discordText
 	}
+	r.uploadCard.Hide()
 	if msg.Kind == "file" {
 		r.text.Hide()
 		r.fileCard.Show()
@@ -433,6 +500,134 @@ func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.timeText.Refresh()
 	r.nickText.Refresh()
 	r.Refresh()
+}
+
+// unbindUpload снимает привязку строки к активной загрузке (только UI-поток).
+func (r *chatMessageRow) unbindUpload() {
+	if r.uploadID == "" {
+		return
+	}
+	if r.app != nil && r.app.pendingRows != nil {
+		if r.app.pendingRows[r.uploadID] == r {
+			delete(r.app.pendingRows, r.uploadID)
+		}
+	}
+	r.uploadID = ""
+}
+
+// SetUpload показывает в строке карточку активной исходящей загрузки.
+func (r *chatMessageRow) SetUpload(u pendingUpload) {
+	if r.uploadID != u.ID {
+		r.unbindUpload()
+		r.uploadID = u.ID
+		if r.app != nil {
+			if r.app.pendingRows == nil {
+				r.app.pendingRows = make(map[string]*chatMessageRow)
+			}
+			r.app.pendingRows[u.ID] = r
+		}
+	}
+	r.msg = ChatMessage{
+		ID:        u.ID,
+		ChannelID: u.ChannelID,
+		Sender:    u.Sender,
+		Kind:      "upload",
+		Time:      u.Time,
+		IsSelf:    true,
+	}
+	r.timeText.Text = u.Time.Format("15:04")
+	r.nickText.Text = truncateRunes(u.Sender, 32)
+	r.nickText.Color = discordBlurple
+	r.text.Hide()
+	r.fileCard.Hide()
+	r.uploadCard.Show()
+	r.applyUploadState(u)
+	r.timeText.Refresh()
+	r.nickText.Refresh()
+	r.Refresh()
+}
+
+// updateUploadProgress точечно обновляет прогресс и статус конкретной карточки.
+func (r *chatMessageRow) updateUploadProgress(u pendingUpload) {
+	if r.uploadID != u.ID {
+		return
+	}
+	r.applyUploadState(u)
+}
+
+func uploadCardStatusText(u pendingUpload) string {
+	switch u.State {
+	case pendingUploadFailed:
+		if msg := strings.TrimSpace(u.ErrMsg); msg != "" {
+			return "Ошибка отправки: " + msg
+		}
+		return "Ошибка отправки"
+	case pendingUploadProcessing:
+		return "Обработка на сервере…"
+	default:
+		pct := int(u.Progress * 100)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct >= 100 {
+			return "Обработка на сервере…"
+		}
+		return fmt.Sprintf("Отправка на сервер… %d%%", pct)
+	}
+}
+
+func (r *chatMessageRow) applyUploadState(u pendingUpload) {
+	if r.uploadID != u.ID {
+		return
+	}
+	title := u.Name
+	if title == "" {
+		title = "file"
+	}
+	title += " • " + formatFileSize(u.Size)
+	if r.uploadName.Text != title {
+		r.uploadName.SetText(title)
+	}
+	status := uploadCardStatusText(u)
+	if r.uploadStatus.Text != status {
+		r.uploadStatus.SetText(status)
+	}
+	progress := u.Progress
+	if progress < 0 {
+		progress = 0
+	}
+	if progress > 1 {
+		progress = 1
+	}
+	if r.uploadBar.Value != progress {
+		r.uploadBar.SetValue(progress)
+	}
+
+	btnText := "Отмена"
+	btnDisabled := false
+	switch u.State {
+	case pendingUploadFailed:
+		btnText = "Закрыть"
+	case pendingUploadProcessing:
+		btnDisabled = true
+	}
+	textChanged := false
+	if r.uploadBtnText != btnText {
+		r.uploadBtnText = btnText
+		r.uploadCancelBtn.SetText(btnText)
+		textChanged = true
+	}
+	if r.uploadBtnDisabled != btnDisabled {
+		r.uploadBtnDisabled = btnDisabled
+		if btnDisabled {
+			r.uploadCancelBtn.Disable()
+		} else {
+			r.uploadCancelBtn.Enable()
+		}
+	}
+	if textChanged {
+		r.uploadCard.Refresh()
+	}
 }
 
 func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
@@ -587,7 +782,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 func (r *chatMessageRow) CreateRenderer() fyne.WidgetRenderer {
 	return &chatMessageRowRenderer{
 		row:     r,
-		objects: []fyne.CanvasObject{r.timeText, r.nickText, r.text, r.fileCard},
+		objects: []fyne.CanvasObject{r.timeText, r.nickText, r.text, r.fileCard, r.uploadCard},
 	}
 }
 
@@ -625,6 +820,11 @@ func (r *chatMessageRowRenderer) Layout(size fyne.Size) {
 		r.row.fileCard.Move(fyne.NewPos(chatRowPadX, msgY))
 		return
 	}
+	if r.row.msg.Kind == "upload" {
+		r.row.uploadCard.Resize(fyne.NewSize(msgW, msgH))
+		r.row.uploadCard.Move(fyne.NewPos(chatRowPadX, msgY))
+		return
+	}
 	r.row.text.Resize(fyne.NewSize(msgW, msgH))
 	r.row.text.Move(fyne.NewPos(chatRowPadX, msgY))
 }
@@ -640,6 +840,7 @@ func (r *chatMessageRowRenderer) Refresh() {
 	r.row.nickText.Refresh()
 	r.row.text.Refresh()
 	r.row.fileCard.Refresh()
+	r.row.uploadCard.Refresh()
 }
 
 func (r *chatMessageRowRenderer) Objects() []fyne.CanvasObject {
@@ -745,10 +946,11 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 	// Виртуализированная лента сообщений текущего канала.
 	a.chatList = widget.NewList(
 		func() int {
-			if a.chatHistory == nil {
-				return 0
+			total := a.pendingUploadCount(a.chatChannelID)
+			if a.chatHistory != nil {
+				total += len(a.chatHistory[a.chatChannelID])
 			}
-			return len(a.chatHistory[a.chatChannelID])
+			return total
 		},
 		func() fyne.CanvasObject {
 			return newChatMessageRow(a)
@@ -759,10 +961,13 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 				return
 			}
 			hist := a.chatHistory[a.chatChannelID]
-			if id < 0 || id >= len(hist) {
+			if id >= 0 && id < len(hist) {
+				row.SetMessage(hist[id])
 				return
 			}
-			row.SetMessage(hist[id])
+			if u, ok := a.pendingUploadAt(a.chatChannelID, id-len(hist)); ok {
+				row.SetUpload(u)
+			}
 		},
 	)
 	a.chatLastWidth = 0
@@ -873,11 +1078,14 @@ func (a *App) chatRowHeight(msg ChatMessage, width float32) float32 {
 		firstH = 18
 	}
 
-	if msg.Kind == "file" {
+	if msg.Kind == "file" || msg.Kind == "upload" {
 		cardH := chatFileCardH
-		if msg.FileKind == "video" {
+		switch {
+		case msg.Kind == "upload":
+			cardH = chatUploadCardH
+		case msg.FileKind == "video":
 			cardH = chatVideoCardH
-		} else if msg.FileKind == "image" {
+		case msg.FileKind == "image":
 			cardH = chatImageCardH
 		}
 		h := chatRowPadTop + firstH + chatRowLineGap + cardH + chatRowPadBottom
@@ -903,7 +1111,8 @@ func (a *App) recalcChatHeights() {
 		return
 	}
 	hist := a.chatHistory[a.chatChannelID]
-	if len(hist) == 0 {
+	pending := a.pendingUploadsForChannel(a.chatChannelID)
+	if len(hist) == 0 && len(pending) == 0 {
 		return
 	}
 	width := a.chatWidth
@@ -916,6 +1125,15 @@ func (a *App) recalcChatHeights() {
 	}
 	for i := range hist {
 		a.chatList.SetItemHeight(i, a.chatRowHeight(hist[i], width))
+	}
+	offset := len(hist)
+	for i := range pending {
+		msg := ChatMessage{
+			Sender: pending[i].Sender,
+			Kind:   "upload",
+			Time:   pending[i].Time,
+		}
+		a.chatList.SetItemHeight(offset+i, a.chatRowHeight(msg, width))
 	}
 }
 
@@ -1094,6 +1312,202 @@ func (a *App) syncP2PConfig() {
 	}
 	a.p2p.SetServer(mediaHostOnly(host), srv.FileServerPort, srv.FileServerToken)
 	a.wakeRoomFeed()
+}
+
+// ---------- Карточки исходящих загрузок ----------
+
+func (a *App) pendingUploadCount(channelID uint32) int {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	if len(a.pendingUploads) == 0 {
+		return 0
+	}
+	count := 0
+	for _, p := range a.pendingUploads {
+		if p != nil && p.ChannelID == channelID {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) pendingUploadsForChannel(channelID uint32) []pendingUpload {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	if len(a.pendingUploads) == 0 {
+		return nil
+	}
+	list := make([]pendingUpload, 0, len(a.pendingUploads))
+	for _, p := range a.pendingUploads {
+		if p != nil && p.ChannelID == channelID {
+			list = append(list, *p)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Seq < list[j].Seq })
+	return list
+}
+
+func (a *App) pendingUploadAt(channelID uint32, idx int) (pendingUpload, bool) {
+	if idx < 0 {
+		return pendingUpload{}, false
+	}
+	list := a.pendingUploadsForChannel(channelID)
+	if idx >= len(list) {
+		return pendingUpload{}, false
+	}
+	return list[idx], true
+}
+
+func (a *App) addPendingUpload(p *pendingUpload) {
+	if p == nil {
+		return
+	}
+	a.pendingMu.Lock()
+	if a.pendingUploads == nil {
+		a.pendingUploads = make(map[string]*pendingUpload)
+	}
+	if p.Seq == 0 {
+		p.Seq = a.pendingUploadSeq.Add(1)
+	}
+	a.pendingUploads[p.ID] = p
+	a.pendingMu.Unlock()
+}
+
+func (a *App) updatePendingUploadProgress(id string, progress float64) {
+	if progress < 0 {
+		progress = 0
+	}
+	if progress > 1 {
+		progress = 1
+	}
+	a.pendingMu.Lock()
+	p := a.pendingUploads[id]
+	if p == nil {
+		a.pendingMu.Unlock()
+		return
+	}
+	p.Progress = progress
+	snapshot := *p
+	a.pendingMu.Unlock()
+	if row := a.pendingRows[id]; row != nil {
+		row.updateUploadProgress(snapshot)
+	}
+}
+
+func (a *App) markPendingUploadProcessing(id string) {
+	a.pendingMu.Lock()
+	p := a.pendingUploads[id]
+	if p == nil {
+		a.pendingMu.Unlock()
+		return
+	}
+	p.State = pendingUploadProcessing
+	p.Progress = 1
+	snapshot := *p
+	a.pendingMu.Unlock()
+	if row := a.pendingRows[id]; row != nil {
+		row.updateUploadProgress(snapshot)
+	}
+}
+
+func (a *App) setPendingUploadFileID(id, fileID string) {
+	a.pendingMu.Lock()
+	if p := a.pendingUploads[id]; p != nil {
+		p.FileID = fileID
+	}
+	a.pendingMu.Unlock()
+}
+
+func (a *App) setPendingUploadError(id, errMsg string) {
+	a.pendingMu.Lock()
+	p := a.pendingUploads[id]
+	if p == nil {
+		a.pendingMu.Unlock()
+		return
+	}
+	p.State = pendingUploadFailed
+	p.ErrMsg = errMsg
+	snapshot := *p
+	a.pendingMu.Unlock()
+	if row := a.pendingRows[id]; row != nil {
+		row.updateUploadProgress(snapshot)
+	}
+}
+
+func (a *App) cleanupPendingRow(id string) {
+	if a.pendingRows == nil {
+		return
+	}
+	if row := a.pendingRows[id]; row != nil {
+		row.unbindUpload()
+	}
+	delete(a.pendingRows, id)
+}
+
+func (a *App) removePendingUpload(id string) bool {
+	a.pendingMu.Lock()
+	_, ok := a.pendingUploads[id]
+	if ok {
+		delete(a.pendingUploads, id)
+	}
+	a.pendingMu.Unlock()
+	if ok {
+		a.cleanupPendingRow(id)
+	}
+	return ok
+}
+
+// onPendingUploadAction обрабатывает кнопку «Отмена» / «Закрыть» на карточке.
+func (a *App) onPendingUploadAction(id string) {
+	if id == "" {
+		return
+	}
+	a.pendingMu.Lock()
+	p := a.pendingUploads[id]
+	if p == nil {
+		a.pendingMu.Unlock()
+		return
+	}
+	state := p.State
+	cancel := p.cancel
+	if state == pendingUploadProcessing {
+		a.pendingMu.Unlock()
+		return
+	}
+	delete(a.pendingUploads, id)
+	a.pendingMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	a.cleanupPendingRow(id)
+	a.refreshChatList(false)
+}
+
+func (a *App) cancelPendingUploads() {
+	a.pendingMu.Lock()
+	uploads := a.pendingUploads
+	a.pendingUploads = nil
+	a.pendingMu.Unlock()
+	for _, p := range uploads {
+		if p != nil && p.cancel != nil {
+			p.cancel()
+		}
+	}
+}
+
+func (a *App) hasPendingUploadFileID(channelID uint32, fileID string) bool {
+	if fileID == "" {
+		return false
+	}
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	for _, p := range a.pendingUploads {
+		if p != nil && p.ChannelID == channelID && p.FileID == fileID {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) getFileCard(id string) fileCardRuntime {
@@ -1316,7 +1730,8 @@ func (a *App) pollRoomFeedOnce() {
 
 // mergeFeedFiles объединяет файлы комнаты с историей чата: обновляет карточки
 // по FileID и вставляет новые так, чтобы текст и файлы шли по времени.
-func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) {
+// Возвращает true, если лента текущего канала была обновлена.
+func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) bool {
 	if a.chatHistory == nil {
 		a.chatHistory = make(map[uint32][]ChatMessage)
 	}
@@ -1334,6 +1749,11 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) {
 	for i := range files {
 		meta := files[i]
 		if meta.ID == "" {
+			continue
+		}
+		// Пока идёт подготовка превью, временная карточка ещё видна в ленте —
+		// не дублируем её стандартной карточкой раньше времени.
+		if a.hasPendingUploadFileID(channelID, meta.ID) {
 			continue
 		}
 		if meta.ChannelID == 0 && channelID != 0 {
@@ -1421,10 +1841,14 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) {
 	if channelID == a.chatChannelID {
 		if added {
 			a.refreshChatList(true)
-		} else if changed {
+			return true
+		}
+		if changed {
 			a.refreshChatList(false)
+			return true
 		}
 	}
+	return false
 }
 
 // chooseAndUploadFile открывает системный диалог выбора файла для отправки.
@@ -1468,6 +1892,7 @@ func localPathFromURI(uri fyne.URI) string {
 }
 
 // startFileUpload запускает фоновую отправку выбранного файла на FileServer.
+// Сразу добавляет в ленту канала карточку отправки с прогрессом и отменой.
 func (a *App) startFileUpload(localPath string) {
 	if a.p2p == nil {
 		return
@@ -1482,38 +1907,91 @@ func (a *App) startFileUpload(localPath string) {
 		return
 	}
 	name := filepath.Base(localPath)
-	a.setStatusNote(fmt.Sprintf("Загрузка «%s»: 0%%", name), false)
 	chID := a.chatChannelID
 	sender := a.chatSelfNick()
+	ctx, cancel := context.WithCancel(context.Background())
+	uploadID := nextChatMessageID()
+	a.addPendingUpload(&pendingUpload{
+		ID:        uploadID,
+		ChannelID: chID,
+		Sender:    sender,
+		Name:      name,
+		Size:      info.Size(),
+		Time:      time.Now(),
+		State:     pendingUploadSending,
+		cancel:    cancel,
+	})
+	a.refreshChatList(true)
 
 	go func() {
-		meta, uploadErr := a.p2p.UploadFile(context.Background(), localPath, chID, sender, func(sent, total int64) {
-			pct := 0.0
+		defer cancel()
+		meta, uploadErr := a.p2p.UploadFile(ctx, localPath, chID, sender, func(sent, total int64) {
+			progress := 0.0
 			if total > 0 {
-				pct = float64(sent) / float64(total) * 100
+				progress = float64(sent) / float64(total)
 			}
-			if pct > 100 {
-				pct = 100
+			if progress < 0 {
+				progress = 0
+			}
+			if progress > 1 {
+				progress = 1
 			}
 			fyne.Do(func() {
 				if a.closing.Load() {
 					return
 				}
-				a.setStatusNote(fmt.Sprintf("Загрузка «%s»: %.0f%%", name, pct), false)
+				a.updatePendingUploadProgress(uploadID, progress)
 			})
 		})
 		if uploadErr != nil {
 			if a.closing.Load() {
 				return
 			}
+			if errors.Is(uploadErr, context.Canceled) || errors.Is(uploadErr, context.DeadlineExceeded) {
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					if a.removePendingUpload(uploadID) {
+						a.refreshChatList(false)
+					}
+				})
+				return
+			}
 			fyne.Do(func() {
 				if a.closing.Load() {
 					return
 				}
-				a.setStatusNote("", false)
-				dialog.ShowError(fmt.Errorf("Не удалось загрузить «%s»: %w", name, uploadErr), a.win)
+				a.setPendingUploadError(uploadID, uploadErr.Error())
 			})
 			return
+		}
+		if a.closing.Load() {
+			return
+		}
+		if meta == nil {
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.setPendingUploadError(uploadID, "сервер не вернул метаданные файла")
+			})
+			return
+		}
+		kind := fileKindForName(meta.Name)
+		if kind == "video" || kind == "image" {
+			a.setPendingUploadFileID(uploadID, meta.ID)
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.markPendingUploadProcessing(uploadID)
+			})
+			if kind == "video" {
+				a.p2p.GenerateAndUploadThumb(ctx, meta.ID, localPath)
+			} else {
+				a.p2p.GenerateAndUploadImageThumb(ctx, meta.ID, localPath)
+			}
 		}
 		if a.closing.Load() {
 			return
@@ -1522,47 +2000,47 @@ func (a *App) startFileUpload(localPath string) {
 			if a.closing.Load() {
 				return
 			}
-			a.setStatusNote("", false)
-			if meta == nil {
-				return
-			}
-			if meta.ChannelID == 0 {
-				meta.ChannelID = chID
-			}
-			if strings.TrimSpace(meta.Sender) == "" {
-				meta.Sender = sender
-			}
-			if meta.CreatedAt.IsZero() {
-				meta.CreatedAt = time.Now().UTC()
-			}
-			kind := fileKindForName(meta.Name)
-			if kind == "video" {
-				go func(fid, lp string) {
-					a.p2p.GenerateAndUploadThumb(context.Background(), fid, lp)
-					a.refreshFileSeeds(fid)
-				}(meta.ID, localPath)
-			} else if kind == "image" {
-				go func(fid, lp string) {
-					a.p2p.GenerateAndUploadImageThumb(context.Background(), fid, lp)
-					a.refreshFileSeeds(fid)
-				}(meta.ID, localPath)
-			}
-			a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
-				s.Done = true
-				s.Progress = 1
-				s.Downloading = false
-				s.SpeedMBps = 0
-				s.ErrMsg = ""
-				m := *meta
-				s.Meta = &m
-			})
-			a.mergeFeedFiles(chID, []FileMeta{*meta})
-			a.refreshFileSeeds(meta.ID)
-			if chID == a.chatChannelID && a.win != nil && a.chatEntry != nil {
-				a.win.Canvas().Focus(a.chatEntry)
-			}
+			a.finishPendingUpload(uploadID, meta, chID, sender)
 		})
 	}()
+}
+
+// finishPendingUpload убирает временную карточку отправки и добавляет в ленту
+// стандартную карточку файла/видео (после отправки превью для видео и картинок).
+func (a *App) finishPendingUpload(uploadID string, meta *FileMeta, chID uint32, sender string) {
+	removed := a.removePendingUpload(uploadID)
+	if meta == nil {
+		if removed && chID == a.chatChannelID {
+			a.refreshChatList(false)
+		}
+		return
+	}
+	if meta.ChannelID == 0 {
+		meta.ChannelID = chID
+	}
+	if strings.TrimSpace(meta.Sender) == "" {
+		meta.Sender = sender
+	}
+	if meta.CreatedAt.IsZero() {
+		meta.CreatedAt = time.Now().UTC()
+	}
+	a.updateFileCard(meta.ID, func(s *fileCardRuntime) {
+		s.Done = true
+		s.Progress = 1
+		s.Downloading = false
+		s.SpeedMBps = 0
+		s.ErrMsg = ""
+		m := *meta
+		s.Meta = &m
+	})
+	refreshed := a.mergeFeedFiles(chID, []FileMeta{*meta})
+	a.refreshFileSeeds(meta.ID)
+	if removed && chID == a.chatChannelID && !refreshed {
+		a.refreshChatList(true)
+	}
+	if chID == a.chatChannelID && a.win != nil && a.chatEntry != nil {
+		a.win.Canvas().Focus(a.chatEntry)
+	}
 }
 
 // onFileCardDownload — клик по кнопке «⬇ Скачать» / «📂 Открыть папку».
