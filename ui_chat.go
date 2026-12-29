@@ -946,9 +946,9 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 	// Виртуализированная лента сообщений текущего канала.
 	a.chatList = widget.NewList(
 		func() int {
-			total := a.pendingUploadCount(a.chatChannelID)
+			total := a.pendingUploadCount(a.viewedChannelID)
 			if a.chatHistory != nil {
-				total += len(a.chatHistory[a.chatChannelID])
+				total += len(a.chatHistory[a.viewedChannelID])
 			}
 			return total
 		},
@@ -960,12 +960,12 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 			if !ok {
 				return
 			}
-			hist := a.chatHistory[a.chatChannelID]
+			hist := a.chatHistory[a.viewedChannelID]
 			if id >= 0 && id < len(hist) {
 				row.SetMessage(hist[id])
 				return
 			}
-			if u, ok := a.pendingUploadAt(a.chatChannelID, id-len(hist)); ok {
+			if u, ok := a.pendingUploadAt(a.viewedChannelID, id-len(hist)); ok {
 				row.SetUpload(u)
 			}
 		},
@@ -1009,12 +1009,15 @@ func (a *App) updateChatHeader() {
 		return
 	}
 	title := "# В сети (общий чат)"
-	if a.chatChannelID != 0 {
-		if ch, ok := a.findChannel(a.chatChannelID); ok && ch.Name != "" {
+	if a.viewedChannelID != 0 {
+		if ch, ok := a.findChannel(a.viewedChannelID); ok && ch.Name != "" {
 			title = "# " + ch.Name
 		} else {
-			title = fmt.Sprintf("# Комната %d", a.chatChannelID)
+			title = fmt.Sprintf("# Комната %d", a.viewedChannelID)
 		}
+	}
+	if a.channelLocked[a.viewedChannelID] {
+		title += " 🔒"
 	}
 	if a.chatTitle.Text != title {
 		a.chatTitle.SetText(title)
@@ -1022,18 +1025,285 @@ func (a *App) updateChatHeader() {
 }
 
 // setChatChannel переключает чат на другую комнату (0 — корневое лобби):
-// обновляет заголовок, пересчитывает высоты строк и прокручивает ленту вниз.
+// обновляет заголовок, пересчитывает высоты строк, загружает историю
+// сообщений с FileServer и прокручивает ленту вниз.
 func (a *App) setChatChannel(channelID uint32) {
-	if a.chatChannelID == channelID {
+	if a.viewedChannelID == channelID {
 		a.updateChatHeader()
+		if a.channelLocked[channelID] {
+			a.showChannelPasswordDialog(channelID)
+		}
 		return
 	}
-	a.chatChannelID = channelID
-	a.chatChannelIDAtomic.Store(channelID)
+	a.viewedChannelID = channelID
+	a.viewedChannelIDAtomic.Store(channelID)
+	if a.channelLocked[channelID] {
+		delete(a.chatHistory, channelID)
+	}
 	a.updateChatHeader()
 	a.refreshChatList(true)
+	a.updateChatInputState()
 	a.wakeRoomFeed()
 	go a.pollRoomFeedOnce()
+	if a.channelLocked[channelID] {
+		a.showChannelPasswordDialog(channelID)
+	} else {
+		go a.loadChannelHistory(channelID)
+	}
+}
+
+// handleChannelLocked помечает канал как защищённый паролем, скрывает его
+// историю и запрашивает пароль, если канал сейчас открыт для просмотра.
+// Вызывается в UI-потоке.
+func (a *App) handleChannelLocked(channelID uint32) {
+	if a.closing.Load() {
+		return
+	}
+	if a.channelLocked == nil {
+		a.channelLocked = make(map[uint32]bool)
+	}
+	a.channelLocked[channelID] = true
+	delete(a.chatHistory, channelID)
+	if channelID != a.viewedChannelID {
+		return
+	}
+	a.updateChatHeader()
+	a.refreshChatList(false)
+	a.showChannelPasswordDialog(channelID)
+}
+
+// showChannelPasswordDialog открывает окно ввода пароля защищённого канала.
+func (a *App) showChannelPasswordDialog(channelID uint32) {
+	a.showChannelPasswordDialogWithError(channelID, "")
+}
+
+func (a *App) showChannelPasswordDialogWithError(channelID uint32, errText string) {
+	if a.closing.Load() || a.win == nil {
+		return
+	}
+	if a.passwordPromptOpen && a.passwordPromptChannel == channelID {
+		return
+	}
+	a.passwordPromptOpen = true
+	a.passwordPromptChannel = channelID
+
+	entry := widget.NewPasswordEntry()
+	entry.SetPlaceHolder("Пароль канала")
+	content := container.NewVBox(
+		widget.NewLabel("Канал защищён паролем. Введите пароль для доступа к истории и файлам."),
+		entry,
+	)
+	if errText != "" {
+		lbl := widget.NewLabel(errText)
+		lbl.Wrapping = fyne.TextWrapWord
+		content.Add(lbl)
+	}
+
+	title := "Пароль канала"
+	if ch, ok := a.findChannel(channelID); ok && ch.Name != "" {
+		title = "Пароль канала «" + ch.Name + "»"
+	}
+
+	var dlg *dialog.ConfirmDialog
+	entry.OnSubmitted = func(string) {
+		if dlg != nil {
+			dlg.Confirm()
+		}
+	}
+	dlg = dialog.NewCustomConfirm(title, "Войти", "Отмена", content, func(ok bool) {
+		a.passwordPromptOpen = false
+		a.passwordPromptChannel = 0
+		if !ok || a.closing.Load() {
+			if !ok && channelID == a.viewedChannelID {
+				a.setStatusNote("Канал защищён паролем", true)
+			}
+			return
+		}
+		pass := strings.TrimSpace(entry.Text)
+		if pass == "" {
+			a.setStatusNote("Ошибка: введите пароль канала", true)
+			a.showChannelPasswordDialogWithError(channelID, "Пароль не может быть пустым.")
+			return
+		}
+		a.verifyChannelPassword(channelID, pass)
+	}, a.win)
+	dlg.Show()
+	a.win.Canvas().Focus(entry)
+}
+
+// verifyChannelPassword проверяет пароль на FileServer; при успехе сохраняет
+// его, добавляет Mumble Access Token и загружает историю канала.
+func (a *App) verifyChannelPassword(channelID uint32, pass string) {
+	p2p := a.p2p
+	if p2p == nil {
+		a.setStatusNote("Файловый сервер недоступен", true)
+		return
+	}
+	go func() {
+		err := p2p.ValidateChannelPassword(channelID, pass)
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			if err != nil {
+				if errors.Is(err, ErrChannelPasswordRequired) {
+					a.setStatusNote("Неверный пароль канала", true)
+					a.showChannelPasswordDialogWithError(channelID, "Неверный пароль. Попробуйте ещё раз.")
+					return
+				}
+				a.setStatusNote("Ошибка проверки пароля: "+err.Error(), true)
+				return
+			}
+			delete(a.channelLocked, channelID)
+			if a.mumble != nil {
+				a.mumble.AddAccessToken(pass)
+			}
+			a.setStatusNote("Доступ к каналу открыт", false)
+			if channelID == a.viewedChannelID {
+				a.updateChatHeader()
+				a.refreshChatList(true)
+			}
+			go a.loadChannelHistory(channelID)
+			a.wakeRoomFeed()
+			go a.pollRoomFeedOnce()
+		})
+	}()
+}
+
+// loadChannelHistory загружает историю сообщений канала с FileServer
+// и объединяет её с локальной лентой (файлы и свои сообщения не дублируются).
+func (a *App) loadChannelHistory(channelID uint32) {
+	p2p := a.p2p
+	if p2p == nil || a.closing.Load() {
+		return
+	}
+	msgs, err := p2p.FetchMessages(channelID)
+	if err != nil {
+		if errors.Is(err, ErrChannelPasswordRequired) {
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.handleChannelLocked(channelID)
+			})
+		}
+		return
+	}
+	if a.closing.Load() {
+		return
+	}
+	fyne.Do(func() {
+		if a.closing.Load() {
+			return
+		}
+		delete(a.channelLocked, channelID)
+		a.mergeServerMessages(channelID, msgs)
+		if channelID == a.viewedChannelID {
+			a.updateChatHeader()
+			a.refreshChatList(true)
+		}
+	})
+}
+
+// mergeServerMessages добавляет сообщения с сервера в историю канала,
+// дедуплицируя текст (по ID/отправителю+тексту+времени) и файлы по FileID.
+func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) {
+	if a.chatHistory == nil {
+		a.chatHistory = make(map[uint32][]ChatMessage)
+	}
+	hist := a.chatHistory[channelID]
+	selfNick := a.chatSelfNick()
+	byID := make(map[string]int, len(hist))
+	fileIdx := make(map[string]int)
+	for i := range hist {
+		if hist[i].ID != "" {
+			byID[hist[i].ID] = i
+		}
+		if hist[i].Kind == "file" && hist[i].FileID != "" {
+			fileIdx[hist[i].FileID] = i
+		}
+	}
+	changed := false
+	for _, raw := range serverMsgs {
+		if raw.Kind == "" {
+			raw.Kind = "text"
+		}
+		if raw.Kind == "video" || raw.Kind == "image" {
+			if raw.FileKind == "" {
+				raw.FileKind = raw.Kind
+			}
+			raw.Kind = "file"
+		}
+		raw.ChannelID = channelID
+		if raw.Time.IsZero() {
+			raw.Time = time.Now()
+		} else {
+			raw.Time = raw.Time.Local()
+		}
+		raw.IsSelf = selfNick != "" && strings.EqualFold(raw.Sender, selfNick)
+		if raw.ID == "" {
+			raw.ID = nextChatMessageID()
+		}
+		if raw.Kind == "file" {
+			if raw.FileID == "" {
+				continue
+			}
+			if _, ok := fileIdx[raw.FileID]; ok {
+				continue
+			}
+			hist = append(hist, raw)
+			fileIdx[raw.FileID] = len(hist) - 1
+			byID[raw.ID] = len(hist) - 1
+			changed = true
+			a.refreshFileSeeds(raw.FileID)
+			continue
+		}
+		if _, ok := byID[raw.ID]; ok {
+			continue
+		}
+		matched := -1
+		for i := len(hist) - 1; i >= 0; i-- {
+			m := hist[i]
+			if m.Kind != "text" {
+				continue
+			}
+			if m.Sender == raw.Sender && m.Text == raw.Text && absDuration(m.Time.Sub(raw.Time)) <= 5*time.Second {
+				matched = i
+				break
+			}
+		}
+		if matched >= 0 {
+			hist[matched].ID = raw.ID
+			hist[matched].Time = raw.Time
+			hist[matched].IsSelf = raw.IsSelf
+			byID[raw.ID] = matched
+			continue
+		}
+		hist = append(hist, raw)
+		byID[raw.ID] = len(hist) - 1
+		changed = true
+	}
+	if changed {
+		sort.SliceStable(hist, func(i, j int) bool {
+			return hist[i].Time.Before(hist[j].Time)
+		})
+		if len(hist) > chatHistoryLimit {
+			trimmed := make([]ChatMessage, chatHistoryLimit)
+			copy(trimmed, hist[len(hist)-chatHistoryLimit:])
+			hist = trimmed
+		}
+		a.chatHistory[channelID] = hist
+	}
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }
 
 // onChatWidthChanged вызывается при изменении ширины ленты чата.
@@ -1110,8 +1380,8 @@ func (a *App) recalcChatHeights() {
 	if a.chatList == nil {
 		return
 	}
-	hist := a.chatHistory[a.chatChannelID]
-	pending := a.pendingUploadsForChannel(a.chatChannelID)
+	hist := a.chatHistory[a.viewedChannelID]
+	pending := a.pendingUploadsForChannel(a.viewedChannelID)
 	if len(hist) == 0 && len(pending) == 0 {
 		return
 	}
@@ -1153,7 +1423,7 @@ func (a *App) refreshChatList(scrollBottom bool) {
 // cacheWPRoomVideos сохраняет список видеокарточек открытой комнаты для
 // фонового опроса Watch Party (без обращения к UI из фоновых горутин).
 func (a *App) cacheWPRoomVideos() {
-	hist := a.chatHistory[a.chatChannelID]
+	hist := a.chatHistory[a.viewedChannelID]
 	var videos []ChatMessage
 	for _, msg := range hist {
 		if msg.Kind == "file" && msg.FileKind == "video" && msg.FileID != "" {
@@ -1207,12 +1477,15 @@ func (a *App) handleChatMessage(msg ChatMessage) {
 	if msg.Time.IsZero() {
 		msg.Time = time.Now()
 	}
+	if a.channelLocked[msg.ChannelID] {
+		return
+	}
 	if msg.Kind == "file" && msg.FileID != "" {
 		a.updateFileCard(msg.FileID, func(s *fileCardRuntime) {})
 		a.refreshFileSeeds(msg.FileID)
 	}
 	a.appendChatMessage(msg)
-	if msg.ChannelID != a.chatChannelID {
+	if msg.ChannelID != a.viewedChannelID {
 		return
 	}
 	a.refreshChatList(true)
@@ -1253,7 +1526,8 @@ func (a *App) updateChatInputState() {
 	}
 }
 
-// sendChatMessage отправляет текст из поля ввода в текущий канал пользователя.
+// sendChatMessage отправляет текст из поля ввода в просматриваемый канал
+// (он может отличаться от текущего голосового канала).
 func (a *App) sendChatMessage() {
 	if a.chatEntry == nil || !a.connected {
 		return
@@ -1262,7 +1536,12 @@ func (a *App) sendChatMessage() {
 	if text == "" {
 		return
 	}
-	if err := a.mumble.SendChannelMessage(text); err != nil {
+	chID := a.viewedChannelID
+	if a.channelLocked[chID] {
+		a.showChannelPasswordDialog(chID)
+		return
+	}
+	if err := a.mumble.SendChannelMessageTo(chID, text); err != nil {
 		a.setStatusNote("Ошибка чата: "+err.Error(), true)
 		return
 	}
@@ -1272,8 +1551,7 @@ func (a *App) sendChatMessage() {
 	}
 
 	// Mumble не возвращает отправителю его собственный пакет TextMessage,
-	// поэтому сразу добавляем своё сообщение в историю текущего канала.
-	_, chID, _, _ := a.mumble.SelfInfo()
+	// поэтому сразу добавляем своё сообщение в историю канала.
 	msg := ChatMessage{
 		ID:        nextChatMessageID(),
 		ChannelID: chID,
@@ -1284,10 +1562,29 @@ func (a *App) sendChatMessage() {
 		IsSelf:    true,
 	}
 	a.appendChatMessage(msg)
-	if a.chatChannelID != chID {
-		a.setChatChannel(chID)
-	} else {
-		a.refreshChatList(true)
+	a.refreshChatList(true)
+
+	// Сохраняем сообщение в истории канала на FileServer.
+	if a.p2p != nil {
+		saved := msg
+		p2p := a.p2p
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if err := p2p.SaveMessage(ctx, saved); err != nil && errors.Is(err, ErrChannelPasswordRequired) {
+				if a.closing.Load() {
+					return
+				}
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					if saved.ChannelID == a.viewedChannelID {
+						a.handleChannelLocked(saved.ChannelID)
+					}
+				})
+			}
+		}()
 	}
 
 	if a.win != nil {
@@ -1311,6 +1608,8 @@ func (a *App) syncP2PConfig() {
 		host = "127.0.0.1"
 	}
 	a.p2p.SetServer(mediaHostOnly(host), srv.FileServerPort, srv.FileServerToken)
+	a.p2p.SetDownloadLimitKBps(a.cfg.DownloadLimitKBps)
+	a.p2p.SetUploadLimitKBps(a.cfg.UploadLimitKBps)
 	a.wakeRoomFeed()
 }
 
@@ -1651,7 +1950,7 @@ func (a *App) refreshCurrentChatFileSeeds() {
 	if a.p2p == nil {
 		return
 	}
-	hist := a.chatHistory[a.chatChannelID]
+	hist := a.chatHistory[a.viewedChannelID]
 	seen := make(map[string]bool)
 	count := 0
 	for i := len(hist) - 1; i >= 0 && count < 20; i-- {
@@ -1715,14 +2014,34 @@ func (a *App) pollRoomFeedOnce() {
 	if a.p2p == nil || a.closing.Load() {
 		return
 	}
-	chID := a.chatChannelIDAtomic.Load()
+	chID := a.viewedChannelIDAtomic.Load()
 	files, err := a.p2p.FetchFiles(chID)
-	if err != nil || a.closing.Load() {
+	if err != nil {
+		if errors.Is(err, ErrChannelPasswordRequired) && !a.closing.Load() {
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				if chID == a.viewedChannelIDAtomic.Load() && !a.channelLocked[chID] {
+					a.handleChannelLocked(chID)
+				}
+			})
+		}
+		return
+	}
+	if a.closing.Load() {
 		return
 	}
 	fyne.Do(func() {
 		if a.closing.Load() {
 			return
+		}
+		if a.channelLocked[chID] {
+			delete(a.channelLocked, chID)
+			if chID == a.viewedChannelID {
+				a.updateChatHeader()
+			}
+			go a.loadChannelHistory(chID)
 		}
 		a.mergeFeedFiles(chID, files)
 	})
@@ -1838,7 +2157,7 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) bool {
 		}
 		a.chatHistory[channelID] = hist
 	}
-	if channelID == a.chatChannelID {
+	if channelID == a.viewedChannelID {
 		if added {
 			a.refreshChatList(true)
 			return true
@@ -1857,7 +2176,7 @@ func (a *App) chooseAndUploadFile() {
 		a.setStatusNote("Файловый сервер недоступен", true)
 		return
 	}
-	dialog.ShowFileOpen(func(rc fyne.URIReadCloser, err error) {
+	a.showFileOpenDialog(func(rc fyne.URIReadCloser, err error) {
 		if err != nil {
 			dialog.ShowError(err, a.win)
 			return
@@ -1871,7 +2190,7 @@ func (a *App) chooseAndUploadFile() {
 			return
 		}
 		a.startFileUpload(path)
-	}, a.win)
+	})
 }
 
 func localPathFromURI(uri fyne.URI) string {
@@ -1897,6 +2216,10 @@ func (a *App) startFileUpload(localPath string) {
 	if a.p2p == nil {
 		return
 	}
+	if a.channelLocked[a.viewedChannelID] {
+		a.showChannelPasswordDialog(a.viewedChannelID)
+		return
+	}
 	info, err := os.Stat(localPath)
 	if err != nil {
 		dialog.ShowError(err, a.win)
@@ -1907,7 +2230,7 @@ func (a *App) startFileUpload(localPath string) {
 		return
 	}
 	name := filepath.Base(localPath)
-	chID := a.chatChannelID
+	chID := a.viewedChannelID
 	sender := a.chatSelfNick()
 	ctx, cancel := context.WithCancel(context.Background())
 	uploadID := nextChatMessageID()
@@ -1954,6 +2277,17 @@ func (a *App) startFileUpload(localPath string) {
 					}
 					if a.removePendingUpload(uploadID) {
 						a.refreshChatList(false)
+					}
+				})
+				return
+			}
+			if errors.Is(uploadErr, ErrChannelPasswordRequired) {
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					if a.removePendingUpload(uploadID) && chID == a.viewedChannelID {
+						a.handleChannelLocked(chID)
 					}
 				})
 				return
@@ -2010,7 +2344,7 @@ func (a *App) startFileUpload(localPath string) {
 func (a *App) finishPendingUpload(uploadID string, meta *FileMeta, chID uint32, sender string) {
 	removed := a.removePendingUpload(uploadID)
 	if meta == nil {
-		if removed && chID == a.chatChannelID {
+		if removed && chID == a.viewedChannelID {
 			a.refreshChatList(false)
 		}
 		return
@@ -2035,11 +2369,45 @@ func (a *App) finishPendingUpload(uploadID string, meta *FileMeta, chID uint32, 
 	})
 	refreshed := a.mergeFeedFiles(chID, []FileMeta{*meta})
 	a.refreshFileSeeds(meta.ID)
-	if removed && chID == a.chatChannelID && !refreshed {
+	if removed && chID == a.viewedChannelID && !refreshed {
 		a.refreshChatList(true)
 	}
-	if chID == a.chatChannelID && a.win != nil && a.chatEntry != nil {
+	if chID == a.viewedChannelID && a.win != nil && a.chatEntry != nil {
 		a.win.Canvas().Focus(a.chatEntry)
+	}
+
+	// Сохраняем сообщение о файле/видео в истории канала на FileServer.
+	if a.p2p != nil {
+		kind := fileKindForName(meta.Name)
+		fileMsg := ChatMessage{
+			ID:        nextChatMessageID(),
+			ChannelID: chID,
+			Sender:    meta.Sender,
+			Kind:      "file",
+			Time:      meta.CreatedAt,
+			FileID:    meta.ID,
+			FileKind:  kind,
+			FileSize:  meta.Size,
+			FileName:  meta.Name,
+		}
+		p2p := a.p2p
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if err := p2p.SaveMessage(ctx, fileMsg); err != nil && errors.Is(err, ErrChannelPasswordRequired) {
+				if a.closing.Load() {
+					return
+				}
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					if fileMsg.ChannelID == a.viewedChannelID {
+						a.handleChannelLocked(fileMsg.ChannelID)
+					}
+				})
+			}
+		}()
 	}
 }
 
@@ -2121,6 +2489,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 				})
 				a.reportWatchPartyProgress(id, int(progress*100))
 				a.refreshChatList(false)
+				a.updateDownloadsButton()
 			})
 		})
 
@@ -2128,18 +2497,26 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 			if a.closing.Load() {
 				return
 			}
+			paused := errors.Is(err, ErrDownloadPaused) || errors.Is(err, ErrDownloadRemoved)
 			fyne.Do(func() {
 				if a.closing.Load() {
 					return
 				}
 				a.updateFileCard(id, func(s *fileCardRuntime) {
 					s.Downloading = false
-					s.ErrMsg = err.Error()
+					if paused {
+						s.ErrMsg = ""
+					} else {
+						s.ErrMsg = err.Error()
+					}
 					s.OpenWhenDone = false
 				})
 				a.refreshChatList(false)
 				a.refreshFileSeeds(id)
-				dialog.ShowError(fmt.Errorf("Не удалось скачать «%s»: %w", msg.FileName, err), a.win)
+				a.updateDownloadsButton()
+				if !paused {
+					dialog.ShowError(fmt.Errorf("Не удалось скачать «%s»: %w", msg.FileName, err), a.win)
+				}
 			})
 			return
 		}
@@ -2167,6 +2544,7 @@ func (a *App) startFileDownload(msg ChatMessage, openAfter bool) {
 			a.reportWatchPartyProgress(id, 100)
 			a.refreshChatList(false)
 			a.refreshFileSeeds(id)
+			a.updateDownloadsButton()
 			if shouldOpen {
 				a.openDownloadedFile(msg)
 			}

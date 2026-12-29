@@ -12,6 +12,7 @@ uploads/
 downloads/
 mpv_profile/
 test_user2/
+state/
 
 # Сборочные артефакты и тестовые/серверные сборки
 *.exe
@@ -25,3 +26,4 @@ Bunker_Client/
 # Сторонние бинарные дистрибутивы
 Mumble/
 mediamtx_v1.22.0/
+linux/

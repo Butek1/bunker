@@ -24,6 +24,10 @@ const (
 	// Если буфер переполнен (воспроизведение затормозило), старые сэмплы отбрасываются.
 	maxPendingSamples = audioSampleRate / 2
 
+	// Максимальная длина кадра для fade VAD (100 мс). Обычный кадр 10 мс,
+	// запас нужен на случай нестандартного framecount от аудиодрайвера.
+	captureFadeMaxFrames = audioSampleRate / 10
+
 	// Кольцо исходящих PCM-кадров: переиспользует буферы между кадрами захвата.
 	// Слотов с запасом больше, чем очередь outgoingPipe (32) + удержание gumble.
 	outgoingRingSlots = 48
@@ -99,13 +103,14 @@ type AudioEngine struct {
 	client atomic.Pointer[MumbleClient]
 
 	// VAD (режим «Амплитуда»), пороги в dBFS.
-	vadMu           sync.Mutex
-	voiceMode       string
-	vadSilenceDB    float64
-	vadSpeechDB     float64
-	vadHold         time.Duration
-	vadTransmitting bool
-	vadLastSpeech   time.Time
+	vadMu            sync.Mutex
+	voiceMode        string
+	vadSilenceDB     float64
+	vadSpeechDB      float64
+	vadHold          time.Duration
+	vadTransmitting  bool
+	vadLastSpeech    time.Time
+	prevTransmitting bool // состояние передачи предыдущего кадра (для fade VAD)
 
 	// Измеритель уровня микрофона для UI (float32 в битах).
 	micDB   atomic.Uint32 // текущий уровень, -60..0 dB
@@ -115,6 +120,10 @@ type AudioEngine struct {
 	// Кольцо буферов исходящего аудио (используется только из onCapture).
 	pcmRing     [outgoingRingSlots][audioPeriodFrames]int16
 	pcmRingNext int
+
+	// Предалоцированные буферы для fade-in/fade-out и тишины в onCapture.
+	captureFadeBuf    [captureFadeMaxFrames * audioChannels]int16
+	captureSilenceBuf [audioPeriodFrames * audioChannels]int16
 
 	// Громкость вывода и локальные состояния микрофона/наушников.
 	masterVolume atomic.Int32 // 0..200 %, 100 = 1.0
@@ -207,6 +216,7 @@ func (e *AudioEngine) SetVoiceSettings(mode string, silenceDB, speechDB, holdSec
 		// чтобы не «дотягивать» удержание из прошлого режима.
 		e.vadTransmitting = false
 		e.vadLastSpeech = time.Time{}
+		e.prevTransmitting = false
 	}
 	e.voiceMode = mode
 	e.vadSilenceDB = clampFloat(silenceDB, micDBFloor, micDBCeil)
@@ -275,13 +285,18 @@ func (e *AudioEngine) IsSelfDeafened() bool {
 
 // SetSelfListen включает/выключает локальную прослушку своего микрофона (sidetone).
 // При переключении буфер прослушки очищается, чтобы не проигрывать устаревшие
-// сэмплы. Потокобезопасно; вызывается из UI.
+// сэмплы. При включении добавляется один кадр тишины как запас на дрожание
+// захвата/воспроизведения, чтобы поток не прерывался посреди слова.
+// Потокобезопасно; вызывается из UI.
 func (e *AudioEngine) SetSelfListen(enabled bool) {
 	// Порядок блокировок: selfListenMu -> mixMu (как в addSelfSamples).
 	e.selfListenMu.Lock()
 	e.SelfListen = enabled
 	e.mixMu.Lock()
 	e.selfBuf = e.selfBuf[:0]
+	if enabled {
+		e.selfBuf = append(e.selfBuf, e.captureSilenceBuf[:]...)
+	}
 	e.mixMu.Unlock()
 	e.selfListenMu.Unlock()
 }
@@ -400,6 +415,16 @@ func (e *AudioEngine) shouldTransmit(db float64) bool {
 	}
 	e.vadTransmitting = false
 	return false
+}
+
+// nextCaptureFade обновляет состояние предыдущего кадра и сообщает,
+// нужны ли текущему кадру плавное нарастание или затухание.
+func (e *AudioEngine) nextCaptureFade(transmit bool) (fadeIn, fadeOut bool) {
+	e.vadMu.Lock()
+	prev := e.prevTransmitting
+	e.prevTransmitting = transmit
+	e.vadMu.Unlock()
+	return transmit && !prev, !transmit && prev
 }
 
 // rmsLevel вычисляет нормализованную RMS-громкость фрейма (0.0..1.0).
@@ -674,7 +699,7 @@ func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 		if gain > 0 {
 			if gain == 100 {
 				for i := 0; i < n; i++ {
-					acc[i] += int64(st.buf[i])
+					acc[i] += int64(st.buf[i]) * 100
 				}
 			} else {
 				g := int64(gain)
@@ -911,6 +936,7 @@ func (e *AudioEngine) stopCaptureLocked() {
 	e.vadMu.Lock()
 	e.vadTransmitting = false
 	e.vadLastSpeech = time.Time{}
+	e.prevTransmitting = false
 	e.vadMu.Unlock()
 	e.resetLevels()
 
@@ -942,20 +968,60 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 	db := rmsToDB(rmsLevel(raw))
 	e.updateLevels(db)
 
-	if !e.shouldTransmit(db) {
+	transmit := e.shouldTransmit(db)
+
+	// SelfMute: звук с микрофона не уходит ни в сеть, ни в локальную прослушку.
+	if e.selfMuted.Load() {
+		e.vadMu.Lock()
+		e.prevTransmitting = false
+		e.vadMu.Unlock()
 		e.sending.Store(false)
 		return
 	}
 
-	// SelfMute: звук с микрофона не уходит ни в сеть, ни в локальную прослушку.
-	if e.selfMuted.Load() {
+	// Плавные переходы VAD на границах порога: один кадр fade-in при открытии
+	// и один кадр fade-out при закрытии, чтобы не было щелчков и треска.
+	fadeIn, fadeOut := e.nextCaptureFade(transmit)
+	if !transmit && !fadeOut {
+		// В локальную прослушку продолжаем подавать тишину: поток воспроизведения
+		// остаётся непрерывным, поэтому открытие VAD не обрывает буфер посередине
+		// и не даёт щелчка из-за добивки нулями в onPlayback.
+		for off := 0; off < len(raw); {
+			chunk := len(raw) - off
+			if chunk > len(e.captureSilenceBuf) {
+				chunk = len(e.captureSilenceBuf)
+			}
+			e.addSelfSamples(e.captureSilenceBuf[:chunk])
+			off += chunk
+		}
 		e.sending.Store(false)
 		return
+	}
+
+	samples := raw
+	fadeApplied := false
+	if fadeIn || fadeOut {
+		if len(raw) <= len(e.captureFadeBuf) {
+			buf := e.captureFadeBuf[:len(raw)]
+			n := int64(len(raw))
+			if fadeIn {
+				for i, s := range raw {
+					buf[i] = int16(int64(s) * int64(i) / n)
+				}
+			} else {
+				last := n - 1
+				for i, s := range raw {
+					buf[i] = int16(int64(s) * (last - int64(i)) / n)
+				}
+			}
+			samples = buf
+			fadeApplied = true
+		}
 	}
 
 	// Локальная прослушка получает ровно то, что VAD пропускает в эфир,
 	// и работает независимо от подключения к серверу и нахождения в комнате.
-	e.addSelfSamples(raw)
+	e.addSelfSamples(samples)
 
 	mc := e.client.Load()
 	if mc == nil || !mc.CanTransmit() {
@@ -963,9 +1029,22 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 		return
 	}
 
-	buf := e.nextOutgoingBuffer(raw)
+	buf := e.nextOutgoingBuffer(samples)
 	if mc.SendAudio(buf) {
 		e.pcmRingNext = (e.pcmRingNext + 1) % outgoingRingSlots
+		if fadeOut && fadeApplied {
+			// gumble отправляет удерживаемый кадр только при поступлении
+			// следующего. Тишина сразу выталкивает fade-out в сеть, чтобы
+			// удалённая сторона не услышала обрыв на последнем громком кадре.
+			zlen := len(samples)
+			if zlen > len(e.captureSilenceBuf) {
+				zlen = len(e.captureSilenceBuf)
+			}
+			zbuf := e.nextOutgoingBuffer(e.captureSilenceBuf[:zlen])
+			if mc.SendAudio(zbuf) {
+				e.pcmRingNext = (e.pcmRingNext + 1) % outgoingRingSlots
+			}
+		}
 	}
 	e.sending.Store(true)
 }

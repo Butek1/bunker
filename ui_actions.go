@@ -311,6 +311,9 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		}()
 	} else {
 		a.connected = false
+		if a.p2p != nil {
+			a.p2p.ClearActiveChannels()
+		}
 		a.wakeRoomFeed()
 		authFailure := !a.closing.Load() && isMumbleAuthFailure(reason)
 		if authFailure {

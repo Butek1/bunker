@@ -93,6 +93,9 @@ type MumbleCallbacks struct {
 	// OnChatMessage вызывается при получении текстового сообщения чата.
 	// Вызывается из фоновой горутины gumble.
 	OnChatMessage func(msg ChatMessage)
+	// OnChannelCreated вызывается после создания канала на сервере Mumble.
+	// password непустой, если канал создан защищённым паролем.
+	OnChannelCreated func(channelID uint32, name, password string)
 }
 
 // outgoingPipe — буфер между аудиопотоком захвата и gumble.AudioOutgoing().
@@ -230,13 +233,24 @@ type MumbleClient struct {
 	outMu    sync.Mutex
 	outgoing *outgoingPipe
 
-	stateMu          sync.RWMutex
-	roster           *Roster
-	selfSession      uint32
-	selfChannel      uint32
-	pendingJoin      string
-	pendingSince     time.Time
-	commentRequested map[uint32]string
+	stateMu             sync.RWMutex
+	roster              *Roster
+	selfSession         uint32
+	selfChannel         uint32
+	pendingJoin         string
+	pendingSince        time.Time
+	pendingTemporary    bool // создаваемая комната временная (для текста ошибки PermissionDenied)
+	pendingJoinPassword string
+	commentRequested    map[uint32]string
+
+	tokensMu sync.Mutex
+	tokens   []string
+
+	// Последний канал, в который успешно входил пользователь.
+	// Переживает сетевой обрыв и авто-переподключение; сбрасывается только
+	// при явном отключении или ручном выходе в корневой канал.
+	lastChannelID   uint32
+	lastChannelName string
 
 	callbacks MumbleCallbacks
 }
@@ -253,6 +267,81 @@ func NewMumbleClient(audio *AudioEngine) *MumbleClient {
 // SetCallbacks задаёт обработчики событий. Вызывать до Connect().
 func (m *MumbleClient) SetCallbacks(cb MumbleCallbacks) {
 	m.callbacks = cb
+}
+
+func (m *MumbleClient) tokensSnapshot() []string {
+	m.tokensMu.Lock()
+	defer m.tokensMu.Unlock()
+	if len(m.tokens) == 0 {
+		return nil
+	}
+	out := make([]string, len(m.tokens))
+	copy(out, m.tokens)
+	return out
+}
+
+// AddAccessToken добавляет Access Token (пароль защищённого канала) в сессию
+// Mumble и запоминает его для следующих подключений.
+func (m *MumbleClient) AddAccessToken(token string) {
+	if m == nil {
+		return
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	m.tokensMu.Lock()
+	for _, t := range m.tokens {
+		if t == token {
+			m.tokensMu.Unlock()
+			return
+		}
+	}
+	m.tokens = append(m.tokens, token)
+	list := append([]string(nil), m.tokens...)
+	m.tokensMu.Unlock()
+
+	m.mu.Lock()
+	c := m.client
+	ok := m.connected
+	m.mu.Unlock()
+	if !ok || c == nil {
+		return
+	}
+	c.Do(func() {
+		if c.Config != nil {
+			c.Config.Tokens = gumble.AccessTokens(list)
+		}
+		c.Send(gumble.AccessTokens(list))
+	})
+}
+
+// buildProtectedChannelACL создаёт ACL защищённого канала: вход запрещён
+// группе all и разрешён группе #<пароль> (владельцам Access Token).
+func buildProtectedChannelACL(ch *gumble.Channel, password string) *gumble.ACL {
+	if ch == nil {
+		return nil
+	}
+	token := strings.TrimSpace(password)
+	if token == "" {
+		return nil
+	}
+	return &gumble.ACL{
+		Channel:  ch,
+		Inherits: true,
+		Rules: []*gumble.ACLRule{
+			{
+				AppliesCurrent: true,
+				Group:          &gumble.ACLGroup{Name: gumble.ACLGroupEveryone},
+				Denied:         gumble.PermissionEnter,
+			},
+			{
+				AppliesCurrent: true,
+				Group:          &gumble.ACLGroup{Name: "#" + token},
+				Granted:        gumble.PermissionEnter,
+			},
+		},
+	}
 }
 
 func (m *MumbleClient) notifyConnection(connected bool, reason string) {
@@ -351,6 +440,9 @@ func (m *MumbleClient) Connect(addr, nick, mumblePass string) error {
 	if mumblePass != "" {
 		cfg.Password = mumblePass
 	}
+	if tokens := m.tokensSnapshot(); len(tokens) > 0 {
+		cfg.Tokens = gumble.AccessTokens(tokens)
+	}
 	// Указываем протокол Mumble 1.4.0 (major<<16 | minor<<8 | patch), иначе
 	// gumble представляется как 1.3.0 и Murmur присылает в чат предупреждение
 	// о неподдерживаемом ChannelListener.
@@ -411,8 +503,19 @@ func (m *MumbleClient) Disconnect() bool {
 	if c == nil {
 		return false
 	}
+	// Явное отключение пользователем сбрасывает запомненный канал:
+	// при следующем подключении возвращаться в него не нужно.
+	m.clearLastChannel()
 	_ = c.Disconnect()
 	return true
+}
+
+// clearLastChannel очищает запомненный последний канал пользователя.
+func (m *MumbleClient) clearLastChannel() {
+	m.stateMu.Lock()
+	m.lastChannelID = 0
+	m.lastChannelName = ""
+	m.stateMu.Unlock()
 }
 
 // CanTransmit сообщает, можно ли отправлять звук:
@@ -469,12 +572,22 @@ func (m *MumbleClient) syncOutgoing() {
 const pendingJoinTTL = 20 * time.Second
 
 // JoinOrCreateChannel переходит в канал с указанным именем.
-// Если канала нет — создаёт временный канал в корне (Root.Add(name, true))
-// и после события ChannelChangeCreated автоматически переходит в него.
-func (m *MumbleClient) JoinOrCreateChannel(name string) error {
+// Если канала нет — создаёт канал в корне с указанным признаком temporary
+// (Root.Add(name, temporary)) и после события ChannelChangeCreated
+// автоматически переходит в него. Необязательный password задаёт пароль
+// защищённого канала (Access Token = пароль, ACL для @all запрещает вход).
+func (m *MumbleClient) JoinOrCreateChannel(name string, temporary bool, password ...string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return errors.New("название комнаты не может быть пустым")
+	}
+	pass := ""
+	if len(password) > 0 {
+		pass = strings.TrimSpace(password[0])
+	}
+	if pass != "" {
+		// Создателю/входящему сразу добавляем токен в сессию.
+		m.AddAccessToken(pass)
 	}
 
 	m.mu.Lock()
@@ -503,12 +616,14 @@ func (m *MumbleClient) JoinOrCreateChannel(name string) error {
 			return
 		}
 		// Канала нет — запоминаем, что создание инициировали мы сами,
-		// и отправляем запрос на временный канал в корне.
+		// и отправляем запрос на канал в корне с выбранным Temporary.
 		m.stateMu.Lock()
 		m.pendingJoin = name
 		m.pendingSince = time.Now()
+		m.pendingTemporary = temporary
+		m.pendingJoinPassword = pass
 		m.stateMu.Unlock()
-		root.Add(name, true)
+		root.Add(name, temporary)
 		createSent = true
 	})
 
@@ -549,20 +664,34 @@ func (m *MumbleClient) LeaveChannel() error {
 		return errors.New("вы не подключены к серверу")
 	}
 
+	atRoot := false
 	c.Do(func() {
 		if c.Self == nil || c.Self.Channel == nil || c.Self.Channel.IsRoot() {
+			atRoot = true
 			return
 		}
 		if root := c.Channels[0]; root != nil {
 			c.Self.Move(root)
+			atRoot = true
 		}
 	})
+	if atRoot {
+		// Ручной переход в корневой канал сбрасывает запомненный канал.
+		m.clearLastChannel()
+	}
 	return nil
 }
 
 // SendChannelMessage отправляет текстовое сообщение в текущий канал
 // пользователя (client.Self.Channel) через gumble.TextMessage.
 func (m *MumbleClient) SendChannelMessage(text string) error {
+	_, channelID, _, _ := m.SelfInfo()
+	return m.SendChannelMessageTo(channelID, text)
+}
+
+// SendChannelMessageTo отправляет текстовое сообщение в указанный канал
+// Mumble (channelID=0 — корневой канал), не меняя голосовой канал.
+func (m *MumbleClient) SendChannelMessageTo(channelID uint32, text string) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return errors.New("пустое сообщение")
@@ -578,10 +707,13 @@ func (m *MumbleClient) SendChannelMessage(text string) error {
 
 	sent := false
 	c.Do(func() {
-		if c.Self == nil || c.Self.Channel == nil {
+		if c.Self == nil {
 			return
 		}
-		ch := c.Self.Channel
+		ch := c.Channels[channelID]
+		if ch == nil {
+			return
+		}
 		c.Send(&gumble.TextMessage{
 			Channels: []*gumble.Channel{ch},
 			Message:  html.EscapeString(text),
@@ -589,7 +721,7 @@ func (m *MumbleClient) SendChannelMessage(text string) error {
 		sent = true
 	})
 	if !sent {
-		return errors.New("текущий канал недоступен")
+		return errors.New("канал недоступен")
 	}
 	return nil
 }
@@ -739,10 +871,15 @@ func (m *MumbleClient) handleConnect(e *gumble.ConnectEvent) {
 	m.selfChannel = 0
 	m.pendingJoin = ""
 	m.pendingSince = time.Time{}
+	m.pendingTemporary = false
+	m.pendingJoinPassword = ""
 	m.commentRequested = make(map[uint32]string)
 	m.stateMu.Unlock()
 
 	m.rebuildRoster(e.Client)
+	// ServerSync получен и список каналов актуален: возвращаемся в последний
+	// канал, если он существует (после сетевого обрыва и переподключения).
+	m.restoreLastChannel(e.Client)
 	m.syncOutgoing()
 	m.notifyConnection(true, "")
 }
@@ -771,6 +908,8 @@ func (m *MumbleClient) handleDisconnect(e *gumble.DisconnectEvent, al *mumbleAud
 	m.selfChannel = 0
 	m.pendingJoin = ""
 	m.pendingSince = time.Time{}
+	m.pendingTemporary = false
+	m.pendingJoinPassword = ""
 	m.commentRequested = make(map[uint32]string)
 	m.stateMu.Unlock()
 
@@ -795,16 +934,31 @@ func (m *MumbleClient) handlePermissionDenied(e *gumble.PermissionDeniedEvent) {
 	}
 	m.stateMu.Lock()
 	pending := m.pendingJoin
+	temporary := m.pendingTemporary
 	m.pendingJoin = ""
 	m.pendingSince = time.Time{}
+	m.pendingTemporary = false
+	m.pendingJoinPassword = ""
 	m.stateMu.Unlock()
 
-	reason := describePermissionDenied(e)
 	if pending != "" {
-		m.notifyStatus(fmt.Sprintf("Не удалось создать комнату «%s»: %s", pending, reason), true)
-	} else {
-		m.notifyStatus("Сервер отклонил действие: "+reason, true)
+		m.notifyStatus(describeCreateChannelDenied(e, pending, temporary), true)
+		return
 	}
+	m.notifyStatus("Сервер отклонил действие: "+describePermissionDenied(e), true)
+}
+
+// describeCreateChannelDenied формирует понятное сообщение об отказе создания канала.
+func describeCreateChannelDenied(e *gumble.PermissionDeniedEvent, name string, temporary bool) string {
+	reason := describePermissionDenied(e)
+	kind := "комнату"
+	if !temporary {
+		kind = "постоянную комнату"
+		if e != nil && e.Type == gumble.PermissionDeniedPermission {
+			reason = "недостаточно прав для создания постоянного канала на сервере"
+		}
+	}
+	return fmt.Sprintf("Не удалось создать %s «%s»: %s", kind, name, reason)
 }
 
 // handleTextMessage обрабатывает входящее текстовое сообщение Mumble:
@@ -871,6 +1025,12 @@ func fileKindForName(name string) string {
 func describePermissionDenied(e *gumble.PermissionDeniedEvent) string {
 	switch e.Type {
 	case gumble.PermissionDeniedPermission:
+		if e.Permission&gumble.PermissionMakeChannel != 0 {
+			return "недостаточно прав для создания комнаты на сервере"
+		}
+		if e.Permission&gumble.PermissionMakeTemporaryChannel != 0 {
+			return "недостаточно прав для создания временной комнаты на сервере"
+		}
 		if e.Permission&gumble.PermissionWrite != 0 {
 			return "недостаточно прав для создания комнаты на сервере"
 		}
@@ -912,22 +1072,35 @@ func (m *MumbleClient) handleChannelChange(e *gumble.ChannelChangeEvent) {
 	if e.Channel != nil && e.Type.Has(gumble.ChannelChangeCreated) {
 		m.stateMu.Lock()
 		pending := m.pendingJoin
+		password := m.pendingJoinPassword
 		expired := pending != "" && !m.pendingSince.IsZero() && time.Since(m.pendingSince) > pendingJoinTTL
 		match := pending != "" && !expired && e.Channel.Name == pending
 		if match || expired {
 			m.pendingJoin = ""
 			m.pendingSince = time.Time{}
+			m.pendingTemporary = false
+			m.pendingJoinPassword = ""
 		}
 		m.stateMu.Unlock()
 
 		if match {
-			// Канал создан сервером по нашему запросу — переходим в него.
+			// Канал создан сервером по нашему запросу — настраиваем защиту,
+			// добавляем токен создателю и переходим в него.
 			ch := e.Channel
+			if password != "" {
+				m.AddAccessToken(password)
+			}
 			e.Client.Do(func() {
 				if e.Client.Self != nil && e.Client.Self.Channel != ch && e.Client.Channels[ch.ID] != nil {
 					e.Client.Self.Move(ch)
 				}
+				if acl := buildProtectedChannelACL(ch, password); acl != nil {
+					e.Client.Send(acl)
+				}
 			})
+			if cb := m.callbacks.OnChannelCreated; cb != nil {
+				cb(ch.ID, ch.Name, password)
+			}
 			m.notifyStatus(fmt.Sprintf("Комната «%s» создана", pending), false)
 		}
 	}
@@ -960,6 +1133,17 @@ func (m *MumbleClient) rebuildRoster(c *gumble.Client) {
 	m.roster = r
 	m.selfSession = r.SelfSession
 	m.selfChannel = selfCh
+	if selfCh != 0 {
+		// Запоминаем последний канал, в который успешно вошёл пользователь
+		// (включая смену названия канала при переименовании).
+		for i := range r.Channels {
+			if r.Channels[i].ID == selfCh {
+				m.lastChannelID = r.Channels[i].ID
+				m.lastChannelName = r.Channels[i].Name
+				break
+			}
+		}
+	}
 
 	// Пользователям, у которых комментарий пришёл только хэшем, запрашиваем текст.
 	// Так мы узнаём статус "[STREAM]" у других участников.
@@ -1114,6 +1298,82 @@ func disconnectReason(e *gumble.DisconnectEvent) string {
 		}
 		return "Соединение с сервером потеряно"
 	}
+}
+
+// restoreLastChannel возвращает пользователя в последний канал после
+// переподключения. Вызывается после ServerSync, когда список каналов актуален.
+// Если канал с прежним ID отсутствует, ищет единственный канал с прежним именем.
+// Если подходящего канала нет — остаётся в корне и очищает запомненный канал.
+func (m *MumbleClient) restoreLastChannel(c *gumble.Client) {
+	if c == nil {
+		return
+	}
+	m.stateMu.RLock()
+	id := m.lastChannelID
+	name := m.lastChannelName
+	m.stateMu.RUnlock()
+	if id == 0 && strings.TrimSpace(name) == "" {
+		return
+	}
+
+	var (
+		checked bool
+		target  *gumble.Channel
+	)
+	c.Do(func() {
+		if c.Self == nil {
+			return
+		}
+		checked = true
+		target = findChannelForRestore(c.Channels, id, name)
+		if target == nil {
+			return
+		}
+		if c.Self.Channel != target {
+			c.Self.Move(target)
+		}
+	})
+	if !checked {
+		return
+	}
+
+	m.stateMu.Lock()
+	if target == nil {
+		m.lastChannelID = 0
+		m.lastChannelName = ""
+	} else {
+		m.lastChannelID = target.ID
+		m.lastChannelName = target.Name
+	}
+	m.stateMu.Unlock()
+}
+
+// findChannelForRestore ищет канал для возврата после переподключения:
+// сначала по ID, затем по имени — но только если такой канал ровно один.
+func findChannelForRestore(channels map[uint32]*gumble.Channel, id uint32, name string) *gumble.Channel {
+	if id != 0 {
+		if ch := channels[id]; ch != nil && !ch.IsRoot() {
+			return ch
+		}
+	}
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	var (
+		match *gumble.Channel
+		count int
+	)
+	for _, ch := range channels {
+		if ch == nil || ch.IsRoot() || ch.Name != name {
+			continue
+		}
+		match = ch
+		count++
+	}
+	if count == 1 {
+		return match
+	}
+	return nil
 }
 
 // findChannelByName ищет канал по имени среди всех потомков ch (сам ch не проверяется).

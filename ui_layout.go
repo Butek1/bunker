@@ -237,7 +237,9 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 	// Нижняя строка статуса.
 	a.statusLabel = widget.NewLabel("Не в сети")
 	a.statusLabel.Truncation = fyne.TextTruncateEllipsis
-	statusBar := container.NewBorder(hLine(discordCardBorder), nil, nil, nil,
+	a.downloadsBtn = a.newDownloadsButton()
+	a.downloadsBtnText = "Загрузки"
+	statusBar := container.NewBorder(hLine(discordCardBorder), nil, nil, container.NewPadded(a.downloadsBtn),
 		container.NewPadded(a.statusLabel))
 
 	return coloredPanel(discordMainBg, container.NewBorder(header, statusBar, nil, nil, scroll))

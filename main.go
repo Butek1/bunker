@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"runtime/debug"
@@ -73,17 +74,25 @@ type App struct {
 	lastOnlineSet   bool
 
 	// Зона чата: история сообщений по каналам и элементы панели.
-	chatHistory         map[uint32][]ChatMessage
-	chatChannelID       uint32
-	chatChannelIDAtomic atomic.Uint32
-	chatTitle           *widget.Label
-	chatList            *widget.List
-	chatEntry           *widget.Entry
-	chatSendBtn         *widget.Button
-	chatPlusBtn         *widget.Button
-	chatMeasurer        *widget.Label
-	chatWidth           float32
-	chatLastWidth       float32
+	// voiceChannelID — голосовой канал пользователя в Mumble,
+	// viewedChannelID — канал, чей чат сейчас открыт для просмотра.
+	chatHistory           map[uint32][]ChatMessage
+	knownChannelIDs       map[uint32]bool
+	viewedChannelID       uint32
+	viewedChannelIDAtomic atomic.Uint32
+	voiceChannelID        uint32
+	voiceChannelKnown     bool
+	channelLocked         map[uint32]bool
+	passwordPromptOpen    bool
+	passwordPromptChannel uint32
+	chatTitle             *widget.Label
+	chatList              *widget.List
+	chatEntry             *widget.Entry
+	chatSendBtn           *widget.Button
+	chatPlusBtn           *widget.Button
+	chatMeasurer          *widget.Label
+	chatWidth             float32
+	chatLastWidth         float32
 
 	// Активные исходящие загрузки в ленте чата.
 	pendingMu        sync.Mutex
@@ -101,6 +110,20 @@ type App struct {
 	wpSessions       map[string]*watchPartyState
 	wpPlayer         *mpvPartyPlayer
 	soloMPVCmd       *exec.Cmd
+
+	// Ленивое окно «Загрузки»: виджеты создаются только при открытии
+	// и освобождаются при закрытии.
+	downloadsOpen     bool
+	downloadsGen      int
+	downloadsDialog   *dialog.CustomDialog
+	downloadsRefresh  *time.Timer
+	downloadsList     *fyne.Container
+	downloadsScroll   *container.Scroll
+	downloadsEmpty    *widget.Label
+	downloadsRows     map[string]*downloadRowUI
+	downloadsOrderSig string
+	downloadsBtn      *widget.Button
+	downloadsBtnText  string
 
 	// Состояние установки внешних зависимостей (ffmpeg/mpv).
 	depsBusy atomic.Bool
@@ -268,6 +291,7 @@ func main() {
 		closedBranches: make(map[string]bool),
 		roster:         emptyRoster(),
 		chatHistory:    make(map[uint32][]ChatMessage),
+		channelLocked:  make(map[uint32]bool),
 		pendingUploads: make(map[string]*pendingUpload),
 		pendingRows:    make(map[string]*chatMessageRow),
 		fileCards:      make(map[string]*fileCardRuntime),
@@ -382,6 +406,28 @@ func main() {
 				}
 				a.handleChatMessage(msg)
 			})
+		},
+		OnChannelCreated: func(channelID uint32, name, password string) {
+			if a.closing.Load() {
+				return
+			}
+			password = strings.TrimSpace(password)
+			if password == "" || a.p2p == nil {
+				return
+			}
+			a.p2p.SetChannelPassword(channelID, password)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := a.p2p.RegisterChannel(ctx, channelID, password); err != nil && !a.closing.Load() {
+					fyne.Do(func() {
+						if a.closing.Load() {
+							return
+						}
+						a.setStatusNote("Не удалось включить защиту канала на сервере: "+err.Error(), true)
+					})
+				}
+			}()
 		},
 	})
 
@@ -894,6 +940,7 @@ func (a *App) shutdown() {
 		close(a.done)
 	}
 
+	a.closeDownloadsWindow()
 	a.closeSettings()
 	if a.settingsWin != nil {
 		a.settingsWin.Close()

@@ -48,7 +48,7 @@ import (
 
 const (
 	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
-	ServerVersion = "1.0.4"
+	ServerVersion = "1.0.5"
 
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
@@ -58,6 +58,11 @@ const (
 	defaultMumblePort = 64738
 	defaultMTXPort    = 8554
 	defaultFilePort   = 8443
+
+	// Сколько минут хранить историю/файлы канала после его исчезновения.
+	defaultChannelCleanupMin = 10
+	// Устаревшие данные клиентов-наблюдателей каналов считаются неактуальными.
+	channelReportTTL = 75 * time.Second
 
 	// Репозиторий и имя бинарника по умолчанию для команды update.
 	defaultServerUpdateRepo   = "Butek1/bunker"
@@ -118,6 +123,33 @@ type fileListEntry struct {
 	ChannelID uint32    `json:"ChannelID"`
 	CreatedAt time.Time `json:"CreatedAt"`
 }
+
+// ChannelMessage — сообщение истории канала (текст, файл или видео).
+// Хранится отдельно по каналам в baseDir/state/messages/<channel>.json.
+type ChannelMessage struct {
+	ID        string    `json:"ID"`
+	ChannelID uint32    `json:"ChannelID"`
+	Sender    string    `json:"Sender"`
+	Kind      string    `json:"Kind"` // "text" | "file" | "video"
+	Text      string    `json:"Text,omitempty"`
+	FileID    string    `json:"FileID,omitempty"`
+	FileKind  string    `json:"FileKind,omitempty"`
+	FileSize  int64     `json:"FileSize,omitempty"`
+	FileName  string    `json:"FileName,omitempty"`
+	Time      time.Time `json:"Time"`
+}
+
+// presenceEntry — последний известный голосовой канал пользователя (ник -> канал).
+type presenceEntry struct {
+	ChannelID uint32
+	Seen      time.Time
+}
+
+const (
+	maxChannelMessages  = 500
+	presenceTTL         = 30 * time.Second
+	messageDedupeWindow = 15 * time.Second
+)
 
 // wpMember — состояние участника совместного просмотра на сервере.
 type wpMember struct {
@@ -199,16 +231,17 @@ type registerResponse struct {
 
 // serverConfig — настройки fileserver.json.
 type serverConfig struct {
-	Token            string                   `json:"token"`
-	MaxStorageMB     int64                    `json:"max_storage_mb"`
-	PublicIP         string                   `json:"public_ip"`
-	MumblePort       int                      `json:"mumble_port"`
-	MTXPort          int                      `json:"mtx_port"`
-	FilePort         int                      `json:"file_port"`
-	MumblePass       string                   `json:"mumble_pass"`
-	AutoStartServers bool                     `json:"auto_start_servers"`
-	Users            map[string]*serverUser   `json:"users"`
-	Invites          map[string]*serverInvite `json:"invites"`
+	Token             string                   `json:"token"`
+	MaxStorageMB      int64                    `json:"max_storage_mb"`
+	PublicIP          string                   `json:"public_ip"`
+	MumblePort        int                      `json:"mumble_port"`
+	MTXPort           int                      `json:"mtx_port"`
+	FilePort          int                      `json:"file_port"`
+	MumblePass        string                   `json:"mumble_pass"`
+	AutoStartServers  bool                     `json:"auto_start_servers"`
+	ChannelCleanupMin int                      `json:"channel_cleanup_min"`
+	Users             map[string]*serverUser   `json:"users"`
+	Invites           map[string]*serverInvite `json:"invites"`
 }
 
 // fileServer хранит метаданные и сидов в памяти, а файлы — на диске.
@@ -220,16 +253,18 @@ type fileServer struct {
 	configPath   string
 	maxStorageMB int64
 
-	cfgMu            sync.Mutex
-	saveMu           sync.Mutex
-	publicIP         string
-	mumblePort       int
-	mtxPort          int
-	filePort         int
-	mumblePass       string
-	autoStartServers bool
-	users            map[string]*serverUser
-	invites          map[string]*serverInvite
+	cfgMu              sync.Mutex
+	saveMu             sync.Mutex
+	publicIP           string
+	mumblePort         int
+	mtxPort            int
+	filePort           int
+	mumblePass         string
+	autoStartServers   bool
+	channelCleanupMin  int
+	channelCleanupUnit time.Duration // для тестов; 0 — time.Minute
+	users              map[string]*serverUser
+	invites            map[string]*serverInvite
 
 	// Управление собственным HTTPS-слушателем и дочерними процессами.
 	externalHTTP     bool // true в тестах с httptest.NewServer: не поднимать свой слушатель
@@ -250,13 +285,28 @@ type fileServer struct {
 
 	mu    sync.Mutex
 	files map[string]*FileMeta
-	seeds map[string]map[string]time.Time
+	// retired хранит метаданные файлов, удалённых с диска при очистке канала:
+	// сервер больше не отдаёт их чанки, но продолжает сообщать активные
+	// P2P-сиды по /api/meta/{id}, чтобы начатые загрузки могли завершиться.
+	retired map[string]*FileMeta
+	seeds   map[string]map[string]time.Time
 	// seedOwners сопоставляет id файла и адрес сида с ником владельца
 	// (по персональному токену из /api/announce) для отзыва через deluser.
 	seedOwners map[string]map[string]string
 
 	wpMu         sync.Mutex
 	watchParties map[string]*wpState
+
+	// История чата, пароли каналов и присутствие пользователей.
+	historyMu        sync.Mutex
+	historyLoaded    bool
+	messages         map[uint32][]ChannelMessage
+	messagesLoaded   map[uint32]bool
+	channelPasswords map[uint32]string
+	presence         map[string]presenceEntry
+
+	// Отслеживание исчезновения каналов и одноразовые таймеры очистки.
+	channelTracker channelCleanupTracker
 }
 
 func main() {
@@ -348,30 +398,36 @@ func main() {
 	}
 
 	s := &fileServer{
-		token:            token,
-		uploadsDir:       uploadsDir,
-		baseDir:          base,
-		ttl:              *ttl,
-		configPath:       cfgPath,
-		maxStorageMB:     maxStorageMB,
-		publicIP:         srvCfg.PublicIP,
-		mumblePort:       srvCfg.MumblePort,
-		mtxPort:          srvCfg.MTXPort,
-		filePort:         srvCfg.FilePort,
-		mumblePass:       srvCfg.MumblePass,
-		autoStartServers: srvCfg.AutoStartServers,
-		certPath:         certPath,
-		keyPath:          keyPath,
-		users:            srvCfg.Users,
-		invites:          srvCfg.Invites,
-		files:            make(map[string]*FileMeta),
-		seeds:            make(map[string]map[string]time.Time),
-		seedOwners:       make(map[string]map[string]string),
-		watchParties:     make(map[string]*wpState),
-		restartCh:        make(chan struct{}, 1),
+		token:             token,
+		uploadsDir:        uploadsDir,
+		baseDir:           base,
+		ttl:               *ttl,
+		configPath:        cfgPath,
+		maxStorageMB:      maxStorageMB,
+		publicIP:          srvCfg.PublicIP,
+		mumblePort:        srvCfg.MumblePort,
+		mtxPort:           srvCfg.MTXPort,
+		filePort:          srvCfg.FilePort,
+		mumblePass:        srvCfg.MumblePass,
+		autoStartServers:  srvCfg.AutoStartServers,
+		channelCleanupMin: srvCfg.ChannelCleanupMin,
+		certPath:          certPath,
+		keyPath:           keyPath,
+		users:             srvCfg.Users,
+		invites:           srvCfg.Invites,
+		files:             make(map[string]*FileMeta),
+		retired:           make(map[string]*FileMeta),
+		seeds:             make(map[string]map[string]time.Time),
+		seedOwners:        make(map[string]map[string]string),
+		watchParties:      make(map[string]*wpState),
+		restartCh:         make(chan struct{}, 1),
 	}
 	s.loadMeta()
 	s.enforceStorageLimit()
+	// Осиротевшие данные каналов, не подтверждённые клиентами после запуска,
+	// ставятся на очистку по тому же таймеру (клиент отменит её, когда пришлёт
+	// актуальный список каналов).
+	s.startChannelCleanupOnStartup()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -423,10 +479,12 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleRegister(w, r)
 		return
 	}
-	if !s.authorized(r) {
+	owner, ok := s.authenticate(r)
+	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	s.recordPresence(owner, r)
 
 	switch {
 	case r.URL.Path == "/api/upload":
@@ -441,6 +499,20 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleFiles(w, r)
+	case r.URL.Path == "/api/messages":
+		s.handleMessages(w, r)
+	case r.URL.Path == "/api/channels":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleChannelRegister(w, r)
+	case r.URL.Path == "/api/channels/active":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleActiveChannels(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/wp/"):
 		s.handleWatchParty(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/meta/"):
@@ -494,6 +566,376 @@ func (s *fileServer) authenticate(r *http.Request) (string, bool) {
 func (s *fileServer) authorized(r *http.Request) bool {
 	_, ok := s.authenticate(r)
 	return ok
+}
+
+// ---------- История чата и защита каналов ----------
+
+// stateDir возвращает папку для хранения истории сообщений и паролей каналов.
+func (s *fileServer) stateDir() string {
+	if base := strings.TrimSpace(s.baseDir); base != "" {
+		return filepath.Join(base, "state")
+	}
+	if up := strings.TrimSpace(s.uploadsDir); up != "" {
+		return filepath.Join(up, "state")
+	}
+	return ""
+}
+
+func validPasswordHash(h string) bool {
+	if len(h) != 64 {
+		return false
+	}
+	for _, r := range h {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ensureHistoryStateLocked инициализирует карты и загружает пароли каналов.
+// Вызывается под historyMu.
+func (s *fileServer) ensureHistoryStateLocked() {
+	if s.messages == nil {
+		s.messages = make(map[uint32][]ChannelMessage)
+	}
+	if s.messagesLoaded == nil {
+		s.messagesLoaded = make(map[uint32]bool)
+	}
+	if s.channelPasswords == nil {
+		s.channelPasswords = make(map[uint32]string)
+	}
+	if s.presence == nil {
+		s.presence = make(map[string]presenceEntry)
+	}
+	if s.historyLoaded {
+		return
+	}
+	s.historyLoaded = true
+	dir := s.stateDir()
+	if dir == "" {
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "channels.json"))
+	if err != nil {
+		return
+	}
+	var stored map[uint32]string
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return
+	}
+	for id, hash := range stored {
+		hash = strings.ToLower(strings.TrimSpace(hash))
+		if id > 0 && validPasswordHash(hash) {
+			s.channelPasswords[id] = hash
+		}
+	}
+}
+
+// loadChannelMessagesLocked подгружает сообщения канала с диска (однократно).
+// Вызывается под historyMu.
+func (s *fileServer) loadChannelMessagesLocked(channelID uint32) {
+	if s.messagesLoaded[channelID] {
+		return
+	}
+	s.messagesLoaded[channelID] = true
+	dir := s.stateDir()
+	if dir == "" {
+		return
+	}
+	path := filepath.Join(dir, "messages", strconv.FormatUint(uint64(channelID), 10)+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var list []ChannelMessage
+	if err := json.Unmarshal(data, &list); err != nil {
+		return
+	}
+	if len(list) > maxChannelMessages {
+		list = append([]ChannelMessage(nil), list[len(list)-maxChannelMessages:]...)
+	}
+	s.messages[channelID] = list
+}
+
+func writeJSONAtomic(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (s *fileServer) persistChannelPasswordsLocked() {
+	dir := s.stateDir()
+	if dir == "" {
+		return
+	}
+	if err := writeJSONAtomic(filepath.Join(dir, "channels.json"), s.channelPasswords); err != nil {
+		log.Printf("не удалось сохранить пароли каналов: %v", err)
+	}
+}
+
+func (s *fileServer) persistChannelMessagesLocked(channelID uint32) {
+	dir := s.stateDir()
+	if dir == "" {
+		return
+	}
+	path := filepath.Join(dir, "messages", strconv.FormatUint(uint64(channelID), 10)+".json")
+	if err := writeJSONAtomic(path, s.messages[channelID]); err != nil {
+		log.Printf("не удалось сохранить историю канала %d: %v", channelID, err)
+	}
+}
+
+// recordPresence сохраняет голосовой канал пользователя из заголовка
+// X-Voice-Channel для подтверждения активного присутствия в канале.
+func (s *fileServer) recordPresence(owner string, r *http.Request) {
+	raw := strings.TrimSpace(r.Header.Get("X-Voice-Channel"))
+	if raw == "" {
+		return
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return
+	}
+	s.historyMu.Lock()
+	s.ensureHistoryStateLocked()
+	s.presence[owner] = presenceEntry{ChannelID: uint32(v), Seen: time.Now()}
+	s.historyMu.Unlock()
+}
+
+// channelAccessAllowed проверяет доступ к истории/файлам канала:
+// корневой и незащищённый канал доступны всем, защищённый — при верном
+// X-Channel-Password (пароль или его SHA-256) либо активном присутствии
+// пользователя в этом канале.
+func (s *fileServer) channelAccessAllowed(r *http.Request, channelID uint32) bool {
+	if channelID == 0 {
+		return true
+	}
+	owner, _ := s.authenticate(r)
+	got := strings.TrimSpace(r.Header.Get("X-Channel-Password"))
+	gotHash := ""
+	if got != "" {
+		sum := sha256.Sum256([]byte(got))
+		gotHash = hex.EncodeToString(sum[:])
+	}
+
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	s.ensureHistoryStateLocked()
+	stored := strings.ToLower(strings.TrimSpace(s.channelPasswords[channelID]))
+	if stored == "" {
+		return true
+	}
+	if got != "" {
+		gotLower := strings.ToLower(got)
+		if subtle.ConstantTimeCompare([]byte(gotLower), []byte(stored)) == 1 ||
+			(gotHash != "" && subtle.ConstantTimeCompare([]byte(gotHash), []byte(stored)) == 1) {
+			return true
+		}
+	}
+	if p, ok := s.presence[owner]; ok && p.ChannelID == channelID && time.Since(p.Seen) <= presenceTTL {
+		return true
+	}
+	return false
+}
+
+// handleChannelRegister сохраняет хэш пароля защищённого канала.
+func (s *fileServer) handleChannelRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ChannelID    uint32 `json:"channel_id"`
+		PasswordHash string `json:"password_hash"`
+		Password     string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if req.ChannelID == 0 {
+		http.Error(w, "bad channel", http.StatusBadRequest)
+		return
+	}
+	hash := strings.ToLower(strings.TrimSpace(req.PasswordHash))
+	if hash == "" && req.Password != "" {
+		sum := sha256.Sum256([]byte(req.Password))
+		hash = hex.EncodeToString(sum[:])
+	}
+	if !validPasswordHash(hash) {
+		http.Error(w, "bad password_hash", http.StatusBadRequest)
+		return
+	}
+	s.historyMu.Lock()
+	s.ensureHistoryStateLocked()
+	s.channelPasswords[req.ChannelID] = hash
+	s.persistChannelPasswordsLocked()
+	s.historyMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if rs := []rune(s); len(rs) > limit {
+		return string(rs[:limit])
+	}
+	return s
+}
+
+// handleMessages обслуживает GET/POST /api/messages?channel=<id>.
+func (s *fileServer) handleMessages(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		channelID := uint32(0)
+		if raw := strings.TrimSpace(r.URL.Query().Get("channel")); raw != "" {
+			parsed, err := strconv.ParseUint(raw, 10, 32)
+			if err != nil {
+				http.Error(w, "bad channel", http.StatusBadRequest)
+				return
+			}
+			channelID = uint32(parsed)
+		}
+		if !s.channelAccessAllowed(r, channelID) {
+			http.Error(w, "channel password required", http.StatusForbidden)
+			return
+		}
+		s.historyMu.Lock()
+		s.ensureHistoryStateLocked()
+		s.loadChannelMessagesLocked(channelID)
+		list := s.messages[channelID]
+		out := make([]ChannelMessage, len(list))
+		copy(out, list)
+		s.historyMu.Unlock()
+		sort.SliceStable(out, func(i, j int) bool {
+			if out[i].Time.Equal(out[j].Time) {
+				return out[i].ID < out[j].ID
+			}
+			return out[i].Time.Before(out[j].Time)
+		})
+		writeJSON(w, http.StatusOK, out)
+
+	case http.MethodPost:
+		var msg ChannelMessage
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&msg); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		channelID := uint32(0)
+		if raw := strings.TrimSpace(r.URL.Query().Get("channel")); raw != "" {
+			parsed, err := strconv.ParseUint(raw, 10, 32)
+			if err != nil {
+				http.Error(w, "bad channel", http.StatusBadRequest)
+				return
+			}
+			channelID = uint32(parsed)
+		} else {
+			channelID = msg.ChannelID
+		}
+		if !s.channelAccessAllowed(r, channelID) {
+			http.Error(w, "channel password required", http.StatusForbidden)
+			return
+		}
+		msg.ChannelID = channelID
+		msg.Sender = truncateRunes(strings.TrimSpace(msg.Sender), 64)
+		if msg.Sender == "" {
+			msg.Sender = "Пользователь"
+		}
+		msg.Kind = strings.ToLower(strings.TrimSpace(msg.Kind))
+		switch msg.Kind {
+		case "text", "file", "video", "image":
+		default:
+			msg.Kind = "text"
+		}
+		msg.Text = truncateRunes(msg.Text, 4000)
+		if msg.Kind == "text" && strings.TrimSpace(msg.Text) == "" {
+			http.Error(w, "empty message", http.StatusBadRequest)
+			return
+		}
+		if msg.Kind != "text" && msg.FileID == "" {
+			http.Error(w, "file id required", http.StatusBadRequest)
+			return
+		}
+		if msg.FileID != "" && !validID(msg.FileID) {
+			http.Error(w, "bad file id", http.StatusBadRequest)
+			return
+		}
+		msg.FileKind = strings.ToLower(strings.TrimSpace(msg.FileKind))
+		if msg.FileKind == "" && (msg.Kind == "video" || msg.Kind == "image") {
+			msg.FileKind = msg.Kind
+		}
+		if msg.FileName != "" {
+			msg.FileName = truncateRunes(sanitizeName(msg.FileName), 200)
+		}
+		if msg.ID == "" || !validID(msg.ID) {
+			msg.ID = randomID()
+		}
+		if msg.Time.IsZero() {
+			msg.Time = time.Now().UTC()
+		} else {
+			msg.Time = msg.Time.UTC()
+		}
+
+		s.historyMu.Lock()
+		s.ensureHistoryStateLocked()
+		s.loadChannelMessagesLocked(channelID)
+		list := s.messages[channelID]
+		saved := msg
+		duplicate := false
+		for i := len(list) - 1; i >= 0 && i >= len(list)-40; i-- {
+			old := list[i]
+			if old.ID == msg.ID {
+				saved = old
+				duplicate = true
+				break
+			}
+			if msg.Kind != "text" && msg.FileID != "" && old.FileID == msg.FileID && old.ChannelID == channelID {
+				saved = old
+				duplicate = true
+				break
+			}
+			if msg.Kind == "text" && old.Kind == "text" && old.Sender == msg.Sender &&
+				old.Text == msg.Text && absDuration(old.Time.Sub(msg.Time)) <= messageDedupeWindow {
+				saved = old
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			list = append(list, msg)
+			if len(list) > maxChannelMessages {
+				trimmed := make([]ChannelMessage, maxChannelMessages)
+				copy(trimmed, list[len(list)-maxChannelMessages:])
+				list = trimmed
+			}
+			s.messages[channelID] = list
+			s.persistChannelMessagesLocked(channelID)
+		}
+		s.historyMu.Unlock()
+		writeJSON(w, http.StatusOK, saved)
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }
 
 // p2pToken возвращает производный от мастер-токена и ID файла токен,
@@ -650,6 +1092,10 @@ func (s *fileServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		channelID = uint32(parsed)
 	}
+	if !s.channelAccessAllowed(r, channelID) {
+		http.Error(w, "channel password required", http.StatusForbidden)
+		return
+	}
 	sender := strings.TrimSpace(r.URL.Query().Get("sender"))
 	if rs := []rune(sender); len(rs) > 64 {
 		sender = string(rs[:64])
@@ -731,6 +1177,10 @@ func (s *fileServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		channelID = uint32(parsed)
+	}
+	if !s.channelAccessAllowed(r, channelID) {
+		http.Error(w, "channel password required", http.StatusForbidden)
+		return
 	}
 
 	s.mu.Lock()
@@ -1014,13 +1464,23 @@ func (s *fileServer) handleMeta(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad id", http.StatusBadRequest)
 		return
 	}
-	meta := s.getFile(id)
+	s.mu.Lock()
+	meta := s.files[id]
 	if meta == nil {
+		meta = s.retired[id]
+	}
+	var metaCopy FileMeta
+	haveMeta := meta != nil
+	if haveMeta {
+		metaCopy = *meta
+	}
+	s.mu.Unlock()
+	if !haveMeta {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	writeJSON(w, http.StatusOK, metaResponse{
-		FileMeta: *meta,
+		FileMeta: metaCopy,
 		Seeds:    s.activeSeeds(id),
 		P2PToken: s.p2pToken(id),
 	})
@@ -1110,7 +1570,10 @@ func (s *fileServer) handleAnnounce(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad announce", http.StatusBadRequest)
 		return
 	}
-	if s.getFile(req.ID) == nil {
+	s.mu.Lock()
+	known := s.files[req.ID] != nil || s.retired[req.ID] != nil
+	s.mu.Unlock()
+	if !known {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -1265,6 +1728,29 @@ func (s *fileServer) cleanup() {
 		s.removeFileArtifacts(meta.ID, meta.DiskName)
 		log.Printf("cleanup: удалён %s (%s)", meta.ID, meta.Name)
 	}
+
+	// Освобождаем метаданные удалённых с диска файлов, когда истёк TTL
+	// и никто из P2P-сидов больше не раздаёт файл.
+	s.mu.Lock()
+	for id, meta := range s.retired {
+		if meta == nil || !meta.CreatedAt.Before(cutoff) {
+			continue
+		}
+		live := false
+		for addr, seen := range s.seeds[id] {
+			if qNow.Sub(seen) <= seedTTL {
+				live = true
+				break
+			}
+			delete(s.seeds[id], addr)
+		}
+		if !live {
+			delete(s.retired, id)
+			delete(s.seeds, id)
+			delete(s.seedOwners, id)
+		}
+	}
+	s.mu.Unlock()
 	s.enforceStorageLimit()
 }
 
@@ -1348,6 +1834,7 @@ func (s *fileServer) deleteFileByID(id string) bool {
 	meta := s.files[id]
 	if meta != nil {
 		delete(s.files, id)
+		delete(s.retired, id)
 		delete(s.seeds, id)
 		delete(s.seedOwners, id)
 	}
@@ -1368,6 +1855,7 @@ func (s *fileServer) clearStorage() int {
 	s.mu.Lock()
 	count := len(s.files)
 	s.files = make(map[string]*FileMeta)
+	s.retired = make(map[string]*FileMeta)
 	s.seeds = make(map[string]map[string]time.Time)
 	s.seedOwners = make(map[string]map[string]string)
 	s.mu.Unlock()
@@ -1504,6 +1992,35 @@ func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, 
 		fmt.Fprintln(out, "Все службы перезапущены.")
 	case "stats", "s":
 		_, _ = io.WriteString(out, s.formatStats())
+	case "chanttl":
+		if len(fields) != 2 {
+			fmt.Fprintln(out, "Использование: chanttl <минуты> | off")
+			return
+		}
+		arg := strings.ToLower(strings.TrimSpace(fields[1]))
+		minutes := 0
+		if arg == "off" || arg == "выкл" {
+			minutes = -1
+		} else {
+			n, err := strconv.Atoi(arg)
+			if err != nil || n < 0 {
+				fmt.Fprintln(out, "Ошибка: укажите минуты >= 0 или off")
+				return
+			}
+			minutes = n
+		}
+		saveErr := s.setChannelCleanupMin(minutes)
+		switch {
+		case minutes < 0:
+			fmt.Fprintln(out, "Автоудаление исчезнувших каналов отключено.")
+		case minutes == 0:
+			fmt.Fprintln(out, "Исчезнувшие каналы удаляются сразу.")
+		default:
+			fmt.Fprintf(out, "Автоудаление исчезнувших каналов: через %d мин.\n", minutes)
+		}
+		if saveErr != nil {
+			fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
+		}
 	case "limit", "max":
 		if len(fields) != 2 {
 			fmt.Fprintln(out, "Использование: limit <МБ> (0 — без лимита)")
@@ -1748,6 +2265,7 @@ func consoleHelp() string {
 		"  startall / stopall / restart     — запуск, остановка и перезапуск всех служб\n" +
 		"  stats, s                         — онлайн, активные просмотры и хранилище\n" +
 		"  limit <МБ>, max <МБ>             — установить лимит хранения (0 — без лимита)\n" +
+		"  chanttl <минуты> | off           — автоудаление истории/файлов исчезнувших каналов\n" +
 		"  clear                            — удалить все файлы и очистить хранилище\n" +
 		"  del <ID>                         — удалить файл по ID\n" +
 		"  setip <IP или домен>             — сохранить внешний IP сервера\n" +
@@ -1772,6 +2290,21 @@ func (s *fileServer) setStorageLimit(mb int64) error {
 
 	saveErr := s.saveConfig()
 	s.enforceStorageLimit()
+	return saveErr
+}
+
+// setChannelCleanupMin сохраняет таймер очистки исчезнувших каналов
+// (0 — сразу, отрицательное значение — отключено) и пересчитывает таймеры.
+func (s *fileServer) setChannelCleanupMin(minutes int) error {
+	if minutes < -1 {
+		minutes = -1
+	}
+	s.cfgMu.Lock()
+	s.channelCleanupMin = minutes
+	snap := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
+	saveErr := s.persistConfigSnapshot(snap)
+	s.rescheduleChannelCleanups()
 	return saveErr
 }
 
@@ -2062,16 +2595,17 @@ func (s *fileServer) configSnapshotLocked() serverConfig {
 	maxStorageMB := s.maxStorageMB
 	s.mu.Unlock()
 	return serverConfig{
-		Token:            s.token,
-		MaxStorageMB:     maxStorageMB,
-		PublicIP:         s.publicIP,
-		MumblePort:       s.mumblePortOrDefault(),
-		MTXPort:          s.mtxPortOrDefault(),
-		FilePort:         s.filePortOrDefault(),
-		MumblePass:       s.mumblePass,
-		AutoStartServers: s.autoStartServers,
-		Users:            cloneUsers(s.users),
-		Invites:          cloneInvites(s.invites),
+		Token:             s.token,
+		MaxStorageMB:      maxStorageMB,
+		PublicIP:          s.publicIP,
+		MumblePort:        s.mumblePortOrDefault(),
+		MTXPort:           s.mtxPortOrDefault(),
+		FilePort:          s.filePortOrDefault(),
+		MumblePass:        s.mumblePass,
+		AutoStartServers:  s.autoStartServers,
+		ChannelCleanupMin: s.channelCleanupMin,
+		Users:             cloneUsers(s.users),
+		Invites:           cloneInvites(s.invites),
 	}
 }
 
@@ -2617,12 +3151,13 @@ func updateMediaMTXUsers(path string, users map[string]*serverUser) error {
 // loadServerConfig читает fileserver.json (при отсутствии/ошибке возвращает настройки по умолчанию).
 func loadServerConfig(path string) serverConfig {
 	cfg := serverConfig{
-		MumblePort:       defaultMumblePort,
-		MTXPort:          defaultMTXPort,
-		FilePort:         defaultFilePort,
-		AutoStartServers: true,
-		Users:            make(map[string]*serverUser),
-		Invites:          make(map[string]*serverInvite),
+		MumblePort:        defaultMumblePort,
+		MTXPort:           defaultMTXPort,
+		FilePort:          defaultFilePort,
+		AutoStartServers:  true,
+		ChannelCleanupMin: defaultChannelCleanupMin,
+		Users:             make(map[string]*serverUser),
+		Invites:           make(map[string]*serverInvite),
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -2630,16 +3165,20 @@ func loadServerConfig(path string) serverConfig {
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return serverConfig{
-			MumblePort:       defaultMumblePort,
-			MTXPort:          defaultMTXPort,
-			FilePort:         defaultFilePort,
-			AutoStartServers: true,
-			Users:            make(map[string]*serverUser),
-			Invites:          make(map[string]*serverInvite),
+			MumblePort:        defaultMumblePort,
+			MTXPort:           defaultMTXPort,
+			FilePort:          defaultFilePort,
+			AutoStartServers:  true,
+			ChannelCleanupMin: defaultChannelCleanupMin,
+			Users:             make(map[string]*serverUser),
+			Invites:           make(map[string]*serverInvite),
 		}
 	}
 	if cfg.MaxStorageMB < 0 {
 		cfg.MaxStorageMB = 0
+	}
+	if cfg.ChannelCleanupMin < -1 {
+		cfg.ChannelCleanupMin = -1
 	}
 	cfg.PublicIP = strings.TrimSpace(cfg.PublicIP)
 	cfg.MumblePass = strings.TrimSpace(cfg.MumblePass)

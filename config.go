@@ -140,6 +140,10 @@ type Config struct {
 	// Геометрия окна mpv при просмотре стримов экрана: "WxH+X+Y".
 	StreamWindowGeometry string `json:"stream_window_geometry,omitempty"`
 
+	// Ограничения скорости P2P/файлов в КБ/с. 0 — без ограничений.
+	DownloadLimitKBps int `json:"download_limit_kbps,omitempty"`
+	UploadLimitKBps   int `json:"upload_limit_kbps,omitempty"`
+
 	// Серверы (панель серверов слева) и активный сервер.
 	Servers        []ServerEntry `json:"Servers"`
 	ActiveServerID string        `json:"ActiveServerID"`
@@ -175,6 +179,10 @@ type Config struct {
 	SettingsWinH    int     `json:"SettingsWinH"`    // по умолчанию 520
 	ServerWinW      int     `json:"ServerWinW"`      // по умолчанию 680
 	ServerWinH      int     `json:"ServerWinH"`      // по умолчанию 600
+
+	// Размер окна выбора файла; 0 — использовать размер Fyne по умолчанию.
+	FileDialogW int `json:"FileDialogW,omitempty"`
+	FileDialogH int `json:"FileDialogH,omitempty"`
 }
 
 // DefaultConfig возвращает настройки по умолчанию.
@@ -359,6 +367,13 @@ func normalizeConfig(c *Config) {
 	c.StreamAudioDevice = strings.TrimSpace(c.StreamAudioDevice)
 	c.StreamWindowGeometry = strings.TrimSpace(c.StreamWindowGeometry)
 
+	if c.DownloadLimitKBps < 0 {
+		c.DownloadLimitKBps = 0
+	}
+	if c.UploadLimitKBps < 0 {
+		c.UploadLimitKBps = 0
+	}
+
 	// Серверы: при первом запуске (или миграции старого config.json)
 	// создаём запись из текущих MumbleAddr/MediaMTXIP.
 	if len(c.Servers) == 0 {
@@ -499,6 +514,10 @@ func normalizeConfig(c *Config) {
 	}
 	if c.ServerWinH < 320 {
 		c.ServerWinH = def.ServerWinH
+	}
+	if c.FileDialogW < fileDialogMinW || c.FileDialogH < fileDialogMinH {
+		c.FileDialogW = 0
+		c.FileDialogH = 0
 	}
 }
 

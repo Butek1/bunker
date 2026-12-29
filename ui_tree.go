@@ -43,14 +43,49 @@ func newNodeRow() *nodeRow {
 }
 
 func (r *nodeRow) Tapped(*fyne.PointEvent) {
-	if r.tree != nil && r.uid != "" {
+	if r.tree == nil || r.uid == "" {
+		return
+	}
+	r.tree.Select(r.uid)
+	if r.app != nil {
+		r.app.applySelection(r.uid)
+		r.app.openNodeChat(r.uid)
+	}
+}
+
+// DoubleTapped выполняет реальный голосовой переход в выбранный канал
+// (аналог кнопки «Войти в комнату»). Чат переключится в applyRoster при смене
+// голосового канала.
+func (r *nodeRow) DoubleTapped(*fyne.PointEvent) {
+	if r.app == nil || r.uid == "" {
+		return
+	}
+	if r.tree != nil {
 		r.tree.Select(r.uid)
 	}
+	r.app.applySelection(r.uid)
+	r.app.joinSelectedRoom()
 }
 
 func (r *nodeRow) TappedSecondary(e *fyne.PointEvent) {
 	if r.app != nil && r.uid != "" {
 		r.app.showContextMenu(r.uid, e.AbsolutePosition)
+	}
+}
+
+// openNodeChat открывает текстовый чат канала (или корня) по клику в дереве,
+// не изменяя голосовое подключение.
+func (a *App) openNodeChat(uid string) {
+	if a == nil {
+		return
+	}
+	switch {
+	case uid == freeNodeID:
+		a.setChatChannel(0)
+	case strings.HasPrefix(uid, chanNodePref):
+		if chID, ok := parseNodeID(uid, chanNodePref); ok {
+			a.setChatChannel(chID)
+		}
 	}
 }
 
@@ -303,6 +338,41 @@ func (a *App) applyRoster(r *Roster) {
 	if r == nil {
 		r = emptyRoster()
 	}
+	// Отслеживаем исчезновение каналов из дерева Mumble: их локальная история
+	// больше не нужна, открытый чат переключается на корень, а сервер получает
+	// актуальный список каналов для отложенной очистки. P2P-загрузки не трогаем.
+	connectedNow := a.mumble != nil && a.mumble.IsConnected()
+	if connectedNow {
+		current := make(map[uint32]bool, len(r.Channels))
+		ids := make([]uint32, 0, len(r.Channels))
+		for _, ch := range r.Channels {
+			if ch.ID > 0 {
+				current[ch.ID] = true
+				ids = append(ids, ch.ID)
+			}
+		}
+		if a.knownChannelIDs != nil {
+			for id := range a.knownChannelIDs {
+				if !current[id] {
+					delete(a.chatHistory, id)
+					delete(a.channelLocked, id)
+					if a.viewedChannelID == id {
+						a.setChatChannel(0)
+					}
+				}
+			}
+		}
+		a.knownChannelIDs = current
+		if a.viewedChannelID != 0 && !current[a.viewedChannelID] {
+			delete(a.chatHistory, a.viewedChannelID)
+			a.setChatChannel(0)
+		}
+		if a.p2p != nil {
+			a.p2p.SetActiveChannels(ids)
+		}
+	} else if a.p2p != nil {
+		a.p2p.ClearActiveChannels()
+	}
 	a.roster = r
 
 	// Закрываем окна чужих стримов, которые уже завершились.
@@ -316,13 +386,26 @@ func (a *App) applyRoster(r *Roster) {
 		a.streamer.SyncActiveStreams(streamingNicks)
 	}
 
-	// Чат показывает текущий канал пользователя: при переходе в другую комнату
-	// (или возврате в корневое лобби) заголовок и лента обновляются автоматически.
+	// Голосовой канал отличается от просматриваемого чата: чат переключается
+	// автоматически только при смене голосового канала, а ручной просмотр
+	// другого канала через контекстное меню не сбрасывается.
 	selfCh := uint32(0)
 	if u, ok := r.Users[r.SelfSession]; ok {
 		selfCh = u.ChannelID
 	}
-	a.setChatChannel(selfCh)
+	if a.p2p != nil {
+		a.p2p.SetVoiceChannel(selfCh)
+	}
+	voiceChanged := !a.voiceChannelKnown || selfCh != a.voiceChannelID
+	a.voiceChannelKnown = true
+	a.voiceChannelID = selfCh
+	if voiceChanged {
+		// Вход в голосовой канал подтверждает присутствие — снимаем блокировку чата.
+		if selfCh != 0 {
+			delete(a.channelLocked, selfCh)
+		}
+		a.setChatChannel(selfCh)
+	}
 
 	a.tree.Refresh()
 
@@ -620,6 +703,15 @@ func (a *App) showContextMenu(uid string, pos fyne.Position) {
 
 	case uid == freeNodeID || strings.HasPrefix(uid, chanNodePref):
 		roomName := a.selectedRoom
+		if uid == freeNodeID {
+			items = append(items, fyne.NewMenuItem("Открыть чат канала", func() {
+				a.setChatChannel(0)
+			}))
+		} else if chID, ok := parseNodeID(uid, chanNodePref); ok {
+			items = append(items, fyne.NewMenuItem("Открыть чат канала", func() {
+				a.setChatChannel(chID)
+			}))
+		}
 		joinItem := fyne.NewMenuItem("Войти в комнату", func() {
 			if roomName != "" {
 				a.joinRoom(roomName)
@@ -657,9 +749,15 @@ func (a *App) showCreateRoomDialog() {
 	}
 	entry := widget.NewEntry()
 	entry.SetPlaceHolder("Например: Игровая")
+	passwordEntry := widget.NewPasswordEntry()
+	passwordEntry.SetPlaceHolder("Необязательно: защитит канал паролем")
+	permanentCheck := widget.NewCheck("Постоянный канал", nil)
 	content := container.NewVBox(
 		widget.NewLabel("Название комнаты:"),
 		entry,
+		widget.NewLabel("Пароль канала:"),
+		passwordEntry,
+		permanentCheck,
 	)
 
 	var dlg *dialog.ConfirmDialog
@@ -677,13 +775,21 @@ func (a *App) showCreateRoomDialog() {
 			a.setStatusNote("Ошибка: название комнаты не может быть пустым", true)
 			return
 		}
-		a.joinRoom(name)
+		// По умолчанию комната временная; отмеченный чекбокс делает её постоянной.
+		a.joinRoomWithMode(name, !permanentCheck.Checked, strings.TrimSpace(passwordEntry.Text))
 	}, a.win)
 	dlg.Show()
 	a.win.Canvas().Focus(entry)
 }
 
 func (a *App) joinRoom(name string) {
+	a.joinRoomWithMode(name, true)
+}
+
+// joinRoomWithMode переходит в комнату или создаёт её; temporary определяет
+// значение Temporary в protobuf ChannelState при создании. Необязательный
+// password включает защиту канала (Access Token + ACL).
+func (a *App) joinRoomWithMode(name string, temporary bool, password ...string) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return
@@ -692,13 +798,26 @@ func (a *App) joinRoom(name string) {
 		a.setStatusNote("Ошибка: сначала войдите в сеть", true)
 		return
 	}
+	pass := ""
+	if len(password) > 0 {
+		pass = strings.TrimSpace(password[0])
+	}
+	// Для уже существующего защищённого канала используем сохранённый пароль.
+	if pass == "" && a.p2p != nil {
+		for _, ch := range a.roster.Channels {
+			if ch.Name == name && ch.ID != 0 {
+				pass = a.p2p.ChannelPassword(ch.ID)
+				break
+			}
+		}
+	}
 	note := fmt.Sprintf("Переход в комнату «%s»…", name)
 	a.statusNote = note
 	a.statusNoteErr = false
 	a.pendingJoinNote = note
 	a.updateStatus()
 
-	if err := a.mumble.JoinOrCreateChannel(name); err != nil {
+	if err := a.mumble.JoinOrCreateChannel(name, temporary, pass); err != nil {
 		a.setStatusNote("Ошибка: "+err.Error(), true)
 	}
 }

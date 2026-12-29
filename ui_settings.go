@@ -45,6 +45,7 @@ func (a *App) buildSettingsWindow() {
 		"mic":     a.buildMicSettingsPage(),
 		"output":  a.buildOutputSettingsPage(),
 		"stream":  a.buildStreamSettingsPage(),
+		"network": a.buildNetworkSettingsPage(),
 		"updates": a.buildUpdateSettingsPage(),
 	}
 	a.settingsSection = "mic"
@@ -75,6 +76,7 @@ func (a *App) buildSettingsNav() fyne.CanvasObject {
 		{"mic", "Исходящий звук (Микрофон)"},
 		{"output", "Входящий звук (Вывод)"},
 		{"stream", "Стрим экрана"},
+		{"network", "Скорость сети"},
 		{"updates", "Обновления"},
 	}
 	for _, s := range sections {
@@ -85,7 +87,8 @@ func (a *App) buildSettingsNav() fyne.CanvasObject {
 		a.settingsNavBtns[id] = btn
 		nav.Add(btn)
 	}
-	return nav
+	version := mutedLabel("Версия: Bunker " + displayVersion(AppVersion))
+	return container.NewBorder(nil, version, nil, nil, nav)
 }
 
 // selectSettingsSection переключает правую часть окна настроек.
@@ -773,6 +776,86 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 		mutedLabel("Изменения применяются при следующем запуске стрима."),
 	)
 	return content
+}
+
+// ---------- Раздел «Скорость сети» ----------
+
+func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
+	parseLimit := func(text string) (int, error) {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return 0, nil
+		}
+		v, err := strconv.Atoi(text)
+		if err != nil {
+			return 0, fmt.Errorf("введите целое число КБ/с")
+		}
+		if v < 0 {
+			v = 0
+		}
+		if v > 10_000_000 {
+			v = 10_000_000
+		}
+		return v, nil
+	}
+
+	dlEntry := widget.NewEntry()
+	dlEntry.SetText(strconv.Itoa(a.cfg.DownloadLimitKBps))
+	dlEntry.SetPlaceHolder("0")
+	ulEntry := widget.NewEntry()
+	ulEntry.SetText(strconv.Itoa(a.cfg.UploadLimitKBps))
+	ulEntry.SetPlaceHolder("0")
+
+	statusLabel := widget.NewLabel("")
+	statusLabel.Importance = widget.LowImportance
+	applyBtn := widget.NewButton("Применить", func() {
+		dl, err := parseLimit(dlEntry.Text)
+		if err != nil {
+			statusLabel.SetText("Скачивание: " + err.Error())
+			return
+		}
+		ul, err := parseLimit(ulEntry.Text)
+		if err != nil {
+			statusLabel.SetText("Раздача: " + err.Error())
+			return
+		}
+		a.cfg.DownloadLimitKBps = dl
+		a.cfg.UploadLimitKBps = ul
+		if a.p2p != nil {
+			a.p2p.SetDownloadLimitKBps(dl)
+			a.p2p.SetUploadLimitKBps(ul)
+		}
+		a.saveConfig()
+		dlEntry.SetText(strconv.Itoa(dl))
+		ulEntry.SetText(strconv.Itoa(ul))
+		statusLabel.SetText(fmt.Sprintf("Лимиты применены: скачивание %s, раздача %s", formatKBps(dl), formatKBps(ul)))
+	})
+	// Enter в поле также применяет настройки.
+	dlEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
+	ulEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
+
+	content := container.NewVBox(
+		sectionTitle("Скорость сети"),
+		mutedLabel("Ограничение скорости скачивания файлов и P2P-раздачи. Укажите значение в КБ/с; 0 = без ограничений."),
+		widget.NewLabel("Скачивание (КБ/с):"),
+		dlEntry,
+		widget.NewLabel("Раздача P2P (КБ/с):"),
+		ulEntry,
+		applyBtn,
+		statusLabel,
+		mutedLabel("Лимит применяется сразу и сохраняется в config.json."),
+	)
+	return content
+}
+
+func formatKBps(kbps int) string {
+	if kbps <= 0 {
+		return "без ограничений"
+	}
+	if kbps >= 1024 {
+		return fmt.Sprintf("%.2f МБ/с (%d КБ/с)", float64(kbps)/1024.0, kbps)
+	}
+	return fmt.Sprintf("%d КБ/с", kbps)
 }
 
 // ---------- Раздел «Обновления» ----------

@@ -568,5 +568,9 @@ func (s *fileServer) formatStatus() string {
 			fmt.Fprintf(&b, "%s: остановлен | PID: — | порт: %d\n", st.Name, port)
 		}
 	}
+	for _, line := range s.channelCleanupStatusLines() {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
 	return b.String()
 }
