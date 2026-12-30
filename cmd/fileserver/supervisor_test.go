@@ -241,7 +241,18 @@ func TestSetupWizardConfiguresAllServicesAndPrintsInvite(t *testing.T) {
 	srv.token = ""
 	filePort := freeTCPPort(t)
 
-	input := fmt.Sprintf("203.0.113.10\n64739\n18554\n%d\nSecretPass42\n512\n", filePort)
+	type supwCall struct {
+		exe  string
+		args []string
+		dir  string
+	}
+	var supwCalls []supwCall
+	srv.commandRunner = func(exe string, args []string, dir string) ([]byte, error) {
+		supwCalls = append(supwCalls, supwCall{exe: exe, args: append([]string(nil), args...), dir: dir})
+		return nil, nil
+	}
+
+	input := fmt.Sprintf("203.0.113.10\n64739\n18554\n%d\nSecretPass42\nSuperAdmin42\n512\n", filePort)
 	var out bytes.Buffer
 	srv.executeConsoleCommandWithInput("setup", &out, strings.NewReader(input))
 	text := out.String()
@@ -250,6 +261,21 @@ func TestSetupWizardConfiguresAllServicesAndPrintsInvite(t *testing.T) {
 	}
 	if !strings.Contains(text, "Пароль Mumble: SecretPass42") {
 		t.Fatalf("пароль Mumble не выведен: %s", text)
+	}
+	if len(supwCalls) != 1 {
+		t.Fatalf("ожидался один вызов -supw, получено %d: %+v", len(supwCalls), supwCalls)
+	}
+	call := supwCalls[0]
+	if filepath.Base(call.exe) != "mumble-server.exe" {
+		t.Fatalf("неверный бинарник для -supw: %q", call.exe)
+	}
+	joined := strings.Join(call.args, " ")
+	if !strings.Contains(joined, "-ini ") || !strings.Contains(joined, "-supw SuperAdmin42") {
+		t.Fatalf("неверные аргументы -supw: %v", call.args)
+	}
+	rawCfg, _ := os.ReadFile(filepath.Join(dir, "fileserver.json"))
+	if strings.Contains(string(rawCfg), "SuperAdmin42") || strings.Contains(string(rawCfg), "superuser") {
+		t.Fatalf("пароль SuperUser сохранился в fileserver.json: %s", rawCfg)
 	}
 
 	cfg := loadServerConfig(filepath.Join(dir, "fileserver.json"))
@@ -323,14 +349,19 @@ func TestSetupWizardConfiguresAllServicesAndPrintsInvite(t *testing.T) {
 	}
 }
 
-func TestSetupWizardDefaultsAndGeneratedPassword(t *testing.T) {
+func TestSetupWizardDefaultsAndEmptyPasswords(t *testing.T) {
 	srv, dir, _ := newServiceTestServer(t)
 	filePort := freeTCPPort(t)
 	srv.filePort = filePort
 	srv.token = ""
+	runnerCalled := false
+	srv.commandRunner = func(exe string, args []string, dir string) ([]byte, error) {
+		runnerCalled = true
+		return nil, nil
+	}
 
-	// IP задан, порты и лимит — по Enter (значения по умолчанию), пароль — Enter (генерация).
-	input := "198.51.100.7\n\n\n\n\n\n"
+	// IP задан, порты, пароли и лимит — по Enter (значения по умолчанию).
+	input := "198.51.100.7\n" + strings.Repeat("\n", 6)
 	var out bytes.Buffer
 	srv.executeConsoleCommandWithInput("setup", &out, strings.NewReader(input))
 
@@ -344,14 +375,14 @@ func TestSetupWizardDefaultsAndGeneratedPassword(t *testing.T) {
 		cfg.FilePort != filePort {
 		t.Fatalf("значения по умолчанию не применены: %+v", cfg)
 	}
-	if len(cfg.MumblePass) != 12 {
-		t.Fatalf("пароль Mumble по Enter должен быть 12 символов, получен %q", cfg.MumblePass)
+	if cfg.MumblePass != "" {
+		t.Fatalf("пустой ввод должен оставлять Mumble без пароля, получен %q", cfg.MumblePass)
 	}
 	if cfg.MaxStorageMB != 0 {
 		t.Fatalf("лимит по умолчанию должен быть 0: %d", cfg.MaxStorageMB)
 	}
-	if !strings.Contains(out.String(), cfg.MumblePass) {
-		t.Fatalf("сгенерированный пароль не выведен в консоль: %s", out.String())
+	if runnerCalled {
+		t.Fatal("-supw не должен вызываться без пароля SuperUser")
 	}
 }
 

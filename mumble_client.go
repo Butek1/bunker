@@ -72,6 +72,9 @@ type ChatMessage struct {
 	Text      string // текст сообщения, очищенный от HTML-тегов
 	Time      time.Time
 	IsSelf    bool
+	// Synced — клиентский признак: сообщение подтверждено серверной историей.
+	// Не передаётся на сервер и не сериализуется в JSON.
+	Synced bool `json:"-"`
 
 	// Поля файлового вложения (Kind == "file").
 	FileID   string
@@ -233,6 +236,13 @@ type MumbleClient struct {
 	outMu    sync.Mutex
 	outgoing *outgoingPipe
 
+	// Оптимизация голосовой связи для мобильного/нестабильного интернета.
+	voiceMu            sync.Mutex
+	audioBitrateKbps   int  // целевой битрейт Opus (16..96)
+	audioPacketMs      int  // длительность исходящего пакета (10/20/40 мс)
+	forceTCPAudio      bool // голос только поверх TLS/TCP
+	serverMaxBandwidth int  // MaxBandwidth сервера в бит/с; 0 = неизвестно
+
 	stateMu             sync.RWMutex
 	roster              *Roster
 	selfSession         uint32
@@ -260,8 +270,126 @@ func NewMumbleClient(audio *AudioEngine) *MumbleClient {
 	return &MumbleClient{
 		audio:            audio,
 		status:           UserStatusOnline,
+		audioBitrateKbps: 40,
+		audioPacketMs:    20,
 		commentRequested: make(map[uint32]string),
 	}
+}
+
+// effectiveAudioBitrateKbps вычисляет эффективный битрейт Opus с учётом
+// серверного ограничения MaxBandwidth (бит/с). 0 — ограничение неизвестно.
+func effectiveAudioBitrateKbps(configuredKbps, maxBandwidthBps int) int {
+	kbps := clampInt(configuredKbps, 16, 96)
+	if maxBandwidthBps > 0 {
+		if limit := maxBandwidthBps / 1000; limit < kbps {
+			kbps = limit
+		}
+	}
+	if kbps < 6 {
+		kbps = 6
+	}
+	if kbps > 96 {
+		kbps = 96
+	}
+	return kbps
+}
+
+// audioEncodingLocked возвращает битрейт (бит/с), максимальный размер
+// полезной нагрузки Opus-пакета и длительность пакета (мс).
+func (m *MumbleClient) audioEncodingLocked() (bitrateBps, dataBytes, packetMs int) {
+	kbps := effectiveAudioBitrateKbps(m.audioBitrateKbps, m.serverMaxBandwidth)
+	packetMs = normalizeAudioPacketMs(m.audioPacketMs)
+	bitrateBps = kbps * 1000
+	dataBytes = kbps * packetMs / 8
+	if dataBytes < 1 {
+		dataBytes = 1
+	}
+	return bitrateBps, dataBytes, packetMs
+}
+
+// SetAudioBitrate задаёт целевой битрейт Opus (16..96 кбит/с). При активном
+// подключении применяется сразу, с учётом серверного MaxBandwidth.
+func (m *MumbleClient) SetAudioBitrate(kbps int) {
+	if m == nil {
+		return
+	}
+	kbps = clampInt(kbps, 16, 96)
+	m.voiceMu.Lock()
+	changed := m.audioBitrateKbps != kbps
+	m.audioBitrateKbps = kbps
+	m.voiceMu.Unlock()
+	if changed {
+		m.applyAudioEncoding()
+	}
+}
+
+// SetAudioPacketMs задаёт длительность исходящего аудиопакета (10/20/40 мс).
+// На лету обновляет параметры gumble; длительность захвата выставляет
+// AudioEngine.SetPacketDurationMs.
+func (m *MumbleClient) SetAudioPacketMs(ms int) {
+	if m == nil {
+		return
+	}
+	ms = normalizeAudioPacketMs(ms)
+	m.voiceMu.Lock()
+	changed := m.audioPacketMs != ms
+	m.audioPacketMs = ms
+	m.voiceMu.Unlock()
+	if changed {
+		m.applyAudioEncoding()
+	}
+}
+
+// SetForceTCPAudio включает принудительный TCP/TLS для голоса. В текущем
+// gumble-форке голос и так идёт только через TLS/TCP, поэтому настройка
+// применяется при следующем подключении (без разрыва активной сессии).
+func (m *MumbleClient) SetForceTCPAudio(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.voiceMu.Lock()
+	m.forceTCPAudio = enabled
+	m.voiceMu.Unlock()
+}
+
+// ForceTCPAudio сообщает, включён ли принудительный TCP/TLS для голоса.
+func (m *MumbleClient) ForceTCPAudio() bool {
+	if m == nil {
+		return false
+	}
+	m.voiceMu.Lock()
+	defer m.voiceMu.Unlock()
+	return m.forceTCPAudio
+}
+
+// applyAudioEncoding применяет битрейт, размер Opus-пакета и интервал к
+// активному gumble-клиенту (в том числе на лету, без переподключения).
+func (m *MumbleClient) applyAudioEncoding() {
+	if m == nil {
+		return
+	}
+	m.voiceMu.Lock()
+	bitrateBps, dataBytes, packetMs := m.audioEncodingLocked()
+	m.voiceMu.Unlock()
+
+	m.mu.Lock()
+	c := m.client
+	connected := m.connected
+	m.mu.Unlock()
+	if !connected || c == nil {
+		return
+	}
+	c.Do(func() {
+		if c.Config != nil {
+			c.Config.SetAudioInterval(time.Duration(packetMs) * time.Millisecond)
+			c.Config.SetAudioDataBytes(dataBytes)
+		}
+		if enc := c.AudioEncoder; enc != nil {
+			if setter, ok := enc.(interface{ SetBitrate(int) }); ok {
+				setter.SetBitrate(bitrateBps)
+			}
+		}
+	})
 }
 
 // SetCallbacks задаёт обработчики событий. Вызывать до Connect().
@@ -435,8 +563,17 @@ func (m *MumbleClient) Connect(addr, nick, mumblePass string) error {
 
 	al := &mumbleAudioListener{mc: m, stop: make(chan struct{})}
 
+	m.voiceMu.Lock()
+	m.serverMaxBandwidth = 0
+	_, dataBytes, packetMs := m.audioEncodingLocked()
+	forceTCP := m.forceTCPAudio
+	m.voiceMu.Unlock()
+
 	cfg := gumble.NewConfig()
 	cfg.Username = nick
+	cfg.AudioInterval = time.Duration(packetMs) * time.Millisecond
+	cfg.AudioDataBytes = dataBytes
+	cfg.ForceTCP = forceTCP
 	if mumblePass != "" {
 		cfg.Password = mumblePass
 	}
@@ -466,6 +603,9 @@ func (m *MumbleClient) Connect(addr, nick, mumblePass string) error {
 		},
 		TextMessage: func(e *gumble.TextMessageEvent) {
 			m.handleTextMessage(e)
+		},
+		ServerConfig: func(e *gumble.ServerConfigEvent) {
+			m.handleServerConfig(e)
 		},
 	})
 
@@ -858,6 +998,13 @@ func (m *MumbleClient) handleConnect(e *gumble.ConnectEvent) {
 	m.connecting = false
 	m.mu.Unlock()
 
+	if e.MaximumBitrate != nil {
+		m.voiceMu.Lock()
+		m.serverMaxBandwidth = *e.MaximumBitrate
+		m.voiceMu.Unlock()
+	}
+	m.applyAudioEncoding()
+
 	// Автоматически регистрируем сертификат нового пользователя на сервере Mumble.
 	e.Client.Do(func() {
 		if e.Client.Self != nil && !e.Client.Self.IsRegistered() {
@@ -902,6 +1049,10 @@ func (m *MumbleClient) handleDisconnect(e *gumble.DisconnectEvent, al *mumbleAud
 	}
 	m.outMu.Unlock()
 
+	m.voiceMu.Lock()
+	m.serverMaxBandwidth = 0
+	m.voiceMu.Unlock()
+
 	m.stateMu.Lock()
 	m.roster = emptyRoster()
 	m.selfSession = 0
@@ -924,6 +1075,20 @@ func (m *MumbleClient) handleDisconnect(e *gumble.DisconnectEvent, al *mumbleAud
 		reason = disconnectReason(e)
 	}
 	m.notifyConnection(false, reason)
+}
+
+// handleServerConfig обновляет серверный лимит MaxBandwidth и применяет
+// параметры кодирования (в т.ч. при получении CodecVersion с энкодером Opus).
+func (m *MumbleClient) handleServerConfig(e *gumble.ServerConfigEvent) {
+	if e == nil {
+		return
+	}
+	if e.MaximumBitrate != nil {
+		m.voiceMu.Lock()
+		m.serverMaxBandwidth = *e.MaximumBitrate
+		m.voiceMu.Unlock()
+	}
+	m.applyAudioEncoding()
 }
 
 // handlePermissionDenied обрабатывает отказ сервера (например, при создании комнаты).

@@ -296,6 +296,12 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		// Будим фоновые циклы и сразу запрашиваем ленту файлов комнаты.
 		a.wakeRoomFeed()
 		go a.pollRoomFeedOnce()
+		// После восстановления соединения продолжаем входящие загрузки и
+		// исходящие отправки, ожидавшие сеть (ручная пауза сохраняется).
+		if a.p2p != nil {
+			a.p2p.ResumeActiveDownloads()
+		}
+		a.resumeWaitingUploads()
 		// После подключения/авто-переподключения оставляем активным не более
 		// одного Watch Party, чтобы в интерфейсе светилась одна кнопка 🍿.
 		a.leaveOtherWatchParties(a.primaryWatchPartyFileID())

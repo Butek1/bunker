@@ -1,6 +1,7 @@
 package gumble
 
 import (
+	"sync"
 	"time"
 )
 
@@ -21,11 +22,20 @@ type Config struct {
 	// handshake. If zero, ClientVersion is used.
 	Version uint32
 
+	// ForceTCP disables UDP audio transport and sends voice only over
+	// TLS/TCP. This fork already tunnels all audio over TLS/TCP; the flag is
+	// preserved for compatibility and future UDP transport support.
+	ForceTCP bool
+
 	// AudioInterval is the interval at which audio packets are sent. Valid
 	// values are: 10ms, 20ms, 40ms, and 60ms.
 	AudioInterval time.Duration
 	// AudioDataBytes is the number of bytes that an audio frame can use.
 	AudioDataBytes int
+
+	// audioMu guards live updates of audio parameters while the outgoing
+	// audio goroutine is encoding packets.
+	audioMu sync.RWMutex
 
 	// The event listeners used when client events are triggered.
 	Listeners      Listeners
@@ -50,8 +60,34 @@ func (c *Config) AttachAudio(l AudioListener) Detacher {
 	return c.AudioListeners.Attach(l)
 }
 
+// SetAudioInterval updates the outgoing audio interval in a thread-safe way.
+func (c *Config) SetAudioInterval(interval time.Duration) {
+	c.audioMu.Lock()
+	c.AudioInterval = interval
+	c.audioMu.Unlock()
+}
+
+// SetAudioDataBytes updates the maximum outgoing audio payload size in a
+// thread-safe way so live bitrate changes do not race with packet encoding.
+func (c *Config) SetAudioDataBytes(n int) {
+	c.audioMu.Lock()
+	c.AudioDataBytes = n
+	c.audioMu.Unlock()
+}
+
+// audioDataBytes returns the current maximum outgoing audio payload size.
+func (c *Config) audioDataBytes() int {
+	c.audioMu.RLock()
+	n := c.AudioDataBytes
+	c.audioMu.RUnlock()
+	return n
+}
+
 // AudioFrameSize returns the appropriate audio frame size, based off of the
 // audio interval.
 func (c *Config) AudioFrameSize() int {
-	return int(c.AudioInterval/AudioDefaultInterval) * AudioDefaultFrameSize
+	c.audioMu.RLock()
+	interval := c.AudioInterval
+	c.audioMu.RUnlock()
+	return int(interval/AudioDefaultInterval) * AudioDefaultFrameSize
 }

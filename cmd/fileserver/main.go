@@ -48,7 +48,7 @@ import (
 
 const (
 	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
-	ServerVersion = "1.0.5"
+	ServerVersion = "1.0.6"
 
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
@@ -281,7 +281,12 @@ type fileServer struct {
 	sup              *processSupervisor
 	procLauncher     processLauncher
 	procRestartDelay time.Duration
+	commandRunner    processCommandRunner
 	restartCh        chan struct{}
+
+	// Пароль SuperUser Mumble хранится только в памяти до применения -supw.
+	pendingSuperUserMu   sync.Mutex
+	pendingSuperUserPass string
 
 	mu    sync.Mutex
 	files map[string]*FileMeta
@@ -298,12 +303,15 @@ type fileServer struct {
 	watchParties map[string]*wpState
 
 	// История чата, пароли каналов и присутствие пользователей.
-	historyMu        sync.Mutex
-	historyLoaded    bool
-	messages         map[uint32][]ChannelMessage
-	messagesLoaded   map[uint32]bool
-	channelPasswords map[uint32]string
-	presence         map[string]presenceEntry
+	historyMu           sync.Mutex
+	historyLoaded       bool
+	messages            map[uint32][]ChannelMessage
+	messagesLoaded      map[uint32]bool
+	messageVersions     map[uint32]string
+	messageVersionNonce string
+	messageVersionSeq   uint64
+	channelPasswords    map[uint32]string
+	presence            map[string]presenceEntry
 
 	// Отслеживание исчезновения каналов и одноразовые таймеры очистки.
 	channelTracker channelCleanupTracker
@@ -356,6 +364,7 @@ func main() {
 	}
 
 	cfgPath := filepath.Join(base, "fileserver.json")
+	cfgExisted := fileExists(cfgPath)
 	srvCfg := loadServerConfig(cfgPath)
 	// Без явного флага -addr подставляем сохранённый file_port из fileserver.json.
 	*addr = resolveListenAddr(*addr, addrSet, srvCfg.FilePort)
@@ -432,18 +441,32 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := s.restartHTTPServer(*addr); err != nil {
-		log.Fatalf("не удалось запустить HTTPS-сервер: %v", err)
+	autoSetup := false
+	if serverNeedsInitialSetup(cfgExisted, srvCfg) && stdinIsTerminal() {
+		log.Printf("первый запуск: запуск мастера настройки")
+		s.runSetup(os.Stdin, os.Stdout)
+		autoSetup = true
 	}
-	if srvCfg.AutoStartServers {
-		for _, err := range s.supervisor().StartAll() {
-			log.Printf("supervisor: %v", err)
+	if iniPath, created, err := s.ensureDefaultMurmurIni(srvCfg.MumblePass); err != nil {
+		log.Printf("не удалось подготовить mumble-server.ini: %v", err)
+	} else if created {
+		log.Printf("создан конфиг Mumble по умолчанию: %s", iniPath)
+	}
+
+	if !autoSetup {
+		if err := s.restartHTTPServer(*addr); err != nil {
+			log.Fatalf("не удалось запустить HTTPS-сервер: %v", err)
 		}
-	} else {
-		log.Printf("автозапуск Mumble/MediaMTX отключён (auto_start_servers=false)")
-	}
-	if strings.TrimSpace(srvCfg.PublicIP) == "" && strings.TrimSpace(srvCfg.MumblePass) == "" {
-		log.Printf("Совет: введите setup для пошаговой настройки сервера")
+		if srvCfg.AutoStartServers {
+			for _, err := range s.supervisor().StartAll() {
+				log.Printf("supervisor: %v", err)
+			}
+		} else {
+			log.Printf("автозапуск Mumble/MediaMTX отключён (auto_start_servers=false)")
+		}
+		if strings.TrimSpace(srvCfg.PublicIP) == "" && strings.TrimSpace(srvCfg.MumblePass) == "" {
+			log.Printf("Совет: введите setup для пошаговой настройки сервера")
+		}
 	}
 
 	go s.runConsole(ctx)
@@ -466,6 +489,22 @@ func resolveListenAddr(addrFlag string, addrSet bool, filePort int) string {
 		return fmt.Sprintf(":%d", filePort)
 	}
 	return addrFlag
+}
+
+// serverNeedsInitialSetup определяет, что сервер ещё не проходил мастер настройки.
+func serverNeedsInitialSetup(cfgExisted bool, cfg serverConfig) bool {
+	if !cfgExisted {
+		return true
+	}
+	return strings.TrimSpace(cfg.PublicIP) == "" && len(cfg.Users) == 0 && len(cfg.Invites) == 0
+}
+
+func stdinIsTerminal() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 // ---------- HTTP ----------
@@ -501,6 +540,12 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleFiles(w, r)
 	case r.URL.Path == "/api/messages":
 		s.handleMessages(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/files/"):
+		if r.Method != http.MethodDelete {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleDeleteFile(w, r)
 	case r.URL.Path == "/api/channels":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -609,6 +654,12 @@ func (s *fileServer) ensureHistoryStateLocked() {
 	}
 	if s.presence == nil {
 		s.presence = make(map[string]presenceEntry)
+	}
+	if s.messageVersions == nil {
+		s.messageVersions = make(map[uint32]string)
+	}
+	if s.messageVersionNonce == "" {
+		s.messageVersionNonce = randomHex(8)
 	}
 	if s.historyLoaded {
 		return
@@ -795,7 +846,60 @@ func truncateRunes(s string, limit int) string {
 	return s
 }
 
-// handleMessages обслуживает GET/POST /api/messages?channel=<id>.
+// ensureMessageVersionLocked возвращает версию истории канала для ETag.
+// Вызывается под historyMu.
+func (s *fileServer) ensureMessageVersionLocked(channelID uint32) string {
+	if s.messageVersionNonce == "" {
+		s.messageVersionNonce = randomHex(8)
+	}
+	if s.messageVersions == nil {
+		s.messageVersions = make(map[uint32]string)
+	}
+	if v := s.messageVersions[channelID]; v != "" {
+		return v
+	}
+	return s.bumpMessageVersionLocked(channelID)
+}
+
+// bumpMessageVersionLocked меняет версию истории канала после изменения.
+// Вызывается под historyMu.
+func (s *fileServer) bumpMessageVersionLocked(channelID uint32) string {
+	if s.messageVersionNonce == "" {
+		s.messageVersionNonce = randomHex(8)
+	}
+	if s.messageVersions == nil {
+		s.messageVersions = make(map[uint32]string)
+	}
+	s.messageVersionSeq++
+	v := fmt.Sprintf("%s-%d", s.messageVersionNonce, s.messageVersionSeq)
+	s.messageVersions[channelID] = v
+	return v
+}
+
+func etagMatches(header, etag string) bool {
+	if strings.TrimSpace(header) == "" || etag == "" {
+		return false
+	}
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == etag || part == "W/"+etag || part == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+// messageOwnedBy проверяет, что владелец персонального токена — автор записи.
+// Мастер-токен (owner == "") может управлять любой записью.
+func messageOwnedBy(owner, sender string) bool {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return true
+	}
+	return strings.EqualFold(owner, strings.TrimSpace(sender))
+}
+
+// handleMessages обслуживает GET/POST/PATCH/DELETE /api/messages?channel=<id>.
 func (s *fileServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -815,6 +919,14 @@ func (s *fileServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.historyMu.Lock()
 		s.ensureHistoryStateLocked()
 		s.loadChannelMessagesLocked(channelID)
+		version := s.ensureMessageVersionLocked(channelID)
+		etag := `"` + version + `"`
+		w.Header().Set("ETag", etag)
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			s.historyMu.Unlock()
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		list := s.messages[channelID]
 		out := make([]ChannelMessage, len(list))
 		copy(out, list)
@@ -921,14 +1033,246 @@ func (s *fileServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 				list = trimmed
 			}
 			s.messages[channelID] = list
+			s.bumpMessageVersionLocked(channelID)
 			s.persistChannelMessagesLocked(channelID)
 		}
 		s.historyMu.Unlock()
 		writeJSON(w, http.StatusOK, saved)
 
+	case http.MethodPatch, http.MethodPut:
+		var req ChannelMessage
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		channelID := uint32(0)
+		if raw := strings.TrimSpace(r.URL.Query().Get("channel")); raw != "" {
+			parsed, err := strconv.ParseUint(raw, 10, 32)
+			if err != nil {
+				http.Error(w, "bad channel", http.StatusBadRequest)
+				return
+			}
+			channelID = uint32(parsed)
+		} else {
+			channelID = req.ChannelID
+		}
+		if !s.channelAccessAllowed(r, channelID) {
+			http.Error(w, "channel password required", http.StatusForbidden)
+			return
+		}
+		if !validID(req.ID) {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return
+		}
+		newText := truncateRunes(strings.TrimSpace(req.Text), 4000)
+		if newText == "" {
+			http.Error(w, "empty message", http.StatusBadRequest)
+			return
+		}
+		owner, _ := s.authenticate(r)
+
+		s.historyMu.Lock()
+		s.ensureHistoryStateLocked()
+		s.loadChannelMessagesLocked(channelID)
+		list := s.messages[channelID]
+		idx := -1
+		for i := range list {
+			if list[i].ID == req.ID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			s.historyMu.Unlock()
+			http.Error(w, "message not found", http.StatusNotFound)
+			return
+		}
+		if list[idx].Kind != "text" {
+			s.historyMu.Unlock()
+			http.Error(w, "only text messages can be edited", http.StatusBadRequest)
+			return
+		}
+		if !messageOwnedBy(owner, list[idx].Sender) {
+			s.historyMu.Unlock()
+			http.Error(w, "forbidden: not the author", http.StatusForbidden)
+			return
+		}
+		list[idx].Text = newText
+		s.messages[channelID] = list
+		s.bumpMessageVersionLocked(channelID)
+		s.persistChannelMessagesLocked(channelID)
+		updated := list[idx]
+		s.historyMu.Unlock()
+		writeJSON(w, http.StatusOK, updated)
+
+	case http.MethodDelete:
+		channelID := uint32(0)
+		if raw := strings.TrimSpace(r.URL.Query().Get("channel")); raw != "" {
+			parsed, err := strconv.ParseUint(raw, 10, 32)
+			if err != nil {
+				http.Error(w, "bad channel", http.StatusBadRequest)
+				return
+			}
+			channelID = uint32(parsed)
+		}
+		if !s.channelAccessAllowed(r, channelID) {
+			http.Error(w, "channel password required", http.StatusForbidden)
+			return
+		}
+		msgID := strings.TrimSpace(r.URL.Query().Get("id"))
+		if !validID(msgID) {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return
+		}
+		owner, _ := s.authenticate(r)
+
+		var fileIDToDelete string
+		s.historyMu.Lock()
+		s.ensureHistoryStateLocked()
+		s.loadChannelMessagesLocked(channelID)
+		list := s.messages[channelID]
+		idx := -1
+		for i := range list {
+			if list[i].ID == msgID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			s.historyMu.Unlock()
+			http.Error(w, "message not found", http.StatusNotFound)
+			return
+		}
+		msg := list[idx]
+		if !messageOwnedBy(owner, msg.Sender) {
+			s.historyMu.Unlock()
+			http.Error(w, "forbidden: not the author", http.StatusForbidden)
+			return
+		}
+		fileIDToDelete = msg.FileID
+		// Удаляем сообщение и, для вложений, все дубли карточки этого файла.
+		kept := list[:0]
+		for _, m := range list {
+			if m.ID == msgID || (fileIDToDelete != "" && m.FileID == fileIDToDelete) {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		for i := len(kept); i < len(list); i++ {
+			list[i] = ChannelMessage{}
+		}
+		s.messages[channelID] = kept
+		s.bumpMessageVersionLocked(channelID)
+		s.persistChannelMessagesLocked(channelID)
+		s.historyMu.Unlock()
+
+		if fileIDToDelete != "" {
+			s.deleteFileByID(fileIDToDelete)
+		}
+		log.Printf("удалено сообщение %s (канал %d)", msgID, channelID)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// handleDeleteFile удаляет файл (видео/изображение/документ) и связанные с ним
+// сообщения истории. DELETE /api/files/<id>?channel=<id>.
+func (s *fileServer) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	fileID := strings.TrimPrefix(r.URL.Path, "/api/files/")
+	if !validID(fileID) {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	channelID := uint32(0)
+	channelSpecified := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("channel")); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			http.Error(w, "bad channel", http.StatusBadRequest)
+			return
+		}
+		channelID = uint32(parsed)
+		channelSpecified = true
+	}
+
+	s.mu.Lock()
+	meta := s.files[fileID]
+	var metaCopy *FileMeta
+	if meta != nil {
+		cp := *meta
+		metaCopy = &cp
+	}
+	s.mu.Unlock()
+	if !channelSpecified && metaCopy != nil {
+		channelID = metaCopy.ChannelID
+	}
+	if !channelSpecified && metaCopy == nil {
+		// Без канала нельзя проверить доступ к защищённой комнате.
+		http.Error(w, "channel required", http.StatusBadRequest)
+		return
+	}
+	if !s.channelAccessAllowed(r, channelID) {
+		http.Error(w, "channel password required", http.StatusForbidden)
+		return
+	}
+	owner, _ := s.authenticate(r)
+
+	s.historyMu.Lock()
+	s.ensureHistoryStateLocked()
+	s.loadChannelMessagesLocked(channelID)
+	list := s.messages[channelID]
+	author := ""
+	if metaCopy != nil {
+		author = metaCopy.Sender
+	} else {
+		for i := range list {
+			if list[i].FileID == fileID {
+				author = list[i].Sender
+				break
+			}
+		}
+	}
+	foundMessages := false
+	kept := list[:0]
+	for _, m := range list {
+		if m.FileID == fileID {
+			foundMessages = true
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if metaCopy == nil && !foundMessages {
+		s.historyMu.Unlock()
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	if !messageOwnedBy(owner, author) {
+		s.historyMu.Unlock()
+		http.Error(w, "forbidden: not the author", http.StatusForbidden)
+		return
+	}
+	if foundMessages {
+		for i := len(kept); i < len(list); i++ {
+			list[i] = ChannelMessage{}
+		}
+		s.messages[channelID] = kept
+		s.bumpMessageVersionLocked(channelID)
+		s.persistChannelMessagesLocked(channelID)
+	}
+	s.historyMu.Unlock()
+
+	deleted := false
+	if metaCopy != nil {
+		deleted = s.deleteFileByID(fileID)
+	}
+	if !deleted && !foundMessages {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	log.Printf("удалён файл %s (канал %d)", fileID, channelID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func absDuration(d time.Duration) time.Duration {
@@ -2058,32 +2402,47 @@ func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, 
 		} else {
 			fmt.Fprintf(out, "Файл %s не найден.\n", id)
 		}
-	case "setmumblepass":
+	case "setmumblepass", "mumblepass":
 		if len(fields) < 2 {
-			fmt.Fprintln(out, "Использование: setmumblepass <пароль> | off")
+			if cmd == "mumblepass" {
+				fmt.Fprintln(out, "Использование: mumblepass <пароль> | clear")
+			} else {
+				fmt.Fprintln(out, "Использование: setmumblepass <пароль> | off")
+			}
 			return
 		}
 		pass := strings.TrimSpace(strings.Join(fields[1:], " "))
-		if strings.EqualFold(pass, "off") {
+		if strings.EqualFold(pass, "off") || strings.EqualFold(pass, "clear") {
 			pass = ""
 		}
-		murmurPath, saveErr, updErr := s.setMumblePass(pass)
-		if saveErr != nil {
-			fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
-		} else if pass == "" {
-			fmt.Fprintln(out, "Пароль Mumble отключён.")
-		} else {
-			fmt.Fprintln(out, "Пароль Mumble сохранён.")
+		s.applyMumblePassCommand(pass, out)
+	case "supw":
+		if len(fields) < 2 {
+			fmt.Fprintln(out, "Использование: supw <пароль>")
+			return
 		}
-		if murmurPath != "" {
-			fmt.Fprintf(out, "%s обновлён (резервная копия %s.bak)\n", murmurPath, murmurPath)
+		pass := strings.TrimSpace(strings.Join(fields[1:], " "))
+		pass = sanitizePasswordLine(pass)
+		if pass == "" {
+			fmt.Fprintln(out, "Ошибка: пустой пароль SuperUser")
+			return
 		}
-		if updErr != nil {
-			fmt.Fprintf(out, "Ошибка обновления murmur.ini: %v\n", updErr)
+		if err := s.supervisor().Stop("mumble"); err != nil {
+			fmt.Fprintf(out, "Не удалось остановить Mumble: %v\n", err)
+			return
 		}
-		if err := s.reloadService("mumble"); err != nil {
-			fmt.Fprintf(out, "Не удалось перезапустить Mumble: %v\n", err)
+		if err := s.runMumbleSupw(pass); err != nil {
+			fmt.Fprintf(out, "Ошибка установки пароля SuperUser: %v\n", err)
+			if startErr := s.supervisor().Start("mumble"); startErr != nil {
+				fmt.Fprintf(out, "Не удалось запустить Mumble: %v\n", startErr)
+			}
+			return
 		}
+		if err := s.supervisor().Start("mumble"); err != nil {
+			fmt.Fprintf(out, "Пароль SuperUser установлен, но не удалось запустить Mumble: %v\n", err)
+			return
+		}
+		fmt.Fprintln(out, "Пароль SuperUser установлен, Mumble перезапущен.")
 	case "setip":
 		if len(fields) != 2 {
 			fmt.Fprintln(out, "Использование: setip <IP или домен>")
@@ -2258,6 +2617,27 @@ func (s *fileServer) executeConsoleCommandWithInput(line string, out io.Writer, 
 	}
 }
 
+func (s *fileServer) applyMumblePassCommand(pass string, out io.Writer) {
+	pass = sanitizePasswordLine(pass)
+	murmurPath, saveErr, updErr := s.setMumblePass(pass)
+	if saveErr != nil {
+		fmt.Fprintf(out, "Не удалось сохранить fileserver.json: %v\n", saveErr)
+	} else if pass == "" {
+		fmt.Fprintln(out, "Пароль Mumble отключён.")
+	} else {
+		fmt.Fprintln(out, "Пароль Mumble сохранён.")
+	}
+	if murmurPath != "" {
+		fmt.Fprintf(out, "%s обновлён (резервная копия %s.bak)\n", murmurPath, murmurPath)
+	}
+	if updErr != nil {
+		fmt.Fprintf(out, "Ошибка обновления murmur.ini: %v\n", updErr)
+	}
+	if err := s.reloadService("mumble"); err != nil {
+		fmt.Fprintf(out, "Не удалось перезапустить Mumble: %v\n", err)
+	}
+}
+
 func consoleHelp() string {
 	return "Команды bunker-server:\n" +
 		"  setup                            — интерактивный мастер первичной настройки\n" +
@@ -2270,7 +2650,9 @@ func consoleHelp() string {
 		"  del <ID>                         — удалить файл по ID\n" +
 		"  setip <IP или домен>             — сохранить внешний IP сервера\n" +
 		"  setports <mumble> <mtx> <files>  — сохранить порты, обновить конфиги и перезапустить службы\n" +
-		"  setmumblepass <пароль> | off     — сохранить пароль Mumble и перезапустить Mumble\n" +
+		"  mumblepass <пароль> | clear      — задать/очистить serverpassword Mumble и перезапустить Mumble\n" +
+		"  supw <пароль>                    — задать пароль SuperUser Mumble через -supw и перезапустить Mumble\n" +
+		"  setmumblepass <пароль> | off     — то же, что mumblepass (совместимость)\n" +
 		"  invite [ip] [активаций]          — создать инвайт-ссылку md://...\n" +
 		"  invites                          — показать активные инвайты и полные ссылки\n" +
 		"  delinvite <CODE>                 — удалить неиспользованный инвайт\n" +
@@ -2639,6 +3021,8 @@ func (s *fileServer) setPublicIP(ip string) error {
 func (s *fileServer) findMurmurIniPath() string {
 	dir := s.baseDirPath()
 	candidates := []string{
+		filepath.Join(dir, "mumble", "mumble-server.ini"),
+		filepath.Join(dir, "mumble", "murmur.ini"),
 		filepath.Join(dir, "Mumble", "server", "mumble-server.ini"),
 		filepath.Join(dir, "Mumble", "server", "murmur.ini"),
 		filepath.Join(dir, "mumble-server.ini"),
@@ -2657,6 +3041,7 @@ func (s *fileServer) findMurmurIniPath() string {
 func (s *fileServer) findMediaMTXYmlPath() string {
 	dir := s.baseDirPath()
 	candidates := []string{
+		filepath.Join(dir, "mediaMTX", "mediamtx.yml"),
 		filepath.Join(dir, "mediamtx_v1.22.0", "mediamtx.yml"),
 		filepath.Join(dir, "mediamtx.yml"),
 	}
@@ -2671,10 +3056,8 @@ func (s *fileServer) findMediaMTXYmlPath() string {
 // setMumblePass сохраняет пароль Mumble и обновляет serverpassword= в найденном
 // конфигурационном файле Mumble. Возвращает путь обновлённого файла (или "").
 func (s *fileServer) setMumblePass(pass string) (string, error, error) {
-	pass = strings.TrimSpace(pass)
-	pass = strings.ReplaceAll(pass, "\r", "")
-	pass = strings.ReplaceAll(pass, "\n", "")
-	if strings.EqualFold(pass, "off") {
+	pass = sanitizePasswordLine(pass)
+	if strings.EqualFold(pass, "off") || strings.EqualFold(pass, "clear") {
 		pass = ""
 	}
 	s.cfgMu.Lock()
@@ -2685,7 +3068,16 @@ func (s *fileServer) setMumblePass(pass string) (string, error, error) {
 	saveErr := s.persistConfigSnapshot(snap)
 	murmurUpdatedPath := ""
 	var updErr error
-	if murmurPath := s.findMurmurIniPath(); murmurPath != "" {
+	murmurPath := s.findMurmurIniPath()
+	if murmurPath == "" {
+		if createdPath, _, err := s.ensureDefaultMurmurIni(pass); err != nil {
+			updErr = fmt.Errorf("mumble-server.ini: %w", err)
+		} else if createdPath != "" {
+			murmurPath = createdPath
+			murmurUpdatedPath = createdPath
+		}
+	}
+	if murmurPath != "" && murmurUpdatedPath == "" {
 		if err := updateMurmurPassword(murmurPath, pass); err != nil {
 			updErr = fmt.Errorf("%s: %w", murmurPath, err)
 		} else {

@@ -43,11 +43,72 @@ const (
 	// Интервал батч-сохранения .meta.json: прогресс по чанкам копится в памяти
 	// и сбрасывается на диск не чаще раза в секунду, а не на каждый чанк.
 	fileStateFlushDelay = time.Second
-	// Как часто в режиме ожидания пиров перепроверять список сидов.
+	// Таймаут простоя при скачивании чанка: ограничивает ожидание без новых
+	// данных, а не общую длительность запроса. На медленном канале чанк 1 МБ
+	// может идти дольше 30 секунд, но данные при этом приходят постоянно.
+	chunkIdleTimeout     = 30 * time.Second
+	chunkPeerIdleTimeout = 5 * time.Second
+
+	// Экспоненциальный backoff при ожидании восстановления сети для
+	// незавершённых загрузок (сброс — при переподключении/возобновлении).
+	networkRetryMin = 2 * time.Second
+	networkRetryMax = 30 * time.Second
 )
 
 // Пауза между повторами проверки списка пиров при ожидании (переменная для тестов).
 var peerWaitRetryInterval = 2 * time.Second
+
+// Интервал обновления списка P2P-сидов во время активной загрузки.
+var downloadSeedsRefreshInterval = 10 * time.Second
+
+// errChunkStalled — источник перестал присылать данные чанка.
+var errChunkStalled = errors.New("таймаут ожидания данных чанка")
+
+// ErrNetworkUnavailable оборачивает сетевые ошибки UploadFile, чтобы UI мог
+// отличить временный обрыв связи от фатальной ошибки сервера/файла.
+var ErrNetworkUnavailable = errors.New("нет соединения с сервером")
+
+// isNetworkUnavailableError сообщает, что ошибку стоит переждать и повторить
+// после восстановления сети, а не считать загрузку безнадёжно сломанной.
+func isNetworkUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNetworkUnavailable) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrChannelPasswordRequired) ||
+		errors.Is(err, ErrDownloadPaused) ||
+		errors.Is(err, ErrDownloadRemoved) ||
+		errors.Is(err, errServerFileUnavailable) {
+		return false
+	}
+	if errors.Is(err, errChunkStalled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var httpErr *serverHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.code == http.StatusBadGateway ||
+			httpErr.code == http.StatusServiceUnavailable ||
+			httpErr.code == http.StatusGatewayTimeout
+	}
+	var chunkErr *chunkHTTPError
+	if errors.As(err, &chunkErr) {
+		return chunkErr.code == http.StatusBadGateway ||
+			chunkErr.code == http.StatusServiceUnavailable ||
+			chunkErr.code == http.StatusGatewayTimeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
 
 // ErrDownloadPaused возвращается при постановке активной загрузки на паузу.
 var ErrDownloadPaused = errors.New("загрузка приостановлена")
@@ -187,8 +248,11 @@ type DownloadInfo struct {
 	Paused            bool
 	Complete          bool
 	WaitingPeers      bool
+	WaitingNetwork    bool
 	ServerUnavailable bool
 	Seeds             int
+	ServerChunks      int
+	PeerChunks        int
 	Path              string
 }
 
@@ -197,7 +261,8 @@ type downloadJob struct {
 	id                string
 	name              string
 	active            bool
-	paused            bool
+	userPaused        bool // ручная пауза пользователем (не автовозобновляется)
+	waitingNetwork    bool // ожидание восстановления сети после обрыва
 	removed           bool
 	progress          float64
 	doneBytes         int64
@@ -208,6 +273,7 @@ type downloadJob struct {
 	waitingPeers      bool
 	cancel            context.CancelFunc
 	done              chan struct{}
+	resume            chan struct{}
 	onProgress        func(done, total int64, speedMBps float64)
 }
 
@@ -233,11 +299,19 @@ type fileMetaResponse struct {
 // localFileState — сохранённое на диск состояние файла в ./downloads:
 // какие чанки уже скачаны и завершена ли загрузка.
 type localFileState struct {
-	Meta     FileMeta `json:"Meta"`
-	Chunks   []int    `json:"Chunks"`
-	Complete bool     `json:"Complete"`
-	P2PToken string   `json:"P2PToken,omitempty"`
-	chunkSet map[int]bool
+	Meta         FileMeta `json:"Meta"`
+	Chunks       []int    `json:"Chunks"`
+	Complete     bool     `json:"Complete"`
+	P2PToken     string   `json:"P2PToken,omitempty"`
+	ServerChunks int      `json:"ServerChunks,omitempty"`
+	PeerChunks   int      `json:"PeerChunks,omitempty"`
+	// Requested отмечает, что пользователь действительно запускал загрузку
+	// (а не просто запрашивались метаданные для списка файлов).
+	Requested bool `json:"Requested,omitempty"`
+	// UserPaused — ручная пауза пользователем; такие загрузки не
+	// возобновляются автоматически при переподключении/старте.
+	UserPaused bool `json:"UserPaused,omitempty"`
+	chunkSet   map[int]bool
 }
 
 // ErrChannelPasswordRequired возвращается FileServer при отказе в доступе
@@ -252,11 +326,15 @@ type P2PManager struct {
 	port         int
 	token        string
 	listenPort   int
+	selfAddr     string // адрес, под которым FileServer видит наш P2P-сервер
 	voiceChannel uint32
 	seedServer   *http.Server
 
 	accessMu         sync.Mutex
 	channelPasswords map[uint32]string
+
+	msgETagMu sync.Mutex
+	msgETags  map[uint32]string
 
 	dir        string
 	httpClient *http.Client
@@ -431,6 +509,179 @@ func (p *P2PManager) FetchMessages(channelID uint32) ([]ChatMessage, error) {
 	return p.fetchMessagesWithPassword(channelID, "")
 }
 
+// ResetMessagesETag сбрасывает сохранённую версию истории канала, чтобы
+// следующий запрос получил полный список даже при неизменной версии на сервере.
+func (p *P2PManager) ResetMessagesETag(channelID uint32) {
+	if p == nil {
+		return
+	}
+	p.msgETagMu.Lock()
+	if p.msgETags != nil {
+		delete(p.msgETags, channelID)
+	}
+	p.msgETagMu.Unlock()
+}
+
+func (p *P2PManager) messagesETag(channelID uint32) string {
+	p.msgETagMu.Lock()
+	defer p.msgETagMu.Unlock()
+	if p.msgETags == nil {
+		return ""
+	}
+	return p.msgETags[channelID]
+}
+
+func (p *P2PManager) setMessagesETag(channelID uint32, etag string) {
+	p.msgETagMu.Lock()
+	if p.msgETags == nil {
+		p.msgETags = make(map[uint32]string)
+	}
+	if etag == "" {
+		delete(p.msgETags, channelID)
+	} else {
+		p.msgETags[channelID] = etag
+	}
+	p.msgETagMu.Unlock()
+}
+
+// FetchMessagesIfChanged запрашивает историю канала с условным ETag.
+// changed=false означает, что на сервере ничего не изменилось (304).
+func (p *P2PManager) FetchMessagesIfChanged(channelID uint32) ([]ChatMessage, bool, error) {
+	if p == nil {
+		return nil, false, errors.New("файловый сервер недоступен")
+	}
+	base, token := p.apiBase()
+	if base == "" {
+		return nil, false, errors.New("не настроен адрес файлового сервера")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	rawURL := base + "/api/messages?channel=" + strconv.FormatUint(uint64(channelID), 10)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("X-Auth-Token", token)
+	if etag := p.messagesETag(channelID); etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	p.configureRequest(req, channelID, "")
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("сервер файлов недоступен: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		p.notifyUnauthorized()
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, false, ErrChannelPasswordRequired
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		if etag := resp.Header.Get("ETag"); etag != "" {
+			p.setMessagesETag(channelID, etag)
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, false, fmt.Errorf("сервер файлов ответил %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	var msgs []ChatMessage
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&msgs); err != nil {
+		return nil, false, fmt.Errorf("некорректный ответ истории чата: %w", err)
+	}
+	p.setMessagesETag(channelID, strings.TrimSpace(resp.Header.Get("ETag")))
+	return msgs, true, nil
+}
+
+// mutateChatResource выполняет PATCH/DELETE-запрос к API сообщений/файлов
+// и преобразует HTTP-ошибки в понятные ошибки для UI.
+func (p *P2PManager) mutateChatResource(ctx context.Context, method, rawURL string, body []byte, channelID uint32) error {
+	if p == nil {
+		return errors.New("файловый сервер недоступен")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	base, token := p.apiBase()
+	if base == "" {
+		return errors.New("не настроен адрес файлового сервера")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, base+rawURL, reader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("X-Auth-Token", token)
+	p.configureRequest(req, channelID, "")
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("сервер файлов недоступен: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		p.notifyUnauthorized()
+	}
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	msg := strings.TrimSpace(string(raw))
+	if resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(msg), "channel password") {
+		return ErrChannelPasswordRequired
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return &serverHTTPError{
+			code: resp.StatusCode,
+			msg:  "Недостаточно прав: действие доступно только автору",
+		}
+	}
+	if msg == "" {
+		msg = resp.Status
+	}
+	return &serverHTTPError{
+		code: resp.StatusCode,
+		msg:  fmt.Sprintf("сервер файлов ответил %s: %s", resp.Status, msg),
+	}
+}
+
+// EditMessage изменяет текст сообщения на FileServer.
+func (p *P2PManager) EditMessage(ctx context.Context, channelID uint32, msgID, text string) error {
+	body, err := json.Marshal(ChatMessage{ID: msgID, ChannelID: channelID, Kind: "text", Text: text})
+	if err != nil {
+		return err
+	}
+	rawURL := "/api/messages?channel=" + strconv.FormatUint(uint64(channelID), 10)
+	return p.mutateChatResource(ctx, http.MethodPatch, rawURL, body, channelID)
+}
+
+// DeleteMessage удаляет сообщение (или файл, на который оно ссылается) на FileServer.
+func (p *P2PManager) DeleteMessage(ctx context.Context, channelID uint32, msgID string) error {
+	q := url.Values{}
+	q.Set("channel", strconv.FormatUint(uint64(channelID), 10))
+	q.Set("id", msgID)
+	return p.mutateChatResource(ctx, http.MethodDelete, "/api/messages?"+q.Encode(), nil, channelID)
+}
+
+// DeleteFile удаляет файл и связанные с ним сообщения на FileServer.
+func (p *P2PManager) DeleteFile(ctx context.Context, channelID uint32, fileID string) error {
+	q := url.Values{}
+	q.Set("channel", strconv.FormatUint(uint64(channelID), 10))
+	rawURL := "/api/files/" + url.PathEscape(fileID) + "?" + q.Encode()
+	return p.mutateChatResource(ctx, http.MethodDelete, rawURL, nil, channelID)
+}
+
 func (p *P2PManager) fetchMessagesWithPassword(channelID uint32, password string) ([]ChatMessage, error) {
 	if p == nil {
 		return nil, errors.New("файловый сервер недоступен")
@@ -467,6 +718,7 @@ func (p *P2PManager) fetchMessagesWithPassword(channelID uint32, password string
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&msgs); err != nil {
 		return nil, fmt.Errorf("некорректный ответ истории чата: %w", err)
 	}
+	p.setMessagesETag(channelID, strings.TrimSpace(resp.Header.Get("ETag")))
 	return msgs, nil
 }
 
@@ -619,6 +871,141 @@ func (p *P2PManager) updateDownloadJob(job *downloadJob, fn func(*downloadJob)) 
 	p.activeMu.Unlock()
 }
 
+// setJobWaitingNetwork переводит задачу в режим ожидания сети (или выводит
+// из него). В ожидании скорость обнуляется, ожидание пиров снимается.
+func (p *P2PManager) setJobWaitingNetwork(job *downloadJob, waiting bool) {
+	if p == nil || job == nil {
+		return
+	}
+	p.activeMu.Lock()
+	if p.jobs != nil && p.jobs[job.id] == job {
+		job.waitingNetwork = waiting
+		if waiting {
+			job.waitingPeers = false
+			job.speedMBps = 0
+		}
+	}
+	p.activeMu.Unlock()
+}
+
+// jobResumeChan возвращает канал немедленного пробуждения задачи загрузки
+// (создаёт его при необходимости).
+func (p *P2PManager) jobResumeChan(job *downloadJob) chan struct{} {
+	if p == nil || job == nil {
+		return nil
+	}
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	if job.resume == nil {
+		job.resume = make(chan struct{}, 1)
+	}
+	return job.resume
+}
+
+// signalJobResume будит ожидающую задачу загрузки без накопления сигналов.
+func (p *P2PManager) signalJobResume(job *downloadJob) {
+	ch := p.jobResumeChan(job)
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// waitForNetworkRetry ждёт восстановления сети с экспоненциальным backoff,
+// немедленного сигнала ResumeActiveDownloads или отмены задачи.
+func (p *P2PManager) waitForNetworkRetry(ctx context.Context, job *downloadJob, backoff *time.Duration) bool {
+	delay := networkRetryMin
+	if backoff != nil && *backoff > 0 {
+		delay = *backoff
+	}
+	if delay < networkRetryMin {
+		delay = networkRetryMin
+	}
+	if delay > networkRetryMax {
+		delay = networkRetryMax
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	resume := p.jobResumeChan(job)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-resume:
+		if backoff != nil {
+			*backoff = networkRetryMin
+		}
+	case <-timer.C:
+		next := delay * 2
+		if next > networkRetryMax {
+			next = networkRetryMax
+		}
+		if backoff != nil {
+			*backoff = next
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// setStateFlags сохраняет на диск признаки запрошенной загрузки и ручной паузы.
+func (p *P2PManager) setStateFlags(id string, requested, userPaused bool) {
+	if p == nil || id == "" {
+		return
+	}
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	st := p.states[id]
+	if st == nil {
+		return
+	}
+	if st.Requested == requested && st.UserPaused == userPaused {
+		return
+	}
+	st.Requested = requested
+	st.UserPaused = userPaused
+	_ = p.saveStateNowLocked(st)
+}
+
+// syncJobFromState подтягивает в задачу уже известные из .meta.json прогресс
+// и метаданные, чтобы окно «Загрузки» корректно показывало ожидание сети.
+func (p *P2PManager) syncJobFromState(job *downloadJob, id string) {
+	if p == nil || job == nil {
+		return
+	}
+	p.stateMu.Lock()
+	st := p.states[id]
+	var meta FileMeta
+	var done int64
+	if st != nil {
+		meta = st.Meta
+		done = localStateDoneBytes(st)
+	}
+	p.stateMu.Unlock()
+	if meta.ID == "" && done == 0 {
+		return
+	}
+	p.updateDownloadJob(job, func(j *downloadJob) {
+		if meta.ID != "" {
+			if j.name == "" {
+				j.name = meta.Name
+			}
+			if j.total == 0 {
+				j.total = meta.Size
+			}
+		}
+		if done > j.doneBytes {
+			j.doneBytes = done
+		}
+		if j.total > 0 && j.doneBytes > 0 {
+			if progress := float64(j.doneBytes) / float64(j.total); progress > j.progress {
+				j.progress = progress
+			}
+		}
+	})
+}
+
 // IsDownloadActive сообщает, что файл прямо сейчас скачивается менеджером.
 func (p *P2PManager) IsDownloadActive(id string) bool {
 	if p == nil {
@@ -627,7 +1014,7 @@ func (p *P2PManager) IsDownloadActive(id string) bool {
 	p.activeMu.Lock()
 	defer p.activeMu.Unlock()
 	j := p.jobs[id]
-	return j != nil && j.active && !j.paused && !j.removed
+	return j != nil && j.active && !j.userPaused && !j.waitingNetwork && !j.removed
 }
 
 // ActiveDownloadsCount возвращает число активных загрузок для счётчика в UI.
@@ -639,7 +1026,7 @@ func (p *P2PManager) ActiveDownloadsCount() int {
 	defer p.activeMu.Unlock()
 	n := 0
 	for _, j := range p.jobs {
-		if j != nil && j.active && !j.paused && !j.removed {
+		if j != nil && j.active && !j.userPaused && !j.waitingNetwork && !j.removed {
 			n++
 		}
 	}
@@ -678,9 +1065,11 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 		return nil
 	}
 	type stateSnap struct {
-		meta     FileMeta
-		complete bool
-		done     int64
+		meta         FileMeta
+		complete     bool
+		done         int64
+		serverChunks int
+		peerChunks   int
 	}
 	states := make([]stateSnap, 0)
 	p.stateMu.Lock()
@@ -689,9 +1078,11 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			continue
 		}
 		states = append(states, stateSnap{
-			meta:     st.Meta,
-			complete: st.Complete,
-			done:     localStateDoneBytes(st),
+			meta:         st.Meta,
+			complete:     st.Complete,
+			done:         localStateDoneBytes(st),
+			serverChunks: st.ServerChunks,
+			peerChunks:   st.PeerChunks,
 		})
 	}
 	p.stateMu.Unlock()
@@ -700,6 +1091,7 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 		name              string
 		active            bool
 		paused            bool
+		waitingNetwork    bool
 		serverUnavailable bool
 		waitingPeers      bool
 		progress          float64
@@ -717,7 +1109,8 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 		jobs[id] = jobSnap{
 			name:              j.name,
 			active:            j.active,
-			paused:            j.paused,
+			paused:            j.userPaused,
+			waitingNetwork:    j.waitingNetwork,
 			serverUnavailable: j.serverUnavailable,
 			waitingPeers:      j.waitingPeers,
 			progress:          j.progress,
@@ -735,11 +1128,13 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 		id := snap.meta.ID
 		seen[id] = true
 		di := DownloadInfo{
-			ID:        id,
-			Name:      safeLocalName(snap.meta.Name),
-			Size:      snap.meta.Size,
-			DoneBytes: snap.done,
-			Path:      p.dataPath(&snap.meta),
+			ID:           id,
+			Name:         safeLocalName(snap.meta.Name),
+			Size:         snap.meta.Size,
+			DoneBytes:    snap.done,
+			ServerChunks: snap.serverChunks,
+			PeerChunks:   snap.peerChunks,
+			Path:         p.dataPath(&snap.meta),
 		}
 		if snap.complete {
 			di.Complete = true
@@ -757,9 +1152,10 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			if j.total > 0 {
 				di.Size = j.total
 			}
-			if j.active {
-				di.Active = true
+			if j.active || j.waitingNetwork {
+				di.Active = j.active && !j.waitingNetwork
 				di.Paused = false
+				di.WaitingNetwork = j.waitingNetwork
 				di.WaitingPeers = j.waitingPeers
 				di.DoneBytes = j.doneBytes
 				di.Progress = j.progress
@@ -767,6 +1163,7 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			} else if j.paused {
 				di.Active = false
 				di.Paused = true
+				di.WaitingNetwork = false
 				di.SpeedMBps = 0
 				if j.doneBytes > di.DoneBytes {
 					di.DoneBytes = j.doneBytes
@@ -780,10 +1177,11 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			di.Active = false
 			di.Paused = false
 			di.WaitingPeers = false
+			di.WaitingNetwork = false
 			di.SpeedMBps = 0
 			di.Progress = 1
 			di.DoneBytes = di.Size
-		} else if !di.Active && !di.Paused {
+		} else if !di.Active && !di.Paused && !di.WaitingNetwork {
 			// Незавершённая локальная загрузка без активной задачи
 			// (например, после перезапуска) показывается как приостановленная.
 			di.Paused = true
@@ -808,14 +1206,15 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			DoneBytes:         j.doneBytes,
 			Progress:          j.progress,
 			SpeedMBps:         j.speedMBps,
-			Active:            j.active,
+			Active:            j.active && !j.waitingNetwork,
 			Paused:            j.paused,
 			WaitingPeers:      j.waitingPeers,
+			WaitingNetwork:    j.waitingNetwork,
 			ServerUnavailable: j.serverUnavailable,
 			Seeds:             j.seeds,
 			Path:              p.LocalPathByIDName(id, name),
 		}
-		if !di.Active && !di.Paused {
+		if !di.Active && !di.Paused && !di.WaitingNetwork {
 			di.Paused = true
 		}
 		list = append(list, di)
@@ -825,14 +1224,16 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 		switch {
 		case d.Active && !d.WaitingPeers:
 			return 0
-		case d.WaitingPeers:
+		case d.WaitingNetwork:
 			return 1
-		case d.Paused:
+		case d.WaitingPeers:
 			return 2
-		case d.Complete:
+		case d.Paused:
 			return 3
-		default:
+		case d.Complete:
 			return 4
+		default:
+			return 5
 		}
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -856,17 +1257,19 @@ func (p *P2PManager) PauseDownload(id string) bool {
 	}
 	p.activeMu.Lock()
 	job := p.jobs[id]
-	if job == nil || !job.active || job.paused || job.removed {
+	if job == nil || !job.active || job.userPaused || job.removed {
 		p.activeMu.Unlock()
 		return false
 	}
-	job.paused = true
+	job.userPaused = true
 	job.active = false
+	job.waitingNetwork = false
 	job.waitingPeers = false
 	job.speedMBps = 0
 	cancel := job.cancel
 	done := job.done
 	p.activeMu.Unlock()
+	p.setStateFlags(id, true, true)
 	if cancel != nil {
 		cancel()
 	}
@@ -879,7 +1282,7 @@ func (p *P2PManager) PauseDownload(id string) bool {
 	return true
 }
 
-// ResumeDownload продолжает приостановленную локальную загрузку.
+// ResumeDownload продолжает приостановленную или ожидающую сеть загрузку.
 func (p *P2PManager) ResumeDownload(id string) bool {
 	id = strings.TrimSpace(id)
 	if p == nil || id == "" {
@@ -887,12 +1290,25 @@ func (p *P2PManager) ResumeDownload(id string) bool {
 	}
 	p.activeMu.Lock()
 	if j := p.jobs[id]; j != nil {
-		if j.active && !j.removed {
+		if j.removed {
 			p.activeMu.Unlock()
 			return false
 		}
-		j.paused = false
+		if j.active {
+			if j.waitingNetwork || j.waitingPeers || j.userPaused {
+				j.userPaused = false
+				j.waitingPeers = false
+				p.activeMu.Unlock()
+				p.setStateFlags(id, true, false)
+				p.signalJobResume(j)
+				return true
+			}
+			p.activeMu.Unlock()
+			return false
+		}
+		j.userPaused = false
 		j.removed = false
+		j.waitingNetwork = false
 		j.waitingPeers = false
 	}
 	if p.active != nil && p.active[id] {
@@ -901,6 +1317,7 @@ func (p *P2PManager) ResumeDownload(id string) bool {
 	}
 	p.activeMu.Unlock()
 
+	p.setStateFlags(id, true, false)
 	hasState := false
 	p.stateMu.Lock()
 	if p.states != nil {
@@ -918,6 +1335,69 @@ func (p *P2PManager) ResumeDownload(id string) bool {
 	return true
 }
 
+// ResumeActiveDownloads возобновляет все незавершённые загрузки, которые не
+// были поставлены на паузу пользователем: будит задачи, ожидающие сеть, и
+// запускает недостающие загрузки из .meta.json (старт приложения/переподключение).
+func (p *P2PManager) ResumeActiveDownloads() int {
+	if p == nil {
+		return 0
+	}
+	resumed := 0
+	seen := make(map[string]bool)
+
+	// 1. Уже запущенные задачи, ожидающие сеть или пиров, будим немедленно.
+	var waiting []string
+	p.activeMu.Lock()
+	for id, j := range p.jobs {
+		if j == nil || j.removed || j.userPaused {
+			continue
+		}
+		if j.active && (j.waitingNetwork || j.waitingPeers) {
+			waiting = append(waiting, id)
+		}
+	}
+	p.activeMu.Unlock()
+	for _, id := range waiting {
+		seen[id] = true
+		if p.ResumeDownload(id) {
+			resumed++
+		}
+	}
+
+	// 2. Незавершённые локальные состояния без активной задачи.
+	type stateCand struct {
+		id        string
+		meta      FileMeta
+		requested bool
+	}
+	var cands []stateCand
+	p.stateMu.Lock()
+	for id, st := range p.states {
+		if st == nil || st.Complete || st.UserPaused || st.Meta.ID == "" {
+			continue
+		}
+		cands = append(cands, stateCand{id: id, meta: st.Meta, requested: st.Requested})
+	}
+	p.stateMu.Unlock()
+	for _, cand := range cands {
+		if seen[cand.id] {
+			continue
+		}
+		if !cand.requested {
+			// Состояния, созданные только запросом метаданных для ленты,
+			// не считаются загрузками: возобновляем лишь старые частичные
+			// файлы, реально существующие на диске.
+			if _, err := os.Stat(p.dataPath(&cand.meta)); err != nil {
+				continue
+			}
+		}
+		if p.ResumeDownload(cand.id) {
+			resumed++
+		}
+	}
+	return resumed
+}
+
 // RemoveDownload убирает загрузку из списка. Незавершённый частичный файл
 // и его состояние удаляются с диска; готовый файл остаётся в папке загрузок.
 func (p *P2PManager) RemoveDownload(id string) bool {
@@ -932,7 +1412,9 @@ func (p *P2PManager) RemoveDownload(id string) bool {
 	if job := p.jobs[id]; job != nil {
 		found = true
 		job.removed = true
-		job.paused = true
+		job.userPaused = true
+		job.waitingNetwork = false
+		job.waitingPeers = false
 		job.speedMBps = 0
 		cancel = job.cancel
 		done = job.done
@@ -1029,6 +1511,25 @@ func (p *P2PManager) ListenPort() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.listenPort
+}
+
+func (p *P2PManager) setSelfAddr(addr string) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.selfAddr = addr
+	p.mu.Unlock()
+}
+
+func (p *P2PManager) getSelfAddr() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.selfAddr
 }
 
 // Start поднимает локальный HTTP-сервер раздачи чанков на свободном порту
@@ -1385,8 +1886,16 @@ func (p *P2PManager) announceOnce() {
 				if resp.StatusCode == http.StatusUnauthorized {
 					p.notifyUnauthorized()
 				}
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var res struct {
+						Addr string `json:"addr"`
+					}
+					if json.Unmarshal(data, &res) == nil && res.Addr != "" {
+						p.setSelfAddr(res.Addr)
+					}
+				}
 			}
 		}
 		cancel()
@@ -1793,7 +2302,7 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("не удалось отправить файл: %w", err)
+		return nil, fmt.Errorf("%w: не удалось отправить файл: %w", ErrNetworkUnavailable, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
@@ -1804,7 +2313,13 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("сервер отклонил загрузку (%s): %s", resp.Status, strings.TrimSpace(string(body)))
+		msg := fmt.Sprintf("сервер отклонил загрузку (%s): %s", resp.Status, strings.TrimSpace(string(body)))
+		if resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusGatewayTimeout {
+			return nil, fmt.Errorf("%w: %s", ErrNetworkUnavailable, msg)
+		}
+		return nil, errors.New(msg)
 	}
 
 	var meta FileMeta
@@ -1826,6 +2341,13 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID
 	}
 	p.registerMeta(meta, copied)
 	p.triggerAnnounce()
+	// Ответ /api/upload не содержит P2PToken: сразу получаем метаданные,
+	// чтобы отдавать чанки другим клиентам без задержки на обновление ленты.
+	if copied {
+		metaCtx, metaCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _, _ = p.fetchMetaContext(metaCtx, meta.ID)
+		metaCancel()
+	}
 	return &meta, nil
 }
 
@@ -1911,17 +2433,20 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 		}
 	}
 	if job == nil {
-		job = &downloadJob{id: id, done: make(chan struct{})}
+		job = &downloadJob{id: id, done: make(chan struct{}), resume: make(chan struct{}, 1)}
 		p.jobs[id] = job
 	}
 	job.active = true
-	job.paused = false
+	job.userPaused = false
+	job.waitingNetwork = false
 	job.removed = false
 	job.waitingPeers = false
 	job.speedMBps = 0
 	job.cancel = cancel
+	job.resume = make(chan struct{}, 1)
 	p.active[id] = true
 	p.activeMu.Unlock()
+	p.setStateFlags(id, true, false)
 
 	completed := false
 	jobTracked := false
@@ -1937,7 +2462,8 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 				cur.cancel = nil
 				cur.speedMBps = 0
 				cur.waitingPeers = false
-				if !completed && !cur.paused && !cur.removed && !jobTracked {
+				cur.waitingNetwork = false
+				if !completed && !cur.userPaused && !cur.removed && !jobTracked {
 					delete(p.jobs, id)
 				}
 			}
@@ -1955,7 +2481,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 	jobState := func() (paused, removed bool) {
 		p.activeMu.Lock()
 		defer p.activeMu.Unlock()
-		if job.paused {
+		if job.userPaused {
 			paused = true
 		}
 		if job.removed || (p.jobs != nil && p.jobs[id] != job) {
@@ -1970,8 +2496,16 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 	}
 
 	var serverUnavailable atomic.Bool
-	meta, seeds, err := p.fetchMetaContext(runCtx, id)
-	if err != nil {
+	var meta FileMeta
+	var seeds []string
+	metaBackoff := networkRetryMin
+	for {
+		var err error
+		meta, seeds, err = p.fetchMetaContext(runCtx, id)
+		if err == nil {
+			p.setJobWaitingNetwork(job, false)
+			break
+		}
 		if paused, removed := jobState(); paused {
 			return nil, ErrDownloadPaused
 		} else if removed {
@@ -1992,12 +2526,35 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 				meta = localMeta
 				seeds = nil
 				serverUnavailable.Store(true)
-			} else {
-				return nil, err
+				break
 			}
-		} else {
 			return nil, err
 		}
+		if runCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		if !isNetworkUnavailableError(err) {
+			return nil, err
+		}
+		// Сетевой обрыв: оставляем задачу ждать восстановление сети и
+		// повторяем загрузку метаданных после backoff/переподключения.
+		p.syncJobFromState(job, id)
+		p.setJobWaitingNetwork(job, true)
+		if !p.waitForNetworkRetry(runCtx, job, &metaBackoff) {
+			if paused, removed := jobState(); paused {
+				return nil, ErrDownloadPaused
+			} else if removed {
+				return nil, ErrDownloadRemoved
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		p.setJobWaitingNetwork(job, false)
 	}
 	p2pToken := p.getP2PToken(id)
 	if meta.Size < 0 {
@@ -2012,16 +2569,29 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 		}
 		return &meta, nil
 	}
+	var seedsMu sync.RWMutex
 	var seedsCount atomic.Int32
 	seedsCount.Store(int32(len(seeds)))
-	if job.name == "" {
-		p.updateDownloadJob(job, func(j *downloadJob) {
-			j.name = meta.Name
-			j.total = meta.Size
-			j.seeds = len(seeds)
-			j.serverUnavailable = serverUnavailable.Load()
-		})
+	setSeeds := func(list []string) {
+		seedsMu.Lock()
+		seeds = list
+		seedsMu.Unlock()
+		seedsCount.Store(int32(len(list)))
 	}
+	getSeeds := func() []string {
+		seedsMu.RLock()
+		defer seedsMu.RUnlock()
+		if len(seeds) == 0 {
+			return nil
+		}
+		return append([]string(nil), seeds...)
+	}
+	p.updateDownloadJob(job, func(j *downloadJob) {
+		j.name = meta.Name
+		j.total = meta.Size
+		j.seeds = len(seeds)
+		j.serverUnavailable = serverUnavailable.Load()
+	})
 
 	if err := os.MkdirAll(p.dir, 0o755); err != nil {
 		return nil, err
@@ -2084,12 +2654,15 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 		st.Complete = false
 		st.Chunks = nil
 		st.chunkSet = make(map[int]bool)
+		st.ServerChunks = 0
+		st.PeerChunks = 0
 		if err := f.Truncate(meta.Size); err != nil {
 			p.stateMu.Unlock()
 			return nil, fmt.Errorf("не удалось подготовить файл: %w", err)
 		}
 	}
 	st.Meta = meta
+	st.Requested = true
 	jobTracked = true
 	var missing []int
 	for i := range meta.ChunkHashes {
@@ -2099,6 +2672,8 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 	}
 	_ = p.saveStateNowLocked(st)
 	p.stateMu.Unlock()
+	// Сообщаем серверу, что мы тоже раздаём уже скачанные чанки.
+	p.triggerAnnounce()
 
 	// Все чанки уже на месте.
 	if len(missing) == 0 {
@@ -2190,8 +2765,43 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 			}
 		}
 	}()
+	progressWG.Add(1)
+	go func() {
+		defer progressWG.Done()
+		ticker := time.NewTicker(downloadSeedsRefreshInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-progressStop:
+				return
+			case <-ticker.C:
+				if runCtx.Err() != nil {
+					return
+				}
+				fetchCtx, fetchCancel := context.WithTimeout(runCtx, 5*time.Second)
+				_, newSeeds, metaErr := p.fetchMetaContext(fetchCtx, id)
+				fetchCancel()
+				if metaErr != nil {
+					continue
+				}
+				setSeeds(newSeeds)
+				wake := false
+				p.updateDownloadJob(job, func(j *downloadJob) {
+					j.seeds = len(newSeeds)
+					if j.waitingPeers && len(newSeeds) > 0 {
+						j.waitingPeers = false
+						wake = true
+					}
+				})
+				if wake {
+					p.signalJobResume(job)
+				}
+			}
+		}
+	}()
 
 	var firstErr error
+	roundBackoff := networkRetryMin
 
 	for {
 		// Пересчитываем недостающие чанки: часть могла докачаться в прошлом раунде.
@@ -2232,8 +2842,12 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 			})
 		}
 		var failedSeeds sync.Map
-		roundSeeds := seeds
+		roundSeeds := getSeeds()
 		roundToken := p2pToken
+		if newToken := p.getP2PToken(id); newToken != "" {
+			roundToken = newToken
+			p2pToken = newToken
+		}
 		roundMissing := append([]int(nil), missing...)
 
 		roundJobs := make(chan int)
@@ -2246,7 +2860,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 						return
 					}
 					skipServer := serverUnavailable.Load()
-					data, fetchErr := p.fetchChunkWithOptions(roundCtx, base, token, roundToken, &meta, roundSeeds, idx, &failedSeeds, skipServer)
+					data, fromPeer, fetchErr := p.fetchChunkWithSource(roundCtx, base, token, roundToken, &meta, roundSeeds, idx, &failedSeeds, skipServer)
 					if fetchErr != nil {
 						if roundCtx.Err() != nil {
 							return
@@ -2261,6 +2875,10 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 							recordRoundErr(fetchErr)
 							continue
 						}
+						if isNetworkUnavailableError(fetchErr) {
+							recordRoundErr(fmt.Errorf("чанк %d: %w", idx, fetchErr))
+							return
+						}
 						recordFatalErr(fmt.Errorf("чанк %d: %w", idx, fetchErr))
 						return
 					}
@@ -2270,7 +2888,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 						return
 					}
 					doneBytes.Add(int64(len(data)))
-					p.markChunk(&meta, idx)
+					p.markChunkWithSource(&meta, idx, fromPeer)
 				}
 			}()
 		}
@@ -2303,11 +2921,23 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 		gotRoundErr := roundErr
 		errMu.Unlock()
 		if gotRoundErr != nil && !serverUnavailable.Load() {
+			if isNetworkUnavailableError(gotRoundErr) {
+				// Сетевой обрыв: не завершаем загрузку ошибкой, а ждём
+				// восстановления сети (или немедленного сигнала Resume).
+				p.setJobWaitingNetwork(job, true)
+				reportProgress()
+				if !p.waitForNetworkRetry(runCtx, job, &roundBackoff) {
+					break
+				}
+				p.setJobWaitingNetwork(job, false)
+				continue
+			}
 			firstErr = gotRoundErr
 			break
 		}
 		if gotRoundErr == nil && !serverUnavailable.Load() {
 			// Раунд завершился без ошибок, но чанки ещё остались — повторим.
+			roundBackoff = networkRetryMin
 			continue
 		}
 
@@ -2319,25 +2949,31 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 			j.serverUnavailable = true
 		})
 		if _, newSeeds, metaErr := p.fetchMetaContext(runCtx, id); metaErr == nil {
-			seeds = newSeeds
-			seedsCount.Store(int32(len(seeds)))
+			setSeeds(newSeeds)
 			if newToken := p.getP2PToken(id); newToken != "" {
 				p2pToken = newToken
 			}
 			p.updateDownloadJob(job, func(j *downloadJob) {
-				j.seeds = len(seeds)
+				j.seeds = len(newSeeds)
 				j.serverUnavailable = true
-				j.waitingPeers = len(seeds) == 0
+				j.waitingPeers = len(newSeeds) == 0
 			})
 		} else if isHTTPStatus(metaErr, http.StatusNotFound) {
-			seeds = nil
-			seedsCount.Store(0)
+			setSeeds(nil)
 			p.updateDownloadJob(job, func(j *downloadJob) { j.seeds = 0 })
 		}
 		timer := time.NewTimer(peerWaitRetryInterval)
+		resumeCh := p.jobResumeChan(job)
 		select {
 		case <-runCtx.Done():
 			timer.Stop()
+		case <-resumeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		case <-timer.C:
 		}
 		if runCtx.Err() != nil {
@@ -2346,6 +2982,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 	}
 
 	close(progressStop)
+	cancel()
 	progressWG.Wait()
 
 	paused, removed := jobState()
@@ -2425,6 +3062,11 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 
 // markChunk запоминает успешно записанный на диск чанк.
 func (p *P2PManager) markChunk(meta *FileMeta, idx int) {
+	p.markChunkWithSource(meta, idx, false)
+}
+
+// markChunkWithSource запоминает чанк и учитывает, откуда он получен.
+func (p *P2PManager) markChunkWithSource(meta *FileMeta, idx int, fromPeer bool) {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
 	st := p.states[meta.ID]
@@ -2441,6 +3083,11 @@ func (p *P2PManager) markChunk(meta *FileMeta, idx int) {
 		st.chunkSet[idx] = true
 		st.Chunks = append(st.Chunks, idx)
 		sort.Ints(st.Chunks)
+		if fromPeer {
+			st.PeerChunks++
+		} else {
+			st.ServerChunks++
+		}
 	}
 	if len(st.chunkSet) >= len(meta.ChunkHashes) {
 		st.Complete = true
@@ -2462,10 +3109,18 @@ func (e *chunkHTTPError) Error() string {
 // fetchChunk пытается получить чанк сначала с живых P2P-сидов (в порядке
 // круглой робин-очереди), а затем с FileServer как резервного WebSeed.
 func (p *P2PManager) fetchChunk(ctx context.Context, base, token, p2pToken string, meta *FileMeta, seeds []string, index int, failedSeeds *sync.Map) ([]byte, error) {
-	return p.fetchChunkWithOptions(ctx, base, token, p2pToken, meta, seeds, index, failedSeeds, false)
+	data, _, err := p.fetchChunkWithSource(ctx, base, token, p2pToken, meta, seeds, index, failedSeeds, false)
+	return data, err
 }
 
 func (p *P2PManager) fetchChunkWithOptions(ctx context.Context, base, token, p2pToken string, meta *FileMeta, seeds []string, index int, failedSeeds *sync.Map, serverUnavailable bool) ([]byte, error) {
+	data, _, err := p.fetchChunkWithSource(ctx, base, token, p2pToken, meta, seeds, index, failedSeeds, serverUnavailable)
+	return data, err
+}
+
+// fetchChunkWithSource скачивает чанк и сообщает, получен ли он от P2P-сида
+// (true) или от FileServer (false).
+func (p *P2PManager) fetchChunkWithSource(ctx context.Context, base, token, p2pToken string, meta *FileMeta, seeds []string, index int, failedSeeds *sync.Map, serverUnavailable bool) ([]byte, bool, error) {
 	_, length := chunkRange(meta, index)
 	wantHash := ""
 	if index >= 0 && index < len(meta.ChunkHashes) {
@@ -2477,17 +3132,20 @@ func (p *P2PManager) fetchChunkWithOptions(ctx context.Context, base, token, p2p
 	}
 
 	type chunkSource struct {
-		url      string
-		token    string
-		isSeed   bool
-		isServer bool
-		seed     string
+		url         string
+		token       string
+		isSeed      bool
+		isServer    bool
+		seed        string
+		lastForSeed bool
 	}
-	sources := make([]chunkSource, 0, len(seeds)+1)
+	sources := make([]chunkSource, 0, len(seeds)*2+1)
+	selfAddr := p.getSelfAddr()
+	ownPort := p.ListenPort()
 	if n := len(seeds); n > 0 {
 		for i := 0; i < n; i++ {
 			seed := strings.TrimSpace(seeds[(index+i)%n])
-			if seed == "" {
+			if seed == "" || (selfAddr != "" && seed == selfAddr) {
 				continue
 			}
 			if failedSeeds != nil {
@@ -2495,12 +3153,26 @@ func (p *P2PManager) fetchChunkWithOptions(ctx context.Context, base, token, p2p
 					continue
 				}
 			}
-			sources = append(sources, chunkSource{
-				url:    "http://" + seed + "/p2p/chunk/" + url.PathEscape(meta.ID) + "/" + strconv.Itoa(index),
-				token:  seedToken,
-				isSeed: true,
-				seed:   seed,
-			})
+			candidates := []string{seed}
+			// Два клиента на одном компьютере видят друг друга под одним
+			// внешним IP сервера; без NAT-loopback помогаем им через 127.0.0.1.
+			if host, port, err := net.SplitHostPort(seed); err == nil {
+				ip := net.ParseIP(host)
+				isLoopback := strings.EqualFold(host, "localhost") ||
+					(ip != nil && ip.IsLoopback())
+				if !isLoopback && port != strconv.Itoa(ownPort) {
+					candidates = append([]string{net.JoinHostPort("127.0.0.1", port)}, candidates...)
+				}
+			}
+			for ci, candidate := range candidates {
+				sources = append(sources, chunkSource{
+					url:         "http://" + candidate + "/p2p/chunk/" + url.PathEscape(meta.ID) + "/" + strconv.Itoa(index),
+					token:       seedToken,
+					isSeed:      true,
+					seed:        seed,
+					lastForSeed: ci == len(candidates)-1,
+				})
+			}
 		}
 	}
 	serverGone := serverUnavailable
@@ -2516,23 +3188,19 @@ func (p *P2PManager) fetchChunkWithOptions(ctx context.Context, base, token, p2p
 	var lastErr error
 	for _, src := range sources {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
-		attemptCtx := ctx
-		var cancel context.CancelFunc
+		idleTimeout := chunkIdleTimeout
 		if src.isSeed {
 			// Недоступный пир не должен надолго задерживать переход к следующему источнику.
-			attemptCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			idleTimeout = chunkPeerIdleTimeout
 		}
-		data, err := p.downloadChunkURL(attemptCtx, src.url, src.token, length, wantHash)
-		if cancel != nil {
-			cancel()
-		}
+		data, err := p.downloadChunkURL(ctx, src.url, src.token, length, wantHash, idleTimeout)
 		if err == nil {
 			if limitErr := p.downloadLimiter.WaitContext(ctx, len(data)); limitErr != nil {
-				return nil, limitErr
+				return nil, false, limitErr
 			}
-			return data, nil
+			return data, src.isSeed, nil
 		}
 		if src.isServer {
 			var httpErr *chunkHTTPError
@@ -2543,7 +3211,7 @@ func (p *P2PManager) fetchChunkWithOptions(ctx context.Context, base, token, p2p
 			}
 		}
 		lastErr = err
-		if src.isSeed && failedSeeds != nil {
+		if src.isSeed && src.lastForSeed && failedSeeds != nil {
 			// 404/416 означают лишь, что у пира нет этого чанка (частичная раздача),
 			// а сетевые ошибки, отказ авторизации или битый SHA256 — что сид бесполезен.
 			var httpErr *chunkHTTPError
@@ -2553,18 +3221,53 @@ func (p *P2PManager) fetchChunkWithOptions(ctx context.Context, base, token, p2p
 		}
 	}
 	if serverGone {
-		return nil, errServerFileUnavailable
+		return nil, false, errServerFileUnavailable
 	}
 	if lastErr == nil {
 		lastErr = errors.New("нет доступных источников чанка")
 	}
-	return nil, lastErr
+	return nil, false, lastErr
+}
+
+// chunkActivityReader сбрасывает таймаут простоя при каждом получении данных.
+type chunkActivityReader struct {
+	r     io.Reader
+	reset func()
+}
+
+func (r *chunkActivityReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 && r.reset != nil {
+		r.reset()
+	}
+	return n, err
+}
+
+// chunkRequestError выбирает ошибку запроса: отмену родителя, таймаут простоя
+// или исходную сетевую ошибку.
+func chunkRequestError(parent, reqCtx context.Context, err error) error {
+	if parent != nil && parent.Err() != nil {
+		return parent.Err()
+	}
+	if cause := context.Cause(reqCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
 }
 
 // downloadChunkURL скачивает один чанк, проверяя его размер и SHA256.
-func (p *P2PManager) downloadChunkURL(ctx context.Context, rawURL, token string, expected int64, wantHash string) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+// idleTimeout ограничивает простой (отсутствие новых данных), но не общую
+// длительность передачи, чтобы медленный, но стабильный канал не обрывался.
+func (p *P2PManager) downloadChunkURL(ctx context.Context, rawURL, token string, expected int64, wantHash string, idleTimeout time.Duration) ([]byte, error) {
+	if idleTimeout <= 0 {
+		idleTimeout = chunkIdleTimeout
+	}
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(idleTimeout, func() {
+		cancel(fmt.Errorf("%w (%s без данных)", errChunkStalled, idleTimeout))
+	})
+	defer timer.Stop()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -2574,7 +3277,7 @@ func (p *P2PManager) downloadChunkURL(ctx context.Context, rawURL, token string,
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, chunkRequestError(ctx, reqCtx, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -2582,9 +3285,13 @@ func (p *P2PManager) downloadChunkURL(ctx context.Context, rawURL, token string,
 		return nil, &chunkHTTPError{code: resp.StatusCode}
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, expected+1))
+	body := io.Reader(&chunkActivityReader{
+		r:     resp.Body,
+		reset: func() { timer.Reset(idleTimeout) },
+	})
+	data, err := io.ReadAll(io.LimitReader(body, expected+1))
 	if err != nil {
-		return nil, err
+		return nil, chunkRequestError(ctx, reqCtx, err)
 	}
 	if int64(len(data)) != expected {
 		return nil, fmt.Errorf("неверный размер чанка: получено %d из %d байт", len(data), expected)

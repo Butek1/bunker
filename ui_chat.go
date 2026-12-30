@@ -46,6 +46,10 @@ const (
 	chatTimeTextSize float32 = 12
 	chatNickTextSize float32 = 14
 	chatNickGap      float32 = 8
+
+	// Небольшая задержка перед удалением отсутствующих в /api/files файлов:
+	// защищает только что отправленную карточку от гонки со старым снимком списка.
+	fileFeedPruneGrace = 2 * time.Second
 )
 
 // fileCardRuntime — изменяемое состояние карточки файла в UI.
@@ -69,6 +73,7 @@ type pendingUploadState int
 const (
 	pendingUploadSending pendingUploadState = iota
 	pendingUploadProcessing
+	pendingUploadWaitingNetwork
 	pendingUploadFailed
 )
 
@@ -80,6 +85,8 @@ type pendingUpload struct {
 	Name      string
 	Size      int64
 	FileID    string
+	LocalPath string
+	TempFile  bool // временный файл (вставка из буфера), удалить после отправки
 	Time      time.Time
 	Seq       uint64
 	Progress  float64 // 0..1
@@ -469,12 +476,20 @@ func newChatMessageRow(app *App) *chatMessageRow {
 	return r
 }
 
-// Tapped открывает картинку карточки по клику на превью/фон (кнопка «▶» делает то же).
+// Tapped открывает картинку карточки по клику на превью/фон.
 func (r *chatMessageRow) Tapped(*fyne.PointEvent) {
 	if r.app == nil || r.msg.Kind != "file" || r.msg.FileKind != "image" {
 		return
 	}
 	r.app.onFileCardWatch(r.msg)
+}
+
+// TappedSecondary открывает контекстное меню сообщения по правому клику.
+func (r *chatMessageRow) TappedSecondary(e *fyne.PointEvent) {
+	if r.app == nil || r.msg.Kind == "upload" {
+		return
+	}
+	r.app.showChatMessageMenu(r.msg, e.AbsolutePosition)
 }
 
 func (r *chatMessageRow) SetMessage(msg ChatMessage) {
@@ -488,6 +503,9 @@ func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 		r.nickText.Color = discordText
 	}
 	r.uploadCard.Hide()
+	// У своих сообщений отключаем встроенное меню выделения Fyne, чтобы
+	// правый клик открывал наше меню с редактированием и удалением.
+	r.text.Selectable = msg.Kind == "text" && !msg.IsSelf
 	if msg.Kind == "file" {
 		r.text.Hide()
 		r.fileCard.Show()
@@ -564,6 +582,8 @@ func uploadCardStatusText(u pendingUpload) string {
 		return "Ошибка отправки"
 	case pendingUploadProcessing:
 		return "Обработка на сервере…"
+	case pendingUploadWaitingNetwork:
+		return "Ожидание сети для продолжения…"
 	default:
 		pct := int(u.Progress * 100)
 		if pct < 0 {
@@ -735,7 +755,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	}
 	r.fileDlBtn.SetDisabled(st.Downloading)
 
-	if kind == "video" || kind == "image" {
+	if kind == "video" {
 		r.centerBox.Show()
 		r.centerPlayBtn.SetText("")
 		r.centerPlayBtn.SetIcon(centerPlayIconRes)
@@ -979,7 +999,7 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 	})
 	a.chatPlusBtn.Importance = widget.LowImportance
 
-	a.chatEntry = widget.NewEntry()
+	a.chatEntry = newChatInputEntry(a)
 	a.chatEntry.SetPlaceHolder(chatInputPlaceholder)
 	a.chatEntry.OnSubmitted = func(string) {
 		a.sendChatMessage()
@@ -1064,6 +1084,9 @@ func (a *App) handleChannelLocked(channelID uint32) {
 	}
 	a.channelLocked[channelID] = true
 	delete(a.chatHistory, channelID)
+	if a.p2p != nil {
+		a.p2p.ResetMessagesETag(channelID)
+	}
 	if channelID != a.viewedChannelID {
 		return
 	}
@@ -1208,9 +1231,11 @@ func (a *App) loadChannelHistory(channelID uint32) {
 	})
 }
 
-// mergeServerMessages добавляет сообщения с сервера в историю канала,
-// дедуплицируя текст (по ID/отправителю+тексту+времени) и файлы по FileID.
-func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) {
+// mergeServerMessages приводит историю канала в соответствие с серверной:
+// добавляет новые сообщения, обновляет изменённый текст и метаданные файлов,
+// удаляет устаревшие серверные (Synced) сообщения. Локальные сообщения Mumble
+// (Synced == false), ещё не подтверждённые сервером, сохраняются.
+func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) (changed, added bool) {
 	if a.chatHistory == nil {
 		a.chatHistory = make(map[uint32][]ChatMessage)
 	}
@@ -1226,7 +1251,23 @@ func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) {
 			fileIdx[hist[i].FileID] = i
 		}
 	}
-	changed := false
+	matched := make([]bool, len(hist))
+	findLocalText := func(raw ChatMessage) int {
+		for i := len(hist) - 1; i >= 0; i-- {
+			if matched[i] {
+				continue
+			}
+			m := hist[i]
+			if m.Kind != "text" || m.Synced {
+				continue
+			}
+			if m.Sender == raw.Sender && m.Text == raw.Text && absDuration(m.Time.Sub(raw.Time)) <= 5*time.Second {
+				return i
+			}
+		}
+		return -1
+	}
+
 	for _, raw := range serverMsgs {
 		if raw.Kind == "" {
 			raw.Kind = "text"
@@ -1244,6 +1285,7 @@ func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) {
 			raw.Time = raw.Time.Local()
 		}
 		raw.IsSelf = selfNick != "" && strings.EqualFold(raw.Sender, selfNick)
+		raw.Synced = true
 		if raw.ID == "" {
 			raw.ID = nextChatMessageID()
 		}
@@ -1251,43 +1293,98 @@ func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) {
 			if raw.FileID == "" {
 				continue
 			}
-			if _, ok := fileIdx[raw.FileID]; ok {
+			idx, ok := fileIdx[raw.FileID]
+			if !ok {
+				if idIdx, okID := byID[raw.ID]; okID && !matched[idIdx] {
+					idx, ok = idIdx, true
+				}
+			}
+			if ok {
+				old := hist[idx]
+				if old.ID != raw.ID || old.Sender != raw.Sender || old.Kind != raw.Kind ||
+					old.Text != raw.Text || old.FileID != raw.FileID || old.FileKind != raw.FileKind ||
+					old.FileSize != raw.FileSize || old.FileName != raw.FileName ||
+					!old.Time.Equal(raw.Time) || old.IsSelf != raw.IsSelf || !old.Synced {
+					if old.ID != "" && old.ID != raw.ID {
+						delete(byID, old.ID)
+					}
+					hist[idx] = raw
+					changed = true
+				}
+				matched[idx] = true
+				fileIdx[raw.FileID] = idx
+				if raw.ID != "" {
+					byID[raw.ID] = idx
+				}
 				continue
 			}
 			hist = append(hist, raw)
-			fileIdx[raw.FileID] = len(hist) - 1
-			byID[raw.ID] = len(hist) - 1
-			changed = true
+			matched = append(matched, true)
+			idx = len(hist) - 1
+			fileIdx[raw.FileID] = idx
+			if raw.ID != "" {
+				byID[raw.ID] = idx
+			}
+			changed, added = true, true
 			a.refreshFileSeeds(raw.FileID)
 			continue
 		}
-		if _, ok := byID[raw.ID]; ok {
-			continue
-		}
-		matched := -1
-		for i := len(hist) - 1; i >= 0; i-- {
-			m := hist[i]
-			if m.Kind != "text" {
+		if idx, ok := byID[raw.ID]; ok {
+			if matched[idx] {
 				continue
 			}
-			if m.Sender == raw.Sender && m.Text == raw.Text && absDuration(m.Time.Sub(raw.Time)) <= 5*time.Second {
-				matched = i
-				break
+			old := hist[idx]
+			if old.Kind != raw.Kind || old.Sender != raw.Sender || old.Text != raw.Text ||
+				!old.Time.Equal(raw.Time) || old.IsSelf != raw.IsSelf || !old.Synced {
+				hist[idx] = raw
+				changed = true
 			}
+			matched[idx] = true
+			continue
 		}
-		if matched >= 0 {
-			hist[matched].ID = raw.ID
-			hist[matched].Time = raw.Time
-			hist[matched].IsSelf = raw.IsSelf
-			byID[raw.ID] = matched
+		if idx := findLocalText(raw); idx >= 0 {
+			oldID := hist[idx].ID
+			hist[idx] = raw
+			matched[idx] = true
+			if oldID != "" && oldID != raw.ID {
+				delete(byID, oldID)
+			}
+			if raw.ID != "" {
+				byID[raw.ID] = idx
+			}
+			changed = true
 			continue
 		}
 		hist = append(hist, raw)
-		byID[raw.ID] = len(hist) - 1
-		changed = true
+		matched = append(matched, true)
+		if raw.ID != "" {
+			byID[raw.ID] = len(hist) - 1
+		}
+		changed, added = true, true
+	}
+
+	// Удаляем серверные текстовые сообщения, которых больше нет на сервере.
+	// Файловые карточки удаляются отдельно по полному списку /api/files.
+	if len(hist) > 0 {
+		kept := hist[:0]
+		for i := range hist {
+			m := hist[i]
+			if !matched[i] && m.Synced && m.Kind != "file" {
+				changed = true
+				continue
+			}
+			kept = append(kept, m)
+		}
+		for i := len(kept); i < len(hist); i++ {
+			hist[i] = ChatMessage{}
+		}
+		hist = kept
 	}
 	if changed {
 		sort.SliceStable(hist, func(i, j int) bool {
+			if hist[i].Time.Equal(hist[j].Time) {
+				return hist[i].ID < hist[j].ID
+			}
 			return hist[i].Time.Before(hist[j].Time)
 		})
 		if len(hist) > chatHistoryLimit {
@@ -1297,6 +1394,7 @@ func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) {
 		}
 		a.chatHistory[channelID] = hist
 	}
+	return changed, added
 }
 
 func absDuration(d time.Duration) time.Duration {
@@ -1571,10 +1669,22 @@ func (a *App) sendChatMessage() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
-			if err := p2p.SaveMessage(ctx, saved); err != nil && errors.Is(err, ErrChannelPasswordRequired) {
-				if a.closing.Load() {
-					return
-				}
+			err := p2p.SaveMessage(ctx, saved)
+			if a.closing.Load() {
+				return
+			}
+			if err == nil {
+				// Сообщение подтверждено сервером: иначе быстрое удаление
+				// с другого клиента оставит локальную копию навсегда.
+				fyne.Do(func() {
+					if a.closing.Load() {
+						return
+					}
+					a.markLocalMessageSynced(saved.ChannelID, saved.ID)
+				})
+				return
+			}
+			if errors.Is(err, ErrChannelPasswordRequired) {
 				fyne.Do(func() {
 					if a.closing.Load() {
 						return
@@ -1727,6 +1837,24 @@ func (a *App) setPendingUploadError(id, errMsg string) {
 	p.State = pendingUploadFailed
 	p.ErrMsg = errMsg
 	snapshot := *p
+	tempPath := pendingUploadTempPath(p)
+	a.pendingMu.Unlock()
+	removeTempUploadFile(tempPath)
+	if row := a.pendingRows[id]; row != nil {
+		row.updateUploadProgress(snapshot)
+	}
+}
+
+func (a *App) setPendingUploadWaitingNetwork(id string) {
+	a.pendingMu.Lock()
+	p := a.pendingUploads[id]
+	if p == nil {
+		a.pendingMu.Unlock()
+		return
+	}
+	p.State = pendingUploadWaitingNetwork
+	p.ErrMsg = ""
+	snapshot := *p
 	a.pendingMu.Unlock()
 	if row := a.pendingRows[id]; row != nil {
 		row.updateUploadProgress(snapshot)
@@ -1743,14 +1871,31 @@ func (a *App) cleanupPendingRow(id string) {
 	delete(a.pendingRows, id)
 }
 
+// pendingUploadTempPath возвращает путь временного файла вставки для удаления.
+// Вызывается под a.pendingMu.
+func pendingUploadTempPath(p *pendingUpload) string {
+	if p == nil || !p.TempFile {
+		return ""
+	}
+	return p.LocalPath
+}
+
+func removeTempUploadFile(path string) {
+	if path != "" {
+		_ = os.Remove(path)
+	}
+}
+
 func (a *App) removePendingUpload(id string) bool {
 	a.pendingMu.Lock()
-	_, ok := a.pendingUploads[id]
+	p, ok := a.pendingUploads[id]
 	if ok {
 		delete(a.pendingUploads, id)
 	}
+	tempPath := pendingUploadTempPath(p)
 	a.pendingMu.Unlock()
 	if ok {
+		removeTempUploadFile(tempPath)
 		a.cleanupPendingRow(id)
 	}
 	return ok
@@ -1774,11 +1919,13 @@ func (a *App) onPendingUploadAction(id string) {
 		return
 	}
 	delete(a.pendingUploads, id)
+	tempPath := pendingUploadTempPath(p)
 	a.pendingMu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+	removeTempUploadFile(tempPath)
 	a.cleanupPendingRow(id)
 	a.refreshChatList(false)
 }
@@ -1788,10 +1935,20 @@ func (a *App) cancelPendingUploads() {
 	uploads := a.pendingUploads
 	a.pendingUploads = nil
 	a.pendingMu.Unlock()
+	var tempPaths []string
 	for _, p := range uploads {
-		if p != nil && p.cancel != nil {
+		if p == nil {
+			continue
+		}
+		if path := pendingUploadTempPath(p); path != "" {
+			tempPaths = append(tempPaths, path)
+		}
+		if p.cancel != nil {
 			p.cancel()
 		}
+	}
+	for _, path := range tempPaths {
+		removeTempUploadFile(path)
 	}
 }
 
@@ -2015,6 +2172,7 @@ func (a *App) pollRoomFeedOnce() {
 		return
 	}
 	chID := a.viewedChannelIDAtomic.Load()
+	fetchStart := time.Now()
 	files, err := a.p2p.FetchFiles(chID)
 	if err != nil {
 		if errors.Is(err, ErrChannelPasswordRequired) && !a.closing.Load() {
@@ -2032,6 +2190,27 @@ func (a *App) pollRoomFeedOnce() {
 	if a.closing.Load() {
 		return
 	}
+	msgs, msgsChanged, msgErr := a.p2p.FetchMessagesIfChanged(chID)
+	if msgErr != nil && errors.Is(msgErr, ErrChannelPasswordRequired) {
+		if !a.closing.Load() {
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				if chID == a.viewedChannelIDAtomic.Load() && !a.channelLocked[chID] {
+					a.handleChannelLocked(chID)
+				}
+			})
+		}
+		return
+	}
+	if msgErr != nil {
+		msgsChanged = false
+		msgs = nil
+	}
+	if a.closing.Load() {
+		return
+	}
 	fyne.Do(func() {
 		if a.closing.Load() {
 			return
@@ -2043,19 +2222,80 @@ func (a *App) pollRoomFeedOnce() {
 			}
 			go a.loadChannelHistory(chID)
 		}
-		a.mergeFeedFiles(chID, files)
+		a.mergeFeedFiles(chID, files, fetchStart.Add(-fileFeedPruneGrace))
+		if msgsChanged {
+			msgChanged, added := a.mergeServerMessages(chID, msgs)
+			if msgChanged && chID == a.viewedChannelID {
+				a.refreshChatList(added)
+			}
+		}
 	})
 }
 
 // mergeFeedFiles объединяет файлы комнаты с историей чата: обновляет карточки
 // по FileID и вставляет новые так, чтобы текст и файлы шли по времени.
+// Если pruneBefore не нулевой, это полный снимок /api/files: отсутствующие на
+// сервере файлы старше pruneBefore удаляются из ленты и локального состояния.
 // Возвращает true, если лента текущего канала была обновлена.
-func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) bool {
+func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta, pruneBefore time.Time) bool {
 	if a.chatHistory == nil {
 		a.chatHistory = make(map[uint32][]ChatMessage)
 	}
 	hist := a.chatHistory[channelID]
 	selfNick := a.chatSelfNick()
+	changed := false
+	added := false
+
+	var removedFileIDs []string
+	if !pruneBefore.IsZero() {
+		present := make(map[string]bool, len(files))
+		for i := range files {
+			if files[i].ID != "" {
+				present[files[i].ID] = true
+			}
+		}
+		kept := hist[:0]
+		for i := range hist {
+			m := hist[i]
+			if m.Kind == "file" && m.Synced && m.FileID != "" && !present[m.FileID] {
+				// Не удаляем только что появившийся файл: снимок /api/files
+				// мог быть получен до завершения его загрузки.
+				if !m.Time.IsZero() && m.Time.After(pruneBefore) {
+					kept = append(kept, m)
+					continue
+				}
+				removedFileIDs = append(removedFileIDs, m.FileID)
+				changed = true
+				continue
+			}
+			kept = append(kept, m)
+		}
+		for i := len(kept); i < len(hist); i++ {
+			hist[i] = ChatMessage{}
+		}
+		hist = kept
+
+		// Очищаем осиротевшие карточки файлов этого канала.
+		a.fileMu.Lock()
+		var orphanCards []string
+		for id, st := range a.fileCards {
+			if id == "" || present[id] || st == nil || st.Meta == nil {
+				continue
+			}
+			if st.Meta.ChannelID != channelID {
+				continue
+			}
+			if !st.Meta.CreatedAt.IsZero() && st.Meta.CreatedAt.After(pruneBefore) {
+				continue
+			}
+			orphanCards = append(orphanCards, id)
+		}
+		for _, id := range orphanCards {
+			delete(a.fileCards, id)
+		}
+		a.fileMu.Unlock()
+	}
+
 	existing := make(map[string]int)
 	for i := range hist {
 		if hist[i].Kind == "file" && hist[i].FileID != "" {
@@ -2063,8 +2303,6 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) bool {
 		}
 	}
 
-	changed := false
-	added := false
 	for i := range files {
 		meta := files[i]
 		if meta.ID == "" {
@@ -2115,13 +2353,14 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) bool {
 			old := hist[idx]
 			isSelf := old.IsSelf || (selfNick != "" && strings.EqualFold(sender, selfNick))
 			if old.Sender != sender || old.FileKind != kind || old.FileSize != meta.Size ||
-				old.FileName != meta.Name || !old.Time.Equal(when) || old.IsSelf != isSelf {
+				old.FileName != meta.Name || !old.Time.Equal(when) || old.IsSelf != isSelf || !old.Synced {
 				old.Sender = sender
 				old.IsSelf = isSelf
 				old.FileKind = kind
 				old.FileSize = meta.Size
 				old.FileName = meta.Name
 				old.Time = when
+				old.Synced = true
 				hist[idx] = old
 				changed = true
 			}
@@ -2135,6 +2374,7 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) bool {
 			Kind:      "file",
 			Time:      when,
 			IsSelf:    selfNick != "" && strings.EqualFold(sender, selfNick),
+			Synced:    true,
 			FileID:    meta.ID,
 			FileKind:  kind,
 			FileSize:  meta.Size,
@@ -2146,8 +2386,15 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta) bool {
 		a.refreshFileSeeds(meta.ID)
 	}
 
+	for _, id := range removedFileIDs {
+		a.removeLocalFile(id)
+	}
+
 	if changed {
 		sort.SliceStable(hist, func(i, j int) bool {
+			if hist[i].Time.Equal(hist[j].Time) {
+				return hist[i].ID < hist[j].ID
+			}
 			return hist[i].Time.Before(hist[j].Time)
 		})
 		if len(hist) > chatHistoryLimit {
@@ -2213,24 +2460,54 @@ func localPathFromURI(uri fyne.URI) string {
 // startFileUpload запускает фоновую отправку выбранного файла на FileServer.
 // Сразу добавляет в ленту канала карточку отправки с прогрессом и отменой.
 func (a *App) startFileUpload(localPath string) {
+	a.startFileUploadToChannel(localPath, a.viewedChannelID, false)
+}
+
+// startFileUploadToChannel запускает отправку файла в указанный канал.
+// tempFile отмечает временный файл вставки из буфера — он удаляется после
+// завершения, отмены или ошибки отправки.
+func (a *App) startFileUploadToChannel(localPath string, chID uint32, tempFile bool) {
 	if a.p2p == nil {
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
 		return
 	}
-	if a.channelLocked[a.viewedChannelID] {
-		a.showChannelPasswordDialog(a.viewedChannelID)
+	if a.channelLocked[chID] {
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
+		if chID == a.viewedChannelID {
+			a.showChannelPasswordDialog(chID)
+		}
 		return
 	}
 	info, err := os.Stat(localPath)
 	if err != nil {
-		dialog.ShowError(err, a.win)
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
+		if !a.closing.Load() && a.win != nil {
+			dialog.ShowError(err, a.win)
+		}
 		return
 	}
 	if info.IsDir() {
-		dialog.ShowInformation("Файл", "Нельзя отправить папку — выберите файл.", a.win)
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
+		if !a.closing.Load() && a.win != nil {
+			dialog.ShowInformation("Файл", "Нельзя отправить папку — выберите файл.", a.win)
+		}
 		return
 	}
+	a.enqueueFileUpload(localPath, chID, tempFile, info)
+}
+
+// enqueueFileUpload создаёт карточку отправки и запускает фоновую загрузку.
+// Вызывается из UI-потока после проверки файла.
+func (a *App) enqueueFileUpload(localPath string, chID uint32, tempFile bool, info os.FileInfo) {
 	name := filepath.Base(localPath)
-	chID := a.viewedChannelID
 	sender := a.chatSelfNick()
 	ctx, cancel := context.WithCancel(context.Background())
 	uploadID := nextChatMessageID()
@@ -2240,103 +2517,168 @@ func (a *App) startFileUpload(localPath string) {
 		Sender:    sender,
 		Name:      name,
 		Size:      info.Size(),
+		LocalPath: localPath,
+		TempFile:  tempFile,
 		Time:      time.Now(),
 		State:     pendingUploadSending,
 		cancel:    cancel,
 	})
 	a.refreshChatList(true)
 
-	go func() {
-		defer cancel()
-		meta, uploadErr := a.p2p.UploadFile(ctx, localPath, chID, sender, func(sent, total int64) {
-			progress := 0.0
-			if total > 0 {
-				progress = float64(sent) / float64(total)
-			}
-			if progress < 0 {
-				progress = 0
-			}
-			if progress > 1 {
-				progress = 1
-			}
-			fyne.Do(func() {
-				if a.closing.Load() {
-					return
-				}
-				a.updatePendingUploadProgress(uploadID, progress)
-			})
-		})
-		if uploadErr != nil {
+	go a.runPendingUploadAttempt(uploadID, localPath, chID, sender, ctx, cancel)
+}
+
+// runPendingUploadAttempt выполняет одну попытку отправки файла для карточки.
+// При сетевой ошибке карточка переводится в ожидание сети и сохраняется.
+func (a *App) runPendingUploadAttempt(uploadID, localPath string, chID uint32, sender string, ctx context.Context, cancel context.CancelFunc) {
+	defer cancel()
+	meta, uploadErr := a.p2p.UploadFile(ctx, localPath, chID, sender, func(sent, total int64) {
+		progress := 0.0
+		if total > 0 {
+			progress = float64(sent) / float64(total)
+		}
+		if progress < 0 {
+			progress = 0
+		}
+		if progress > 1 {
+			progress = 1
+		}
+		fyne.Do(func() {
 			if a.closing.Load() {
 				return
 			}
-			if errors.Is(uploadErr, context.Canceled) || errors.Is(uploadErr, context.DeadlineExceeded) {
-				fyne.Do(func() {
-					if a.closing.Load() {
-						return
-					}
-					if a.removePendingUpload(uploadID) {
-						a.refreshChatList(false)
-					}
-				})
-				return
-			}
-			if errors.Is(uploadErr, ErrChannelPasswordRequired) {
-				fyne.Do(func() {
-					if a.closing.Load() {
-						return
-					}
-					if a.removePendingUpload(uploadID) && chID == a.viewedChannelID {
-						a.handleChannelLocked(chID)
-					}
-				})
-				return
-			}
-			fyne.Do(func() {
-				if a.closing.Load() {
-					return
-				}
-				a.setPendingUploadError(uploadID, uploadErr.Error())
-			})
-			return
-		}
+			a.updatePendingUploadProgress(uploadID, progress)
+		})
+	})
+	if uploadErr != nil {
 		if a.closing.Load() {
 			return
 		}
-		if meta == nil {
+		if errors.Is(uploadErr, context.Canceled) || errors.Is(uploadErr, context.DeadlineExceeded) {
 			fyne.Do(func() {
 				if a.closing.Load() {
 					return
 				}
-				a.setPendingUploadError(uploadID, "сервер не вернул метаданные файла")
+				if a.removePendingUpload(uploadID) {
+					a.refreshChatList(false)
+				}
 			})
 			return
 		}
-		kind := fileKindForName(meta.Name)
-		if kind == "video" || kind == "image" {
-			a.setPendingUploadFileID(uploadID, meta.ID)
+		if errors.Is(uploadErr, ErrChannelPasswordRequired) {
 			fyne.Do(func() {
 				if a.closing.Load() {
 					return
 				}
-				a.markPendingUploadProcessing(uploadID)
+				if a.removePendingUpload(uploadID) && chID == a.viewedChannelID {
+					a.handleChannelLocked(chID)
+				}
 			})
-			if kind == "video" {
-				a.p2p.GenerateAndUploadThumb(ctx, meta.ID, localPath)
-			} else {
-				a.p2p.GenerateAndUploadImageThumb(ctx, meta.ID, localPath)
-			}
+			return
 		}
-		if a.closing.Load() {
+		if isNetworkUnavailableError(uploadErr) {
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.setPendingUploadWaitingNetwork(uploadID)
+			})
 			return
 		}
 		fyne.Do(func() {
 			if a.closing.Load() {
 				return
 			}
-			a.finishPendingUpload(uploadID, meta, chID, sender)
+			a.setPendingUploadError(uploadID, uploadErr.Error())
 		})
-	}()
+		return
+	}
+	if a.closing.Load() {
+		return
+	}
+	if meta == nil {
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.setPendingUploadError(uploadID, "сервер не вернул метаданные файла")
+		})
+		return
+	}
+	kind := fileKindForName(meta.Name)
+	if kind == "video" || kind == "image" {
+		a.setPendingUploadFileID(uploadID, meta.ID)
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.markPendingUploadProcessing(uploadID)
+		})
+		if kind == "video" {
+			a.p2p.GenerateAndUploadThumb(ctx, meta.ID, localPath)
+		} else {
+			a.p2p.GenerateAndUploadImageThumb(ctx, meta.ID, localPath)
+		}
+	}
+	if a.closing.Load() {
+		return
+	}
+	fyne.Do(func() {
+		if a.closing.Load() {
+			return
+		}
+		a.finishPendingUpload(uploadID, meta, chID, sender)
+	})
+}
+
+// resumeWaitingUploads перезапускает исходящие отправки, ожидавшие сеть.
+// Вызывается в UI-потоке при восстановлении подключения.
+func (a *App) resumeWaitingUploads() {
+	if a == nil || a.closing.Load() || a.p2p == nil {
+		return
+	}
+	type resumedUpload struct {
+		row    pendingUpload
+		id     string
+		path   string
+		chID   uint32
+		sender string
+		ctx    context.Context
+		cancel context.CancelFunc
+	}
+	var tasks []resumedUpload
+	a.pendingMu.Lock()
+	for id, p := range a.pendingUploads {
+		if p == nil || p.State != pendingUploadWaitingNetwork {
+			continue
+		}
+		if strings.TrimSpace(p.LocalPath) == "" {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		p.cancel = cancel
+		p.State = pendingUploadSending
+		p.Progress = 0
+		p.ErrMsg = ""
+		tasks = append(tasks, resumedUpload{
+			row:    *p,
+			id:     id,
+			path:   p.LocalPath,
+			chID:   p.ChannelID,
+			sender: p.Sender,
+			ctx:    ctx,
+			cancel: cancel,
+		})
+	}
+	a.pendingMu.Unlock()
+	for _, t := range tasks {
+		if row := a.pendingRows[t.id]; row != nil {
+			row.updateUploadProgress(t.row)
+		}
+	}
+	for _, t := range tasks {
+		go a.runPendingUploadAttempt(t.id, t.path, t.chID, t.sender, t.ctx, t.cancel)
+	}
 }
 
 // finishPendingUpload убирает временную карточку отправки и добавляет в ленту
@@ -2367,7 +2709,7 @@ func (a *App) finishPendingUpload(uploadID string, meta *FileMeta, chID uint32, 
 		m := *meta
 		s.Meta = &m
 	})
-	refreshed := a.mergeFeedFiles(chID, []FileMeta{*meta})
+	refreshed := a.mergeFeedFiles(chID, []FileMeta{*meta}, time.Time{})
 	a.refreshFileSeeds(meta.ID)
 	if removed && chID == a.viewedChannelID && !refreshed {
 		a.refreshChatList(true)

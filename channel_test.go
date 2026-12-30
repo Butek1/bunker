@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -172,6 +173,252 @@ func TestMergeServerMessagesDeduplicates(t *testing.T) {
 	a.mergeServerMessages(1, serverMsgs)
 	if len(a.chatHistory[1]) != 4 {
 		t.Fatalf("повторное слияние продублировало историю: %d", len(a.chatHistory[1]))
+	}
+}
+
+func TestMergeServerMessagesSyncsEditDeleteAndLocal(t *testing.T) {
+	a := &App{
+		cfg:         &Config{Nickname: "Alice"},
+		chatHistory: make(map[uint32][]ChatMessage),
+	}
+	now := time.Now().Local().Truncate(time.Second)
+	a.chatHistory[1] = []ChatMessage{
+		{ID: "mumble-in", ChannelID: 1, Sender: "Bob", Kind: "text", Text: "из mumble", Time: now.Add(-10 * time.Second)},
+		{ID: "local-self", ChannelID: 1, Sender: "Alice", Kind: "text", Text: "привет", Time: now, IsSelf: true, Synced: false},
+		{ID: "srv-edit", ChannelID: 1, Sender: "Alice", Kind: "text", Text: "старое", Time: now.Add(time.Second), IsSelf: true, Synced: true},
+		{ID: "srv-gone", ChannelID: 1, Sender: "Bob", Kind: "text", Text: "удалили", Time: now.Add(2 * time.Second), Synced: true},
+		{ID: "mumble-echo", ChannelID: 1, Sender: "Bob", Kind: "text", Text: "эхо", Time: now.Add(3 * time.Second)},
+	}
+	serverMsgs := []ChatMessage{
+		{ID: "srv-text", ChannelID: 1, Sender: "Alice", Kind: "text", Text: "привет", Time: now.Add(2 * time.Second)},
+		{ID: "srv-edit", ChannelID: 1, Sender: "Alice", Kind: "text", Text: "новое", Time: now.Add(time.Second)},
+	}
+	changed, added := a.mergeServerMessages(1, serverMsgs)
+	if !changed || added {
+		t.Fatalf("mergeServerMessages: changed=%v added=%v, ожидалось true/false", changed, added)
+	}
+	hist := a.chatHistory[1]
+	if len(hist) != 4 {
+		t.Fatalf("ожидалось 4 сообщения, получено %d: %+v", len(hist), hist)
+	}
+	byID := make(map[string]ChatMessage, len(hist))
+	for _, m := range hist {
+		byID[m.ID] = m
+	}
+	if _, ok := byID["mumble-in"]; !ok {
+		t.Fatal("локальное входящее сообщение Mumble удалено")
+	}
+	if _, ok := byID["mumble-echo"]; !ok {
+		t.Fatal("локальное сообщение без серверного подтверждения удалено")
+	}
+	if _, ok := byID["srv-gone"]; ok {
+		t.Fatal("серверное удалённое сообщение осталось в истории")
+	}
+	m, ok := byID["srv-text"]
+	if !ok || m.Text != "привет" || !m.Synced || !m.IsSelf {
+		t.Fatalf("своё локальное сообщение не сопоставлено с серверным: %+v", byID)
+	}
+	if edit, ok := byID["srv-edit"]; !ok || edit.Text != "новое" {
+		t.Fatalf("отредактированное сообщение не обновлено: %+v", byID)
+	}
+
+	// Повторное слияние с тем же ответом ничего не меняет.
+	changed, added = a.mergeServerMessages(1, serverMsgs)
+	if changed || added {
+		t.Fatalf("повторное слияние: changed=%v added=%v", changed, added)
+	}
+}
+
+func TestMergeFeedFilesPrunesRemovedServerFiles(t *testing.T) {
+	now := time.Now().Local().Truncate(time.Second)
+	a := &App{
+		cfg:             &Config{Nickname: "Alice"},
+		chatHistory:     make(map[uint32][]ChatMessage),
+		fileCards:       make(map[string]*fileCardRuntime),
+		wpSessions:      make(map[string]*watchPartyState),
+		viewedChannelID: 1,
+	}
+	a.chatHistory[1] = []ChatMessage{
+		{ID: "f1", ChannelID: 1, Sender: "Alice", Kind: "file", FileID: "f1", FileKind: "video", FileName: "a.mp4", Time: now.Add(-10 * time.Second), Synced: true},
+		{ID: "f2", ChannelID: 1, Sender: "Bob", Kind: "file", FileID: "f2", FileKind: "video", FileName: "b.mp4", Time: now.Add(-9 * time.Second), Synced: true},
+		{ID: "new", ChannelID: 1, Sender: "Bob", Kind: "file", FileID: "new", FileKind: "image", FileName: "n.png", Time: now.Add(5 * time.Second), Synced: true},
+		{ID: "local", ChannelID: 1, Sender: "Bob", Kind: "file", FileID: "local", FileKind: "file", FileName: "l.bin", Time: now.Add(6 * time.Second), Synced: false},
+	}
+	old := time.Now().UTC().Add(-time.Minute)
+	a.fileCards["f1"] = &fileCardRuntime{Meta: &FileMeta{ID: "f1", ChannelID: 1, CreatedAt: old}}
+	a.fileCards["f2"] = &fileCardRuntime{Meta: &FileMeta{ID: "f2", ChannelID: 1, CreatedAt: old}}
+	a.wpSessions["f2"] = &watchPartyState{FileID: "f2"}
+	a.wpSessions["f1"] = &watchPartyState{FileID: "f1"}
+
+	before := now
+	changed := a.mergeFeedFiles(1, []FileMeta{
+		{ID: "f1", Name: "a.mp4", Size: 10, ChannelID: 1, Sender: "Alice", CreatedAt: old},
+	}, before)
+	if !changed {
+		t.Fatal("mergeFeedFiles не вернул changed=true")
+	}
+	hist := a.chatHistory[1]
+	byID := make(map[string]ChatMessage, len(hist))
+	for _, m := range hist {
+		byID[m.ID] = m
+	}
+	if _, ok := byID["f2"]; ok {
+		t.Fatal("удалённый с сервера файл f2 остался в истории")
+	}
+	if _, ok := byID["new"]; !ok {
+		t.Fatal("свежий файл new удалён как гонка со снимком")
+	}
+	if _, ok := byID["local"]; !ok {
+		t.Fatal("локальный несинхронизированный файл удалён")
+	}
+	if m, ok := byID["f1"]; !ok || !m.Synced || m.FileSize != 10 {
+		t.Fatalf("f1 не обновлён: %+v", byID)
+	}
+	if _, ok := a.fileCards["f2"]; ok {
+		t.Fatal("карточка удалённого файла f2 осталась")
+	}
+	if _, ok := a.fileCards["f1"]; !ok {
+		t.Fatal("карточка f1 удалена")
+	}
+	if _, ok := a.wpSessions["f2"]; ok {
+		t.Fatal("wp-сессия удалённого файла f2 осталась")
+	}
+	if _, ok := a.wpSessions["f1"]; !ok {
+		t.Fatal("wp-сессия f1 удалена")
+	}
+}
+
+func TestP2PMessagesETagAndMutations(t *testing.T) {
+	const token = "tok"
+	var mu sync.Mutex
+	etag := "v1"
+	var patchBody ChatMessage
+	var deletePath, deleteQuery, filePath, fileQuery string
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Auth-Token") != token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.URL.Path == "/api/messages" && r.Method == http.MethodGet:
+			mu.Lock()
+			cur := etag
+			mu.Unlock()
+			if r.Header.Get("If-None-Match") == cur {
+				w.Header().Set("ETag", cur)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", cur)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"ID":"m1","ChannelID":3,"Sender":"Alice","Kind":"text","Text":"hi","Time":"2026-01-01T00:00:00Z"}]`))
+		case r.URL.Path == "/api/messages" && r.Method == http.MethodPatch:
+			_ = json.NewDecoder(r.Body).Decode(&patchBody)
+			if patchBody.ID == "missing" {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			if patchBody.ID == "locked" {
+				http.Error(w, "channel password required", http.StatusForbidden)
+				return
+			}
+			if patchBody.ID == "other" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/api/messages" && r.Method == http.MethodDelete:
+			deletePath = r.URL.Path
+			deleteQuery = r.URL.RawQuery
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(r.URL.Path, "/api/files/"):
+			filePath = r.URL.EscapedPath()
+			fileQuery = r.URL.RawQuery
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	hostPort := strings.TrimPrefix(ts.URL, "https://")
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		t.Fatalf("разбор адреса тестового сервера: %v", err)
+	}
+	port := 0
+	for _, c := range portStr {
+		port = port*10 + int(c-'0')
+	}
+	p := &P2PManager{
+		host:             host,
+		port:             port,
+		token:            token,
+		httpClient:       ts.Client(),
+		dir:              t.TempDir(),
+		states:           map[string]*localFileState{},
+		announceCh:       make(chan struct{}, 1),
+		stopCh:           make(chan struct{}),
+		channelPasswords: map[uint32]string{},
+	}
+
+	const ch = uint32(3)
+	msgs, err := p.FetchMessages(ch)
+	if err != nil || len(msgs) != 1 || msgs[0].ID != "m1" {
+		t.Fatalf("FetchMessages: msgs=%+v err=%v", msgs, err)
+	}
+	if p.messagesETag(ch) != "v1" {
+		t.Fatalf("ETag не сохранён после GET: %q", p.messagesETag(ch))
+	}
+	msgs, changed, err := p.FetchMessagesIfChanged(ch)
+	if err != nil || changed || msgs != nil {
+		t.Fatalf("304: msgs=%+v changed=%v err=%v", msgs, changed, err)
+	}
+	mu.Lock()
+	etag = "v2"
+	mu.Unlock()
+	msgs, changed, err = p.FetchMessagesIfChanged(ch)
+	if err != nil || !changed || len(msgs) != 1 {
+		t.Fatalf("200 после изменения: msgs=%+v changed=%v err=%v", msgs, changed, err)
+	}
+	if p.messagesETag(ch) != "v2" {
+		t.Fatalf("ETag не обновлён: %q", p.messagesETag(ch))
+	}
+	p.ResetMessagesETag(ch)
+	if p.messagesETag(ch) != "" {
+		t.Fatal("ResetMessagesETag не очистил ETag")
+	}
+	if _, changed, err = p.FetchMessagesIfChanged(ch); err != nil || !changed {
+		t.Fatalf("после сброса ETag ожидался полный ответ: changed=%v err=%v", changed, err)
+	}
+
+	ctx := context.Background()
+	if err := p.EditMessage(ctx, ch, "m1", "новый"); err != nil {
+		t.Fatalf("EditMessage: %v", err)
+	}
+	if patchBody.ID != "m1" || patchBody.Text != "новый" || patchBody.ChannelID != ch || patchBody.Kind != "text" {
+		t.Fatalf("тело PATCH: %+v", patchBody)
+	}
+	if err := p.EditMessage(ctx, ch, "missing", "x"); err == nil || !isHTTPStatus(err, http.StatusNotFound) {
+		t.Fatalf("404 EditMessage: %v", err)
+	}
+	if err := p.EditMessage(ctx, ch, "locked", "x"); !errors.Is(err, ErrChannelPasswordRequired) {
+		t.Fatalf("403 пароля канала: %v", err)
+	}
+	if err := p.EditMessage(ctx, ch, "other", "x"); err == nil || !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("403 чужого сообщения: %v", err)
+	}
+	if err := p.DeleteMessage(ctx, ch, "m1"); err != nil {
+		t.Fatalf("DeleteMessage: %v", err)
+	}
+	if deletePath != "/api/messages" || deleteQuery != "channel=3&id=m1" {
+		t.Fatalf("DELETE сообщения: path=%q query=%q", deletePath, deleteQuery)
+	}
+	if err := p.DeleteFile(ctx, ch, "f 1"); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if filePath != "/api/files/f%201" || fileQuery != "channel=3" {
+		t.Fatalf("DELETE файла: path=%q query=%q", filePath, fileQuery)
 	}
 }
 

@@ -2,7 +2,11 @@
 
 package main
 
-import "syscall"
+import (
+	"errors"
+	"os"
+	"syscall"
+)
 
 const createNoWindowFlag = 0x08000000
 
@@ -12,4 +16,16 @@ func hiddenProcessAttr() *syscall.SysProcAttr {
 		HideWindow:    true,
 		CreationFlags: createNoWindowFlag,
 	}
+}
+
+// terminateProcess завершает дочерний процесс на Windows.
+func terminateProcess(proc *os.Process, _ <-chan struct{}) error {
+	if proc == nil {
+		return nil
+	}
+	err := proc.Kill()
+	if errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	return err
 }

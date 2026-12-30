@@ -25,6 +25,7 @@ func (a *App) buildUI() {
 	rail := container.New(fixedWidthLayout{railWidth}, a.buildServerRail())
 	sidebar := a.buildSidebar()
 	chatPanel := a.buildChatPanel()
+	a.chatPanel = chatPanel
 	workspace := a.buildWorkspace()
 
 	// Вложенные HSplit: чат | правая панель действий, затем каналы | (чат + действия).
@@ -36,6 +37,15 @@ func (a *App) buildUI() {
 	// Зоны слева направо: (A) панель серверов | (B) каналы и профиль | (C) чат комнаты | (D) действия и стримы.
 	root := container.NewBorder(nil, nil, rail, nil, a.mainSplit)
 	a.win.SetContent(root)
+
+	// Перетаскивание файлов в область чата и вставка вложений из буфера.
+	a.win.SetOnDropped(a.handleChatDrop)
+	a.win.Canvas().AddShortcut(&fyne.ShortcutPaste{}, func(fyne.Shortcut) {
+		if a.closing.Load() {
+			return
+		}
+		a.tryPasteClipboardAttachment()
+	})
 
 	a.updateServerUI()
 	a.updateSelfPanel()

@@ -55,7 +55,7 @@ func (a AudioBuffer) writeAudio(client *Client, seq int64, final bool) error {
 	if encoder == nil {
 		return nil
 	}
-	dataBytes := client.Config.AudioDataBytes
+	dataBytes := client.Config.audioDataBytes()
 	raw, err := encoder.Encode(a, len(a), dataBytes)
 	if final {
 		defer encoder.Reset()

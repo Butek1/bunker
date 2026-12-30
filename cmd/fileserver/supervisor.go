@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +33,8 @@ type processHandle interface {
 type processLauncher func(key, exe string, args []string, dir string) (processHandle, error)
 
 type execProcessHandle struct {
-	cmd *exec.Cmd
+	cmd  *exec.Cmd
+	done chan struct{}
 }
 
 func (h *execProcessHandle) PID() int {
@@ -43,18 +45,30 @@ func (h *execProcessHandle) PID() int {
 }
 
 func (h *execProcessHandle) Wait() error {
-	return h.cmd.Wait()
+	err := h.cmd.Wait()
+	if h.done != nil {
+		close(h.done)
+	}
+	return err
 }
 
 func (h *execProcessHandle) Kill() error {
 	if h.cmd == nil || h.cmd.Process == nil {
 		return nil
 	}
-	err := h.cmd.Process.Kill()
-	if errors.Is(err, os.ErrProcessDone) {
-		return nil
+	return terminateProcess(h.cmd.Process, h.done)
+}
+
+// processCommandRunner запускает короткоживущую команду и возвращает её вывод.
+type processCommandRunner func(exe string, args []string, dir string) ([]byte, error)
+
+func runHiddenCommand(exe string, args []string, dir string) ([]byte, error) {
+	cmd := exec.Command(exe, args...)
+	if dir != "" {
+		cmd.Dir = dir
 	}
-	return err
+	cmd.SysProcAttr = hiddenProcessAttr()
+	return cmd.CombinedOutput()
 }
 
 // launchHiddenProcess запускает дочерний процесс со скрытым окном (Windows CREATE_NO_WINDOW).
@@ -65,7 +79,7 @@ func launchHiddenProcess(key, exe string, args []string, dir string) (processHan
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &execProcessHandle{cmd: cmd}, nil
+	return &execProcessHandle{cmd: cmd, done: make(chan struct{})}, nil
 }
 
 func serviceDisplayName(key string) string {
@@ -105,43 +119,116 @@ func (s *fileServer) resolveProcessSpec(key string) (processSpec, error) {
 	}
 }
 
-// resolveMumbleSpec ищет mumble-server.exe в рабочих каталогах сервера.
+// resolveMumbleSpec ищет бинарник Mumble в рабочих каталогах сервера.
 func (s *fileServer) resolveMumbleSpec() (processSpec, error) {
-	dir := s.baseDirPath()
-	exe := firstExistingFile(
-		filepath.Join(dir, "Mumble", "server", "mumble-server.exe"),
-		filepath.Join(dir, "Mumble", "server", "murmurd.exe"),
-		filepath.Join(dir, "mumble-server.exe"),
-		filepath.Join(dir, "murmurd.exe"),
-	)
-	if exe == "" {
-		return processSpec{}, fmt.Errorf("не найден mumble-server.exe (ожидался Mumble\\server\\mumble-server.exe)")
+	return resolveMumbleSpecForOS(runtime.GOOS, s.baseDirPath(), exec.LookPath)
+}
+
+func resolveMumbleSpecForOS(goos, dir string, lookPath func(string) (string, error)) (processSpec, error) {
+	if goos == "windows" {
+		exe := firstExistingFile(
+			filepath.Join(dir, "Mumble", "server", "mumble-server.exe"),
+			filepath.Join(dir, "Mumble", "server", "murmurd.exe"),
+			filepath.Join(dir, "mumble-server.exe"),
+			filepath.Join(dir, "murmurd.exe"),
+		)
+		if exe == "" {
+			return processSpec{}, fmt.Errorf("не найден mumble-server.exe (ожидался Mumble\\server\\mumble-server.exe)")
+		}
+		workDir := filepath.Dir(exe)
+		var args []string
+		for _, ini := range []string{"mumble-server.ini", "murmur.ini"} {
+			if fileExists(filepath.Join(workDir, ini)) {
+				args = append(args, "-ini", ini)
+				break
+			}
+		}
+		return processSpec{exe: exe, args: args, dir: workDir}, nil
 	}
-	workDir := filepath.Dir(exe)
-	var args []string
-	for _, ini := range []string{"mumble-server.ini", "murmur.ini"} {
-		if fileExists(filepath.Join(workDir, ini)) {
-			args = append(args, "-ini", ini)
-			break
+
+	local := firstExistingFile(
+		filepath.Join(dir, "mumble", "mumble-server"),
+		filepath.Join(dir, "mumble-server"),
+		filepath.Join(dir, "Mumble", "server", "mumble-server"),
+	)
+	exe := local
+	workDir := dir
+	if exe != "" {
+		workDir = filepath.Dir(exe)
+	} else if lookPath != nil {
+		if found, err := lookPath("mumble-server"); err == nil {
+			exe = found
 		}
 	}
+	if exe == "" {
+		return processSpec{}, fmt.Errorf("не найден mumble-server (ожидался ./mumble/mumble-server или ./mumble-server)")
+	}
+	ini := firstExistingFile(
+		filepath.Join(workDir, "mumble-server.ini"),
+		filepath.Join(workDir, "murmur.ini"),
+		filepath.Join(dir, "mumble", "mumble-server.ini"),
+		filepath.Join(dir, "mumble", "murmur.ini"),
+		filepath.Join(dir, "mumble-server.ini"),
+		filepath.Join(dir, "murmur.ini"),
+	)
+	var args []string
+	if ini != "" {
+		args = []string{"-ini", ini}
+	}
+	// Без -fg mumble-server на Linux демонизируется и сразу завершает
+	// родительский процесс, из-за чего супервизор перезапускает его.
+	args = append(args, "-fg")
 	return processSpec{exe: exe, args: args, dir: workDir}, nil
 }
 
-// resolveMediaMTXSpec ищет mediamtx.exe в рабочих каталогах сервера.
+// resolveMediaMTXSpec ищет бинарник MediaMTX в рабочих каталогах сервера.
 func (s *fileServer) resolveMediaMTXSpec() (processSpec, error) {
-	dir := s.baseDirPath()
-	exe := firstExistingFile(
-		filepath.Join(dir, "mediamtx_v1.22.0", "mediamtx.exe"),
-		filepath.Join(dir, "mediamtx.exe"),
-	)
-	if exe == "" {
-		return processSpec{}, fmt.Errorf("не найден mediamtx.exe (ожидался mediamtx_v1.22.0\\mediamtx.exe)")
+	return resolveMediaMTXSpecForOS(runtime.GOOS, s.baseDirPath(), exec.LookPath)
+}
+
+func resolveMediaMTXSpecForOS(goos, dir string, lookPath func(string) (string, error)) (processSpec, error) {
+	if goos == "windows" {
+		exe := firstExistingFile(
+			filepath.Join(dir, "mediamtx_v1.22.0", "mediamtx.exe"),
+			filepath.Join(dir, "mediamtx.exe"),
+		)
+		if exe == "" {
+			return processSpec{}, fmt.Errorf("не найден mediamtx.exe (ожидался mediamtx_v1.22.0\\mediamtx.exe)")
+		}
+		workDir := filepath.Dir(exe)
+		var args []string
+		if fileExists(filepath.Join(workDir, "mediamtx.yml")) {
+			args = append(args, "mediamtx.yml")
+		}
+		return processSpec{exe: exe, args: args, dir: workDir}, nil
 	}
-	workDir := filepath.Dir(exe)
+
+	local := firstExistingFile(
+		filepath.Join(dir, "mediaMTX", "mediamtx"),
+		filepath.Join(dir, "mediamtx"),
+		filepath.Join(dir, "mediamtx_v1.22.0", "mediamtx"),
+	)
+	exe := local
+	workDir := dir
+	if exe != "" {
+		workDir = filepath.Dir(exe)
+	} else if lookPath != nil {
+		if found, err := lookPath("mediamtx"); err == nil {
+			exe = found
+		}
+	}
+	if exe == "" {
+		return processSpec{}, fmt.Errorf("не найден mediamtx (ожидался ./mediaMTX/mediamtx или ./mediamtx)")
+	}
+	yml := firstExistingFile(
+		filepath.Join(workDir, "mediamtx.yml"),
+		filepath.Join(dir, "mediaMTX", "mediamtx.yml"),
+		filepath.Join(dir, "mediamtx.yml"),
+		filepath.Join(dir, "mediamtx_v1.22.0", "mediamtx.yml"),
+	)
 	var args []string
-	if fileExists(filepath.Join(workDir, "mediamtx.yml")) {
-		args = append(args, "mediamtx.yml")
+	if yml != "" {
+		args = []string{yml}
 	}
 	return processSpec{exe: exe, args: args, dir: workDir}, nil
 }
@@ -225,6 +312,12 @@ func (p *processSupervisor) startLocked(mp *managedProcess) error {
 	if err != nil {
 		mp.wanted = false
 		return fmt.Errorf("%s: %w", mp.name, err)
+	}
+	if mp.key == "mumble" {
+		if err := p.srv.applyPendingSuperUserPassword(); err != nil {
+			mp.wanted = false
+			return fmt.Errorf("%s: %w", mp.name, err)
+		}
 	}
 	handle, err := p.launcher(mp.key, spec.exe, spec.args, spec.dir)
 	if err != nil {

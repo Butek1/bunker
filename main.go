@@ -87,7 +87,8 @@ type App struct {
 	passwordPromptChannel uint32
 	chatTitle             *widget.Label
 	chatList              *widget.List
-	chatEntry             *widget.Entry
+	chatPanel             fyne.CanvasObject
+	chatEntry             *chatInputEntry
 	chatSendBtn           *widget.Button
 	chatPlusBtn           *widget.Button
 	chatMeasurer          *widget.Label
@@ -180,12 +181,18 @@ type App struct {
 	silenceLabel       *widget.Label
 	speechLabel        *widget.Label
 	holdLabel          *widget.Label
+	audioBitrateSlider *widget.Slider
+	audioBitrateLabel  *widget.Label
+	audioPacketSelect  *widget.Select
+	forceTCPCheck      *widget.Check
 	outSelect          *widget.Select
 	outRefreshBtn      *widget.Button
 	masterSlider       *widget.Slider
 	masterLabel        *widget.Label
 	bufferSlider       *widget.Slider
 	bufferLabel        *widget.Label
+	jitterSlider       *widget.Slider
+	jitterLabel        *widget.Label
 	streamSourceSelect *widget.Select
 	streamAudioSelect  *widget.Select
 	streamSources      []captureSource
@@ -314,6 +321,11 @@ func main() {
 	a.audio.SetMasterOutputVolume(cfg.MasterOutputVolume)
 	a.audio.SetSelfMuted(cfg.SelfMuted)
 	a.audio.SetSelfDeafened(cfg.SelfDeafened)
+	a.audio.SetPacketDurationMs(cfg.AudioPacketMs)
+	a.audio.SetJitterBufferMs(cfg.JitterBufferMs)
+	a.mumble.SetAudioBitrate(cfg.AudioBitrateKbps)
+	a.mumble.SetAudioPacketMs(cfg.AudioPacketMs)
+	a.mumble.SetForceTCPAudio(cfg.ForceTCPAudio)
 
 	// Применяем сохранённые персональные громкости и мьюты.
 	for nick, vol := range cfg.UserVolumes {
@@ -452,6 +464,8 @@ func main() {
 	if p2pStartErr != nil {
 		a.notifyAfterStart("Файловый сервер", p2pStartErr)
 	}
+	// Возобновляем незавершённые загрузки, не поставленные на паузу.
+	a.p2p.ResumeActiveDownloads()
 
 	// Аудиоустройства запускаются лениво — при подключении к Mumble или
 	// открытии окна настроек (syncAudioDevices). В простое они не активны.

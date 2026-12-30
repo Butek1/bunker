@@ -306,18 +306,42 @@ func (r *downloadRowUI) update(d DownloadInfo) {
 		r.bar.SetValue(progress)
 	}
 
+	chunkSources := ""
+	if d.ServerChunks+d.PeerChunks > 0 {
+		chunkSources = fmt.Sprintf("сервер: %d, P2P: %d", d.ServerChunks, d.PeerChunks)
+	}
 	var status string
 	switch {
 	case d.Complete:
 		status = "Готово"
+		if chunkSources != "" {
+			status += " (" + chunkSources + ")"
+		}
+	case d.WaitingNetwork:
+		status = "Ожидание сети"
+		if chunkSources != "" {
+			status += " • " + chunkSources
+		}
 	case d.WaitingPeers:
 		status = "Ожидание пиров (сервер удалил файл)"
+		if chunkSources != "" {
+			status += " • " + chunkSources
+		}
 	case d.Active:
 		status = fmt.Sprintf("Скачивание • %d%% (сидов: %d)", int(progress*100), d.Seeds)
+		if chunkSources != "" {
+			status = fmt.Sprintf("Скачивание • %d%% (сидов: %d • %s)", int(progress*100), d.Seeds, chunkSources)
+		}
 	case d.Paused:
 		status = "Пауза"
+		if chunkSources != "" {
+			status += " (" + chunkSources + ")"
+		}
 	default:
 		status = "Пауза"
+		if chunkSources != "" {
+			status += " (" + chunkSources + ")"
+		}
 	}
 	if status != r.statText {
 		r.statText = status
@@ -338,7 +362,7 @@ func (r *downloadRowUI) update(d DownloadInfo) {
 			r.pauseDisabled = false
 		}
 		wantText := "Пауза"
-		if d.Paused {
+		if d.Paused || d.WaitingNetwork {
 			wantText = "Продолжить"
 		}
 		if r.pauseBtn.Text != wantText {

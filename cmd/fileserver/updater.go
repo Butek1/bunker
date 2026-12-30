@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -227,8 +228,39 @@ func selectServerReleaseAsset(rel serverUpdateRelease, name string) (serverUpdat
 	return serverUpdateAsset{}, fmt.Errorf("в релизе %s нет файла %s", rel.TagName, name)
 }
 
-// selectLatestServerReleaseAsset выбирает самый новый релиз, в котором есть bunker-server.exe.
+// serverReleaseAssetNames возвращает имена ассетов сервера в порядке приоритета
+// для указанной ОС. На Linux основной ассет — bunker-server, а старое имя
+// bunker-server.exe оставлено запасным для совместимости с прежними релизами.
+func serverReleaseAssetNames(goos string) []string {
+	if goos == "windows" {
+		return []string{defaultServerReleaseAsset}
+	}
+	return []string{"bunker-server", defaultServerReleaseAsset}
+}
+
+func selectServerReleaseAssetAny(rel serverUpdateRelease, names []string) (serverUpdateAsset, error) {
+	var lastErr error
+	for _, name := range names {
+		asset, err := selectServerReleaseAsset(rel, name)
+		if err == nil {
+			return asset, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return serverUpdateAsset{}, lastErr
+	}
+	return serverUpdateAsset{}, fmt.Errorf("не заданы имена ассетов сервера")
+}
+
+// selectLatestServerReleaseAsset выбирает самый новый релиз с серверным бинарником
+// для текущей платформы.
 func selectLatestServerReleaseAsset(releases []serverUpdateRelease) (serverUpdateRelease, serverUpdateAsset, serverSemver, error) {
+	return selectLatestServerReleaseAssetForOS(releases, runtime.GOOS)
+}
+
+func selectLatestServerReleaseAssetForOS(releases []serverUpdateRelease, goos string) (serverUpdateRelease, serverUpdateAsset, serverSemver, error) {
+	names := serverReleaseAssetNames(goos)
 	var bestRel serverUpdateRelease
 	var bestAsset serverUpdateAsset
 	var bestVer serverSemver
@@ -237,7 +269,7 @@ func selectLatestServerReleaseAsset(releases []serverUpdateRelease) (serverUpdat
 		if rel.Draft {
 			continue
 		}
-		asset, err := selectServerReleaseAsset(rel, defaultServerReleaseAsset)
+		asset, err := selectServerReleaseAssetAny(rel, names)
 		if err != nil {
 			continue
 		}
@@ -254,7 +286,7 @@ func selectLatestServerReleaseAsset(releases []serverUpdateRelease) (serverUpdat
 	}
 	if !found {
 		return serverUpdateRelease{}, serverUpdateAsset{}, serverSemver{},
-			fmt.Errorf("не найден релиз с файлом %s и корректной версией", defaultServerReleaseAsset)
+			fmt.Errorf("не найден релиз с файлом %s и корректной версией", names[0])
 	}
 	return bestRel, bestAsset, bestVer, nil
 }
@@ -446,7 +478,7 @@ func (s *fileServer) updateServerBinaryWithOptions(ctx context.Context, repo str
 		_ = os.Remove(newPath)
 		return err
 	}
-	fmt.Fprintf(out, "Скачан %s %s (SHA-256: %s).\n", defaultServerReleaseAsset, rel.TagName, hash)
+	fmt.Fprintf(out, "Скачан %s %s (SHA-256: %s).\n", asset.Name, rel.TagName, hash)
 
 	// Останавливаем дочерние службы и HTTPS-слушатель перед заменой файла
 	// и запуском нового экземпляра, чтобы порты освободились.

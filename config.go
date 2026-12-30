@@ -150,8 +150,14 @@ type Config struct {
 
 	// Входящий звук (вывод).
 	SelectedOutputDevice string `json:"SelectedOutputDevice"`
-	MasterOutputVolume   int    `json:"MasterOutputVolume"` // 0..200 %, по умолчанию 100
-	OutputBufferMs       int    `json:"OutputBufferMs"`     // 10..150 мс, по умолчанию 50
+	MasterOutputVolume   int    `json:"MasterOutputVolume"`         // 0..200 %, по умолчанию 100
+	OutputBufferMs       int    `json:"OutputBufferMs"`             // 10..150 мс, по умолчанию 50
+	JitterBufferMs       int    `json:"jitter_buffer_ms,omitempty"` // 10..120 мс, по умолчанию 50
+
+	// Оптимизация голосовой связи для мобильного/нестабильного интернета.
+	AudioBitrateKbps int  `json:"audio_bitrate_kbps,omitempty"` // 16..96 кбит/с, по умолчанию 40
+	AudioPacketMs    int  `json:"audio_packet_ms,omitempty"`    // 10, 20 или 40 мс, по умолчанию 20
+	ForceTCPAudio    bool `json:"force_tcp_audio,omitempty"`    // голос только поверх TCP/TLS
 
 	// Собственный микрофон / наушники.
 	SelfMuted    bool `json:"SelfMuted"`
@@ -204,6 +210,10 @@ func DefaultConfig() *Config {
 		SelectedOutputDevice: "",
 		MasterOutputVolume:   100,
 		OutputBufferMs:       50,
+		JitterBufferMs:       50,
+		AudioBitrateKbps:     40,
+		AudioPacketMs:        20,
+		ForceTCPAudio:        false,
 		SelfMuted:            false,
 		SelfDeafened:         false,
 		UserStatus:           UserStatusOnline,
@@ -240,6 +250,16 @@ const (
 	StreamPlayerMPV    = "mpv"
 	StreamPlayerFFplay = "ffplay"
 )
+
+// normalizeAudioPacketMs приводит длительность исходящего пакета к 10, 20 или 40 мс.
+func normalizeAudioPacketMs(ms int) int {
+	switch ms {
+	case 10, 40:
+		return ms
+	default:
+		return 20
+	}
+}
 
 // normalizeStreamPlayer приводит значение к "mpv" или "ffplay" (по умолчанию "mpv").
 func normalizeStreamPlayer(player string) string {
@@ -449,6 +469,26 @@ func normalizeConfig(c *Config) {
 	if c.OutputBufferMs > 150 {
 		c.OutputBufferMs = 150
 	}
+	if c.JitterBufferMs == 0 {
+		c.JitterBufferMs = def.JitterBufferMs
+	}
+	if c.JitterBufferMs < 10 {
+		c.JitterBufferMs = 10
+	}
+	if c.JitterBufferMs > 120 {
+		c.JitterBufferMs = 120
+	}
+
+	if c.AudioBitrateKbps == 0 {
+		c.AudioBitrateKbps = def.AudioBitrateKbps
+	}
+	if c.AudioBitrateKbps < 16 {
+		c.AudioBitrateKbps = 16
+	}
+	if c.AudioBitrateKbps > 96 {
+		c.AudioBitrateKbps = 96
+	}
+	c.AudioPacketMs = normalizeAudioPacketMs(c.AudioPacketMs)
 
 	c.UserStatus = normalizeUserStatus(c.UserStatus)
 

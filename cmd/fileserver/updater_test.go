@@ -12,8 +12,8 @@ import (
 )
 
 func TestServerVersionsAndTagPrefixes(t *testing.T) {
-	if ServerVersion != "1.0.5" {
-		t.Fatalf("ServerVersion = %q, ожидалось 1.0.5", ServerVersion)
+	if ServerVersion != "1.0.6" {
+		t.Fatalf("ServerVersion = %q, ожидалось 1.0.6", ServerVersion)
 	}
 	if compareServerVersions("v1.0.2", "1.0.2") != 0 {
 		t.Fatal("теги v1.0.2 и 1.0.2 должны считаться одной версией")
@@ -50,6 +50,47 @@ func TestSelectLatestServerReleaseAsset(t *testing.T) {
 	}
 	if rel.TagName != "1.0.3" || asset.Name != "bunker-server.exe" || ver.patch != 3 {
 		t.Fatalf("выбран неверный релиз/ассет: rel=%+v asset=%+v ver=%+v", rel, asset, ver)
+	}
+}
+
+func TestSelectLatestServerReleaseAssetForLinux(t *testing.T) {
+	releases := []serverUpdateRelease{
+		{
+			TagName: "v1.0.6",
+			Assets: []serverUpdateAsset{
+				{Name: "bunker-server", BrowserDownloadURL: "https://example.invalid/bunker-server"},
+				{Name: "bunker-server.exe", BrowserDownloadURL: "https://example.invalid/bunker-server.exe"},
+			},
+		},
+		{
+			TagName: "v1.0.5",
+			Assets: []serverUpdateAsset{
+				{Name: "bunker-server.exe", BrowserDownloadURL: "https://example.invalid/old.exe"},
+			},
+		},
+	}
+	rel, asset, ver, err := selectLatestServerReleaseAssetForOS(releases, "linux")
+	if err != nil {
+		t.Fatalf("selectLatestServerReleaseAssetForOS(linux): %v", err)
+	}
+	if rel.TagName != "v1.0.6" || asset.Name != "bunker-server" || ver.patch != 6 {
+		t.Fatalf("linux: rel=%+v asset=%+v ver=%+v", rel, asset, ver)
+	}
+	// Если в релизе есть только старое имя, Linux тоже должен его принять.
+	onlyOld := []serverUpdateRelease{releases[1]}
+	rel, asset, _, err = selectLatestServerReleaseAssetForOS(onlyOld, "linux")
+	if err != nil || rel.TagName != "v1.0.5" || asset.Name != "bunker-server.exe" {
+		t.Fatalf("linux fallback: rel=%+v asset=%+v err=%v", rel, asset, err)
+	}
+	// Windows использует только bunker-server.exe.
+	winRels := []serverUpdateRelease{{
+		TagName: "v1.0.6",
+		Assets: []serverUpdateAsset{
+			{Name: "bunker-server", BrowserDownloadURL: "https://example.invalid/linux"},
+		},
+	}}
+	if _, _, _, err := selectLatestServerReleaseAssetForOS(winRels, "windows"); err == nil {
+		t.Fatal("windows не должен выбирать Linux-ассет bunker-server")
 	}
 }
 

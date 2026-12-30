@@ -1,6 +1,8 @@
 package opus
 
 import (
+	"sync"
+
 	"layeh.com/gopus"
 	"layeh.com/gumble/gumble"
 )
@@ -27,7 +29,7 @@ func (*generator) NewEncoder() gumble.AudioEncoder {
 	e, _ := gopus.NewEncoder(gumble.AudioSampleRate, gumble.AudioChannels, gopus.Voip)
 	e.SetBitrate(gopus.BitrateMaximum)
 	return &Encoder{
-		e,
+		Encoder: e,
 	}
 }
 
@@ -42,6 +44,7 @@ func (*generator) NewDecoder() gumble.AudioDecoder {
 
 type Encoder struct {
 	*gopus.Encoder
+	mu sync.Mutex
 }
 
 func (*Encoder) ID() int {
@@ -49,11 +52,23 @@ func (*Encoder) ID() int {
 }
 
 func (e *Encoder) Encode(pcm []int16, mframeSize, maxDataBytes int) ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	return e.Encoder.Encode(pcm, mframeSize, maxDataBytes)
 }
 
+// SetBitrate changes the Opus encoder bitrate. Safe to call while packets are
+// being encoded (e.g. live bitrate change from the settings window).
+func (e *Encoder) SetBitrate(bitrate int) {
+	e.mu.Lock()
+	e.Encoder.SetBitrate(bitrate)
+	e.mu.Unlock()
+}
+
 func (e *Encoder) Reset() {
+	e.mu.Lock()
 	e.Encoder.ResetState()
+	e.mu.Unlock()
 }
 
 // decoder

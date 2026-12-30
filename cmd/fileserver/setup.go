@@ -28,21 +28,19 @@ func (s *fileServer) runSetup(in io.Reader, out io.Writer) {
 	if ipHint == "" {
 		ipHint = localIP()
 	}
-	publicIP := promptSetupLine(reader, out, "1/6. Внешний IP или домен", ipHint)
+	publicIP := promptSetupLine(reader, out, "1/7. Внешний IP или домен", ipHint)
 	if publicIP == "" {
 		publicIP = ipHint
 	}
-	mumblePort := promptSetupPort(reader, out, "2/6. Порт Mumble", curMumblePort)
-	mtxPort := promptSetupPort(reader, out, "3/6. Порт MediaMTX", curMTXPort)
-	filePort := promptSetupPort(reader, out, "4/6. Порт FileServer (HTTPS)", curFilePort)
-	mumblePass := promptSetupLine(reader, out, "5/6. Пароль сервера Mumble (serverpassword, Enter — сгенерировать)", "")
-	if mumblePass == "" {
-		mumblePass = randomPassword(12)
-		fmt.Fprintf(out, "    Сгенерирован пароль Mumble: %s\n", mumblePass)
-	} else if strings.EqualFold(mumblePass, "off") {
+	mumblePort := promptSetupPort(reader, out, "2/7. Порт Mumble", curMumblePort)
+	mtxPort := promptSetupPort(reader, out, "3/7. Порт MediaMTX", curMTXPort)
+	filePort := promptSetupPort(reader, out, "4/7. Порт FileServer (HTTPS)", curFilePort)
+	mumblePass := promptSetupLine(reader, out, "5/7. Общий пароль Mumble-сервера (serverpassword, Enter — без пароля)", "")
+	if strings.EqualFold(mumblePass, "off") || strings.EqualFold(mumblePass, "clear") {
 		mumblePass = ""
 	}
-	limitMB := promptSetupLimit(reader, out, "6/6. Лимит хранилища файлов в МБ (0 — без лимита)", 0)
+	superUserPass := promptSetupLine(reader, out, "6/7. Пароль SuperUser Mumble (Enter — пропустить)", "")
+	limitMB := promptSetupLimit(reader, out, "7/7. Лимит хранилища файлов в МБ (0 — без лимита)", 0)
 
 	// Применяем настройки.
 	s.mu.Lock()
@@ -67,8 +65,16 @@ func (s *fileServer) runSetup(in io.Reader, out io.Writer) {
 		fmt.Fprintf(out, "Ошибка сохранения fileserver.json: %v\n", err)
 	}
 
-	// Конфигурация Mumble: порт + serverpassword.
-	if murmurPath := s.findMurmurIniPath(); murmurPath != "" {
+	// Конфигурация Mumble: порт + serverpassword. Если файла нет, создаём его.
+	murmurPath, createdMurmurIni, murmurErr := s.ensureDefaultMurmurIni(mumblePass)
+	if murmurErr != nil {
+		fmt.Fprintf(out, "Ошибка создания конфигурации Mumble: %v\n", murmurErr)
+	} else if murmurPath == "" {
+		fmt.Fprintln(out, "Внимание: конфигурационный файл Mumble не найден.")
+	} else {
+		if createdMurmurIni {
+			fmt.Fprintf(out, "%s создан по умолчанию\n", murmurPath)
+		}
 		if err := updateMurmurIni(murmurPath, mumblePort); err != nil {
 			fmt.Fprintf(out, "Ошибка обновления %s: %v\n", murmurPath, err)
 		} else if err := updateMurmurPassword(murmurPath, mumblePass); err != nil {
@@ -76,9 +82,11 @@ func (s *fileServer) runSetup(in io.Reader, out io.Writer) {
 		} else {
 			fmt.Fprintf(out, "%s обновлён (порт %d, пароль Mumble)\n", murmurPath, mumblePort)
 		}
-	} else {
-		fmt.Fprintln(out, "Внимание: конфигурационный файл Mumble не найден.")
 	}
+
+	// Пароль SuperUser не сохраняем в fileserver.json: он будет передан
+	// mumble-server -supw перед первым запуском процесса Mumble.
+	s.setPendingSuperUserPassword(superUserPass)
 
 	// Конфигурация MediaMTX: порт + пользователи.
 	if mtxPath := s.findMediaMTXYmlPath(); mtxPath != "" {
@@ -116,6 +124,11 @@ func (s *fileServer) runSetup(in io.Reader, out io.Writer) {
 	fmt.Fprintf(out, "Внешний адрес: %s\n", publicIP)
 	fmt.Fprintf(out, "Порты: Mumble %d | MediaMTX %d | FileServer %d\n", mumblePort, mtxPort, filePort)
 	fmt.Fprintf(out, "Пароль Mumble: %s\n", passText)
+	if sanitizePasswordLine(superUserPass) != "" {
+		fmt.Fprintln(out, "Пароль SuperUser Mumble: задан (не сохраняется в файлах)")
+	} else {
+		fmt.Fprintln(out, "Пароль SuperUser Mumble: не задан")
+	}
 	fmt.Fprintf(out, "Токен сервера: %s\n", snap.Token)
 	fmt.Fprintf(out, "Инвайт-ссылка (5 активаций):\n%s\n", link)
 	fmt.Fprintf(out, "Код инвайта: %s\n", code)

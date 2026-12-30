@@ -293,6 +293,7 @@ func (s *fileServer) cleanupChannelData(channelID uint32) {
 	}
 	delete(s.messages, channelID)
 	delete(s.messagesLoaded, channelID)
+	delete(s.messageVersions, channelID)
 	delete(s.channelPasswords, channelID)
 	s.persistChannelPasswordsLocked()
 	s.historyMu.Unlock()

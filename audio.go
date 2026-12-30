@@ -24,13 +24,16 @@ const (
 	// Если буфер переполнен (воспроизведение затормозило), старые сэмплы отбрасываются.
 	maxPendingSamples = audioSampleRate / 2
 
+	// Максимальная длительность исходящего пакета (40 мс = 1920 сэмплов).
+	maxOutgoingPacketFrames = audioSampleRate / 1000 * 40
+
 	// Максимальная длина кадра для fade VAD (100 мс). Обычный кадр 10 мс,
 	// запас нужен на случай нестандартного framecount от аудиодрайвера.
 	captureFadeMaxFrames = audioSampleRate / 10
 
 	// Кольцо исходящих PCM-кадров: переиспользует буферы между кадрами захвата.
 	// Слотов с запасом больше, чем очередь outgoingPipe (32) + удержание gumble.
-	outgoingRingSlots = 48
+	outgoingRingSlots = 36
 )
 
 // Режимы передачи звука.
@@ -52,9 +55,89 @@ type UserResolver interface {
 	ResolveUser(session uint32) (nick string, inRoom bool)
 }
 
-// mixStream — буфер входящих сэмплов одного пользователя.
+// mixStream — кольцевой буфер входящих сэмплов одного пользователя.
 type mixStream struct {
-	buf []int16
+	ring   []int16
+	head   int
+	count  int
+	primed bool // накоплен порог jitter buffer, можно микшировать
+}
+
+func newMixStream() *mixStream {
+	return &mixStream{ring: make([]int16, maxPendingSamples)}
+}
+
+// clear очищает кольцо и сбрасывает состояние первичной набивки.
+func (s *mixStream) clear() {
+	s.head = 0
+	s.count = 0
+	s.primed = false
+}
+
+// write добавляет сэмплы в кольцо; при переполнении отбрасывает самые старые.
+func (s *mixStream) write(samples []int16) {
+	if s == nil || len(samples) == 0 {
+		return
+	}
+	capN := len(s.ring)
+	if capN == 0 {
+		return
+	}
+	if len(samples) >= capN {
+		copy(s.ring, samples[len(samples)-capN:])
+		s.head = 0
+		s.count = capN
+		return
+	}
+	if avail := capN - s.count; len(samples) > avail {
+		drop := len(samples) - avail
+		s.head = (s.head + drop) % capN
+		s.count -= drop
+	}
+	tail := (s.head + s.count) % capN
+	n := copy(s.ring[tail:], samples)
+	if n < len(samples) {
+		copy(s.ring, samples[n:])
+	}
+	s.count += len(samples)
+}
+
+// mix потребляет до maxSamples сэмплов из кольца в acc с усилением gain
+// (100 = 1.0; 0 = сэмплы потребляются без добавления в микс).
+// При опустошении кольца состояние первичной набивки сбрасывается.
+func (s *mixStream) mix(acc []int64, maxSamples, gain int) int {
+	n := s.count
+	if n > maxSamples {
+		n = maxSamples
+	}
+	if n <= 0 {
+		if s.count == 0 {
+			s.primed = false
+		}
+		return 0
+	}
+	capN := len(s.ring)
+	head := s.head
+	if gain > 0 {
+		g := int64(gain)
+		first := capN - head
+		if first > n {
+			first = n
+		}
+		for i := 0; i < first; i++ {
+			acc[i] += int64(s.ring[head+i]) * g
+		}
+		for i := first; i < n; i++ {
+			acc[i] += int64(s.ring[i-first]) * g
+		}
+	}
+	s.head = (head + n) % capN
+	s.count -= n
+	if s.count == 0 {
+		s.head = 0
+		s.primed = false
+	}
+	return n
 }
 
 // AudioEngine отвечает за захват микрофона, воспроизведение и микширование
@@ -85,12 +168,13 @@ type AudioEngine struct {
 	playBufferMs int    // размер периода/буфера вывода в миллисекундах (10..150)
 
 	// Микшер входящих потоков
-	mixMu   sync.Mutex
-	streams map[uint32]*mixStream
-	selfBuf []int16         // локальная прослушка своего микрофона (SelfListen)
-	volumes map[string]int  // ник -> громкость в процентах (0..200); отсутствует = 100
-	muted   map[string]bool // ник -> локальный мьют
-	acc     []int64         // аккумулятор для микширования
+	mixMu    sync.Mutex
+	streams  map[uint32]*mixStream
+	selfBuf  []int16         // локальная прослушка своего микрофона (SelfListen)
+	volumes  map[string]int  // ник -> громкость в процентах (0..200); отсутствует = 100
+	muted    map[string]bool // ник -> локальный мьют
+	acc      []int64         // аккумулятор для микширования
+	jitterMs atomic.Int32    // буфер дрожания входящих потоков (10..120 мс)
 
 	// Прослушка своего микрофона (sidetone). Поле SelfListen читать и менять
 	// только через SetSelfListen/IsSelfListen (защищено selfListenMu).
@@ -117,8 +201,14 @@ type AudioEngine struct {
 	peakDB  atomic.Uint32 // пиковый уровень, -60..0 dB
 	sending atomic.Bool   // микрофон реально отправляет звук в Mumble
 
-	// Кольцо буферов исходящего аудио (используется только из onCapture).
-	pcmRing     [outgoingRingSlots][audioPeriodFrames]int16
+	// Исходящее аудио: длительность пакета (10/20/40 мс), предалоцированный
+	// аккумулятор для склейки кадров захвата и кольцо буферов для gumble.
+	outMu       sync.Mutex
+	packetMs    atomic.Int32
+	outAccum    [maxOutgoingPacketFrames]int16
+	outAccumLen int
+	outSilence  [maxOutgoingPacketFrames]int16
+	pcmRing     [outgoingRingSlots][maxOutgoingPacketFrames]int16
 	pcmRingNext int
 
 	// Предалоцированные буферы для fade-in/fade-out и тишины в onCapture.
@@ -152,6 +242,8 @@ func NewAudioEngine() *AudioEngine {
 		playBufferMs: 50,
 	}
 	e.masterVolume.Store(100)
+	e.packetMs.Store(20)
+	e.jitterMs.Store(50)
 	return e
 }
 
@@ -560,6 +652,47 @@ func (e *AudioEngine) SetOutputBufferMs(ms int) error {
 	return e.startPlaybackLocked(e.playName, ms)
 }
 
+// SetPacketDurationMs задаёт длительность исходящего аудиопакета (10/20/40 мс).
+// Захват склеивает кадры в предалоцированном аккумуляторе без аллокаций.
+// При изменении на лету накопленный хвост отправляется сразу.
+func (e *AudioEngine) SetPacketDurationMs(ms int) {
+	ms = normalizeAudioPacketMs(ms)
+	if int32(ms) == e.packetMs.Swap(int32(ms)) {
+		return
+	}
+	e.outMu.Lock()
+	mc := e.client.Load()
+	if mc != nil && mc.CanTransmit() {
+		e.flushOutgoingTailLocked(mc)
+	} else {
+		e.outAccumLen = 0
+	}
+	e.outMu.Unlock()
+}
+
+// PacketDurationMs возвращает текущую длительность исходящего пакета (мс).
+func (e *AudioEngine) PacketDurationMs() int {
+	ms := int(e.packetMs.Load())
+	switch ms {
+	case 10, 20, 40:
+		return ms
+	default:
+		return 20
+	}
+}
+
+// SetJitterBufferMs задаёт буфер дрожания входящих потоков (10..120 мс).
+// Поток начинает микшироваться только после накопления порога, что сглаживает
+// скачки пинга и убирает заикания.
+func (e *AudioEngine) SetJitterBufferMs(ms int) {
+	e.jitterMs.Store(int32(clampInt(ms, 10, 120)))
+}
+
+// JitterBufferMs возвращает текущий буфер дрожания в миллисекундах.
+func (e *AudioEngine) JitterBufferMs() int {
+	return int(e.jitterMs.Load())
+}
+
 func (e *AudioEngine) stopPlaybackLocked() {
 	if e.playDev != nil {
 		_ = e.playDev.Stop()
@@ -667,9 +800,21 @@ func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 		acc[i] = 0
 	}
 
+	jitterMs := int(e.jitterMs.Load())
+	if jitterMs < 10 {
+		jitterMs = 10
+	} else if jitterMs > 120 {
+		jitterMs = 120
+	}
+	jitterSamples := jitterMs * audioSampleRate / 1000
+	if maxThreshold := maxPendingSamples / 2; jitterSamples > maxThreshold {
+		jitterSamples = maxThreshold
+	}
+
 	any := false
 	for session, st := range e.streams {
-		if len(st.buf) == 0 {
+		if st.count == 0 {
+			st.primed = false
 			continue
 		}
 		var (
@@ -681,8 +826,16 @@ func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 		}
 		if !inRoom {
 			// Пользователь не в нашей комнате (или уже отключился) — звук не мешаем.
-			st.buf = st.buf[:0]
+			st.clear()
 			continue
+		}
+
+		if !st.primed {
+			if st.count < jitterSamples {
+				// Ещё не набрали буфер дрожания: оставляем сэмплы ждать.
+				continue
+			}
+			st.primed = true
 		}
 
 		gain := 100 // 100% = 1.0
@@ -691,31 +844,8 @@ func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 		} else if v, ok := e.volumes[nick]; ok {
 			gain = clampInt(v, 0, 200)
 		}
-
-		n := len(st.buf)
-		if n > frames {
-			n = frames
-		}
-		if gain > 0 {
-			if gain == 100 {
-				for i := 0; i < n; i++ {
-					acc[i] += int64(st.buf[i]) * 100
-				}
-			} else {
-				g := int64(gain)
-				for i := 0; i < n; i++ {
-					acc[i] += int64(st.buf[i]) * g
-				}
-			}
+		if st.mix(acc, frames, gain) > 0 && gain > 0 {
 			any = true
-		}
-
-		// Потребляем использованные сэмплы, остаток сдвигаем к началу буфера.
-		if n == len(st.buf) {
-			st.buf = st.buf[:0]
-		} else {
-			copy(st.buf, st.buf[n:])
-			st.buf = st.buf[:len(st.buf)-n]
 		}
 	}
 
@@ -776,22 +906,10 @@ func (e *AudioEngine) AddIncoming(session uint32, samples []int16) {
 
 	st := e.streams[session]
 	if st == nil {
-		st = &mixStream{buf: make([]int16, 0, 4096)}
+		st = newMixStream()
 		e.streams[session] = st
 	}
-
-	// Ограничиваем размер буфера: при переполнении отбрасываем самые старые сэмплы.
-	if total := len(st.buf) + len(samples); total > maxPendingSamples {
-		drop := total - maxPendingSamples
-		if drop >= len(st.buf) {
-			samples = samples[drop-len(st.buf):]
-			st.buf = st.buf[:0]
-		} else {
-			copy(st.buf, st.buf[drop:])
-			st.buf = st.buf[:len(st.buf)-drop]
-		}
-	}
-	st.buf = append(st.buf, samples...)
+	st.write(samples)
 }
 
 // RemoveStream удаляет буфер пользователя (например, при его отключении).
@@ -933,6 +1051,17 @@ func (e *AudioEngine) stopCaptureLocked() {
 	e.capID = nil
 	e.capRunning = false
 
+	// При остановке захвата отправляем накопленный неполный хвост, чтобы
+	// последние сэмплы не потерялись при смене микрофона/закрытии.
+	mc := e.client.Load()
+	e.outMu.Lock()
+	if mc != nil && mc.CanTransmit() {
+		e.flushOutgoingTailLocked(mc)
+	} else {
+		e.outAccumLen = 0
+	}
+	e.outMu.Unlock()
+
 	e.vadMu.Lock()
 	e.vadTransmitting = false
 	e.vadLastSpeech = time.Time{}
@@ -972,6 +1101,9 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 
 	// SelfMute: звук с микрофона не уходит ни в сеть, ни в локальную прослушку.
 	if e.selfMuted.Load() {
+		e.outMu.Lock()
+		e.outAccumLen = 0
+		e.outMu.Unlock()
 		e.vadMu.Lock()
 		e.prevTransmitting = false
 		e.vadMu.Unlock()
@@ -983,6 +1115,9 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 	// и один кадр fade-out при закрытии, чтобы не было щелчков и треска.
 	fadeIn, fadeOut := e.nextCaptureFade(transmit)
 	if !transmit && !fadeOut {
+		e.outMu.Lock()
+		e.outAccumLen = 0
+		e.outMu.Unlock()
 		// В локальную прослушку продолжаем подавать тишину: поток воспроизведения
 		// остаётся непрерывным, поэтому открытие VAD не обрывает буфер посередине
 		// и не даёт щелчка из-за добивки нулями в onPlayback.
@@ -999,7 +1134,6 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 	}
 
 	samples := raw
-	fadeApplied := false
 	if fadeIn || fadeOut {
 		if len(raw) <= len(e.captureFadeBuf) {
 			buf := e.captureFadeBuf[:len(raw)]
@@ -1015,7 +1149,6 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 				}
 			}
 			samples = buf
-			fadeApplied = true
 		}
 	}
 
@@ -1025,36 +1158,117 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 
 	mc := e.client.Load()
 	if mc == nil || !mc.CanTransmit() {
+		e.outMu.Lock()
+		e.outAccumLen = 0
+		e.outMu.Unlock()
 		e.sending.Store(false)
 		return
 	}
 
-	buf := e.nextOutgoingBuffer(samples)
-	if mc.SendAudio(buf) {
-		e.pcmRingNext = (e.pcmRingNext + 1) % outgoingRingSlots
-		if fadeOut && fadeApplied {
-			// gumble отправляет удерживаемый кадр только при поступлении
-			// следующего. Тишина сразу выталкивает fade-out в сеть, чтобы
-			// удалённая сторона не услышала обрыв на последнем громком кадре.
-			zlen := len(samples)
-			if zlen > len(e.captureSilenceBuf) {
-				zlen = len(e.captureSilenceBuf)
-			}
-			zbuf := e.nextOutgoingBuffer(e.captureSilenceBuf[:zlen])
-			if mc.SendAudio(zbuf) {
-				e.pcmRingNext = (e.pcmRingNext + 1) % outgoingRingSlots
-			}
+	// Склеиваем кадры захвата (обычно 10 мс) в пакет заданной длительности
+	// (10/20/40 мс). При fade-out отправляем неполный хвост сразу, чтобы
+	// удалённая сторона не услышала обрыв на последнем громком кадре.
+	e.outMu.Lock()
+	sent := e.enqueueOutgoingLocked(mc, samples)
+	if fadeOut {
+		if !e.flushOutgoingTailLocked(mc) && sent {
+			// Fade-out завершил полный пакет: выталкиваем его из gumble тишиной.
+			e.pushOutgoingSilenceLocked(mc)
 		}
 	}
+	e.outMu.Unlock()
 	e.sending.Store(true)
 }
 
-// nextOutgoingBuffer копирует кадр в очередной слот кольца исходящих PCM-буферов.
-// Индекс слота сдвигается только после успешной постановки кадра в очередь
-// (см. onCapture), поэтому буферы, ещё удерживаемые очередью/gumble, не перезаписываются.
-func (e *AudioEngine) nextOutgoingBuffer(samples []int16) gumble.AudioBuffer {
+// outgoingPacketFrames возвращает длину исходящего пакета в сэмплах
+// для текущей длительности (10/20/40 мс).
+func (e *AudioEngine) outgoingPacketFrames() int {
+	ms := e.PacketDurationMs()
+	return audioSampleRate / 1000 * ms
+}
+
+// enqueueOutgoingLocked добавляет сэмплы в предалоцированный аккумулятор и
+// отправляет полные пакеты длительностью packetMs. Возвращает true, если
+// хотя бы один полный пакет принят очередью. Вызывать под outMu.
+func (e *AudioEngine) enqueueOutgoingLocked(mc *MumbleClient, samples []int16) bool {
+	pktFrames := e.outgoingPacketFrames()
+	sentAny := false
+	for len(samples) > 0 {
+		if e.outAccumLen >= pktFrames {
+			if e.sendOutgoingLocked(mc, e.outAccum[:e.outAccumLen]) {
+				sentAny = true
+			}
+			e.outAccumLen = 0
+		}
+		space := pktFrames - e.outAccumLen
+		take := len(samples)
+		if take > space {
+			take = space
+		}
+		copy(e.outAccum[e.outAccumLen:e.outAccumLen+take], samples[:take])
+		e.outAccumLen += take
+		samples = samples[take:]
+		if e.outAccumLen >= pktFrames {
+			if e.sendOutgoingLocked(mc, e.outAccum[:e.outAccumLen]) {
+				sentAny = true
+			}
+			e.outAccumLen = 0
+		}
+	}
+	return sentAny
+}
+
+// pushOutgoingSilenceLocked отправляет пакет тишины, выталкивающий
+// удерживаемый gumble предыдущий кадр в сеть. Вызывать под outMu.
+func (e *AudioEngine) pushOutgoingSilenceLocked(mc *MumbleClient) {
+	pktFrames := e.outgoingPacketFrames()
+	if pktFrames > len(e.outSilence) {
+		pktFrames = len(e.outSilence)
+	}
+	e.sendOutgoingLocked(mc, e.outSilence[:pktFrames])
+}
+
+// flushOutgoingTailLocked отправляет накопленный неполный хвост (при fade-out
+// или остановке захвата) и выталкивает его из удержания gumble пакетом тишины.
+// Возвращает true, если хвост был отправлен. Вызывать под outMu.
+func (e *AudioEngine) flushOutgoingTailLocked(mc *MumbleClient) bool {
+	if e.outAccumLen == 0 || mc == nil || !mc.CanTransmit() {
+		e.outAccumLen = 0
+		return false
+	}
+	n := e.outAccumLen
+	sent := e.sendOutgoingLocked(mc, e.outAccum[:n])
+	e.outAccumLen = 0
+	if !sent {
+		return false
+	}
+	// gumble кодирует удерживаемый кадр при поступлении следующего: тишина
+	// выталкивает хвост в сеть, чтобы он не ждал следующего пакета.
+	e.pushOutgoingSilenceLocked(mc)
+	return true
+}
+
+// sendOutgoingLocked копирует сэмплы в очередной слот кольца и ставит кадр
+// в очередь gumble. Индекс слота сдвигается только после успешной постановки,
+// поэтому буферы, ещё удерживаемые очередью/gumble, не перезаписываются.
+// Вызывать под outMu.
+func (e *AudioEngine) sendOutgoingLocked(mc *MumbleClient, samples []int16) bool {
+	if mc == nil || len(samples) == 0 {
+		return false
+	}
+	buf := e.nextOutgoingBufferLocked(samples)
+	if !mc.SendAudio(buf) {
+		return false
+	}
+	e.pcmRingNext = (e.pcmRingNext + 1) % outgoingRingSlots
+	return true
+}
+
+// nextOutgoingBufferLocked копирует кадр в очередной слот кольца исходящих
+// PCM-буферов. Вызывать под outMu.
+func (e *AudioEngine) nextOutgoingBufferLocked(samples []int16) gumble.AudioBuffer {
 	n := len(samples)
-	if n > audioPeriodFrames {
+	if n > maxOutgoingPacketFrames {
 		// Нестандартно большой кадр — редкий случай, выделяем временный буфер.
 		buf := make(gumble.AudioBuffer, n)
 		copy(buf, samples)

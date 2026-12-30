@@ -203,6 +203,19 @@ func voiceModeFromLabel(label string) string {
 	return VoiceModeVAD
 }
 
+func audioPacketMsLabel(ms int) string {
+	return strconv.Itoa(normalizeAudioPacketMs(ms)) + " мс"
+}
+
+func audioPacketMsFromLabel(label string) int {
+	label = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(label), "мс"))
+	ms, err := strconv.Atoi(strings.TrimSpace(label))
+	if err != nil {
+		return 20
+	}
+	return normalizeAudioPacketMs(ms)
+}
+
 func (a *App) buildMicSettingsPage() fyne.CanvasObject {
 	a.micSelect = widget.NewSelect(nil, func(name string) {
 		if a.updatingUI || name == "" || name == a.cfg.SelectedMic {
@@ -266,6 +279,58 @@ func (a *App) buildMicSettingsPage() fyne.CanvasObject {
 	a.speechSlider.OnChanged = onSlider
 	a.holdSlider.OnChanged = onSlider
 
+	// Сеть и плохой интернет: битрейт, длительность пакета и TCP для голоса.
+	bitrate := clampInt(a.cfg.AudioBitrateKbps, 24, 72)
+	a.audioBitrateSlider = widget.NewSlider(24, 72)
+	a.audioBitrateSlider.Step = 1
+	a.audioBitrateSlider.SetValue(float64(bitrate))
+	a.audioBitrateLabel = widget.NewLabel(fmt.Sprintf("Битрейт Opus: %d кбит/с", bitrate))
+	a.audioBitrateSlider.OnChanged = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		kbps := clampInt(int(math.Round(v)), 24, 72)
+		a.cfg.AudioBitrateKbps = kbps
+		a.audioBitrateLabel.SetText(fmt.Sprintf("Битрейт Opus: %d кбит/с", kbps))
+		a.mumble.SetAudioBitrate(kbps)
+	}
+	a.audioBitrateSlider.OnChangeEnded = func(float64) {
+		if a.updatingUI {
+			return
+		}
+		a.saveConfig()
+	}
+
+	a.audioPacketSelect = widget.NewSelect([]string{"10 мс", "20 мс", "40 мс"}, nil)
+	a.audioPacketSelect.SetSelected(audioPacketMsLabel(a.cfg.AudioPacketMs))
+	a.audioPacketSelect.OnChanged = func(label string) {
+		if a.updatingUI || label == "" {
+			return
+		}
+		ms := audioPacketMsFromLabel(label)
+		if a.cfg.AudioPacketMs == ms {
+			return
+		}
+		a.cfg.AudioPacketMs = ms
+		a.audio.SetPacketDurationMs(ms)
+		a.mumble.SetAudioPacketMs(ms)
+		a.saveConfig()
+	}
+
+	a.forceTCPCheck = widget.NewCheck("Принудительно использовать TCP для голоса", nil)
+	a.forceTCPCheck.SetChecked(a.cfg.ForceTCPAudio)
+	a.forceTCPCheck.OnChanged = func(checked bool) {
+		if a.updatingUI || a.cfg.ForceTCPAudio == checked {
+			return
+		}
+		a.cfg.ForceTCPAudio = checked
+		a.mumble.SetForceTCPAudio(checked)
+		a.saveConfig()
+		if a.connected {
+			a.setStatusNote("Настройка «TCP для голоса» сохранена и будет применена при следующем подключении.", false)
+		}
+	}
+
 	content := container.NewVBox(
 		sectionTitle("Исходящий звук (Микрофон)"),
 		mutedLabel("Захват звука с микрофона, режим передачи и пороги активации по голосу."),
@@ -281,6 +346,17 @@ func (a *App) buildMicSettingsPage() fyne.CanvasObject {
 		a.speechSlider,
 		a.holdLabel,
 		a.holdSlider,
+		hLine(discordServersBg),
+		sectionTitle("Сеть и плохой интернет"),
+		mutedLabel("Оптимизация голоса для мобильного и нестабильного интернета."),
+		a.audioBitrateLabel,
+		a.audioBitrateSlider,
+		mutedLabel("24–72 кбит/с: меньше — экономит трафик, больше — лучше качество."),
+		widget.NewLabel("Звук на пакет"),
+		a.audioPacketSelect,
+		mutedLabel("20–40 мс снижает потери пакетов на мобильном интернете"),
+		a.forceTCPCheck,
+		mutedLabel("Включите при работе через SIM-карту / LTE или VPN, если голос прерывается"),
 		mutedLabel("Изменения применяются сразу."),
 	)
 	return content
@@ -388,6 +464,27 @@ func (a *App) buildOutputSettingsPage() fyne.CanvasObject {
 		a.applyOutputBuffer(ms)
 	}
 
+	jitterMs := clampInt(a.cfg.JitterBufferMs, 10, 120)
+	a.jitterSlider = widget.NewSlider(10, 120)
+	a.jitterSlider.Step = 1
+	a.jitterSlider.SetValue(float64(jitterMs))
+	a.jitterLabel = widget.NewLabel(fmt.Sprintf("Буфер дрожания (Jitter Buffer): %d мс", jitterMs))
+	a.jitterSlider.OnChanged = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		ms := clampInt(int(math.Round(v)), 10, 120)
+		a.cfg.JitterBufferMs = ms
+		a.jitterLabel.SetText(fmt.Sprintf("Буфер дрожания (Jitter Buffer): %d мс", ms))
+		a.audio.SetJitterBufferMs(ms)
+	}
+	a.jitterSlider.OnChangeEnded = func(float64) {
+		if a.updatingUI {
+			return
+		}
+		a.saveConfig()
+	}
+
 	a.outSelect.OnChanged = func(label string) {
 		if a.updatingUI || label == "" {
 			return
@@ -413,6 +510,9 @@ func (a *App) buildOutputSettingsPage() fyne.CanvasObject {
 		a.masterSlider,
 		a.bufferLabel,
 		a.bufferSlider,
+		a.jitterLabel,
+		a.jitterSlider,
+		mutedLabel("Сглаживает скачки пинга и убирает заикания"),
 		mutedLabel("Изменения применяются сразу: смена устройства и буфера перезапускает вывод."),
 	)
 	return content
