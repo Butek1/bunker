@@ -128,6 +128,7 @@ func (a *App) startSettingsTicker() {
 	go func() {
 		ticker := time.NewTicker(35 * time.Millisecond)
 		defer ticker.Stop()
+		ticks := 0
 		for {
 			select {
 			case <-done:
@@ -136,6 +137,8 @@ func (a *App) startSettingsTicker() {
 				if a.closing.Load() {
 					return
 				}
+				ticks++
+				updateNetwork := ticks%30 == 0
 				current, peak := a.audio.MicLevels()
 				sending := a.audio.IsTransmitting()
 				fyne.Do(func() {
@@ -144,11 +147,18 @@ func (a *App) startSettingsTicker() {
 						return
 					default:
 					}
-					if a.closing.Load() || !a.settingsOpen || a.vuMeter == nil {
+					if a.closing.Load() || !a.settingsOpen {
 						return
 					}
-					a.vuMeter.SetLevels(current, peak)
-					a.vuMeter.SetTransmitting(sending)
+					if a.vuMeter != nil {
+						a.vuMeter.SetLevels(current, peak)
+						a.vuMeter.SetTransmitting(sending)
+					}
+					if updateNetwork && a.settingsSection == "network" && a.networkStatusLabel != nil && a.p2p != nil {
+						if text := a.p2p.NetworkStatus(); a.networkStatusLabel.Text != text {
+							a.networkStatusLabel.SetText(text)
+						}
+					}
 				})
 			}
 		}
@@ -906,7 +916,26 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 	ulEntry.SetText(strconv.Itoa(a.cfg.UploadLimitKBps))
 	ulEntry.SetPlaceHolder("0")
 
+	fixedPortCheck := widget.NewCheck("Фиксированный порт P2P", func(bool) {})
+	fixedPortCheck.SetChecked(a.cfg.P2PFixedPort > 0)
+	fixedPortEntry := widget.NewEntry()
+	fixedPortEntry.SetPlaceHolder("47600")
+	if a.cfg.P2PFixedPort > 0 {
+		fixedPortEntry.SetText(strconv.Itoa(a.cfg.P2PFixedPort))
+	} else {
+		fixedPortEntry.SetText("47600")
+	}
+	upnpCheck := widget.NewCheck("UPnP: автоматически пробросить порт на роутере (TCP)", func(bool) {})
+	upnpCheck.SetChecked(a.cfg.P2PUPnP)
+
+	a.networkStatusLabel = widget.NewLabel("")
+	a.networkStatusLabel.Wrapping = fyne.TextWrapWord
+	if a.p2p != nil {
+		a.networkStatusLabel.SetText(a.p2p.NetworkStatus())
+	}
+
 	statusLabel := widget.NewLabel("")
+	statusLabel.Wrapping = fyne.TextWrapWord
 	statusLabel.Importance = widget.LowImportance
 	applyBtn := widget.NewButton("Применить", func() {
 		dl, err := parseLimit(dlEntry.Text)
@@ -919,20 +948,38 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 			statusLabel.SetText("Раздача: " + err.Error())
 			return
 		}
+		fixedPort := 0
+		if fixedPortCheck.Checked {
+			raw := strings.TrimSpace(fixedPortEntry.Text)
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 1 || v > 65535 {
+				statusLabel.SetText("Порт P2P: введите число от 1 до 65535")
+				return
+			}
+			fixedPort = v
+		}
+		upnp := upnpCheck.Checked
 		a.cfg.DownloadLimitKBps = dl
 		a.cfg.UploadLimitKBps = ul
+		a.cfg.P2PFixedPort = fixedPort
+		a.cfg.P2PUPnP = upnp
 		if a.p2p != nil {
 			a.p2p.SetDownloadLimitKBps(dl)
 			a.p2p.SetUploadLimitKBps(ul)
+			a.p2p.SetNetworkOptions(fixedPort, upnp)
 		}
 		a.saveConfig()
 		dlEntry.SetText(strconv.Itoa(dl))
 		ulEntry.SetText(strconv.Itoa(ul))
-		statusLabel.SetText(fmt.Sprintf("Лимиты применены: скачивание %s, раздача %s", formatKBps(dl), formatKBps(ul)))
+		statusLabel.SetText(fmt.Sprintf("Настройки сети применены: скачивание %s, раздача %s", formatKBps(dl), formatKBps(ul)))
+		if a.p2p != nil {
+			a.networkStatusLabel.SetText(a.p2p.NetworkStatus())
+		}
 	})
 	// Enter в поле также применяет настройки.
 	dlEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
 	ulEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
+	fixedPortEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
 
 	content := container.NewVBox(
 		sectionTitle("Скорость сети"),
@@ -941,9 +988,17 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 		dlEntry,
 		widget.NewLabel("Раздача P2P (КБ/с):"),
 		ulEntry,
+		sectionTitle("P2P-соединения"),
+		mutedLabel("Обмен LAN-адресами включён всегда: участники одной локальной сети скачивают файлы и видео напрямую, минуя сервер."),
+		fixedPortCheck,
+		widget.NewLabel("Порт P2P (1–65535):"),
+		fixedPortEntry,
+		upnpCheck,
+		mutedLabel("Если фиксированный порт занят, Bunker выберет свободный. UPnP не поможет за CGNAT/двойным NAT; для ручного проброса откройте этот TCP-порт на роутере."),
 		applyBtn,
 		statusLabel,
-		mutedLabel("Лимит применяется сразу и сохраняется в config.json."),
+		a.networkStatusLabel,
+		mutedLabel("Настройки применяются сразу и сохраняются в config.json."),
 	)
 	return content
 }

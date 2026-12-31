@@ -275,6 +275,36 @@ type downloadJob struct {
 	done              chan struct{}
 	resume            chan struct{}
 	onProgress        func(done, total int64, speedMBps float64)
+
+	// Приоритеты чанков для потокового просмотра: чем больше prioritySeq
+	// у чанка, тем срочнее его скачать (последний запрошенный плеером).
+	priorityMu  sync.Mutex
+	priority    map[int]int64
+	prioritySeq int64
+}
+
+// prioritize помечает чанк как срочный для потокового воспроизведения.
+func (j *downloadJob) prioritize(idx int) {
+	if j == nil {
+		return
+	}
+	j.priorityMu.Lock()
+	if j.priority == nil {
+		j.priority = make(map[int]int64)
+	}
+	j.prioritySeq++
+	j.priority[idx] = j.prioritySeq
+	j.priorityMu.Unlock()
+}
+
+// clearPriority убирает приоритет уже скачанного чанка.
+func (j *downloadJob) clearPriority(idx int) {
+	if j == nil {
+		return
+	}
+	j.priorityMu.Lock()
+	delete(j.priority, idx)
+	j.priorityMu.Unlock()
 }
 
 // FileMeta — метаданные файла на FileServer (совпадает с форматом cmd/fileserver).
@@ -327,8 +357,22 @@ type P2PManager struct {
 	token        string
 	listenPort   int
 	selfAddr     string // адрес, под которым FileServer видит наш P2P-сервер
+	selfSeeds    map[string]struct{}
+	lanIPs       []string
+	listenNote   string
+	fixedPort    int
+	upnpEnabled  bool
+	upnpStatus   string
 	voiceChannel uint32
 	seedServer   *http.Server
+	seedRunning  bool
+	seedMu       sync.Mutex
+
+	upnpMu      sync.Mutex
+	upnpCancel  context.CancelFunc
+	upnpStarted bool
+	upnpPort    int
+	upnpWG      sync.WaitGroup
 
 	accessMu         sync.Mutex
 	channelPasswords map[uint32]string
@@ -347,6 +391,12 @@ type P2PManager struct {
 	activeMu sync.Mutex
 	active   map[string]bool
 	jobs     map[string]*downloadJob
+
+	// Локальный HTTP-источник для просмотра недокачанного видео (mpv).
+	streamMu   sync.Mutex
+	streamWait map[string]map[chan struct{}]struct{}
+	streamSrv  *localStreamServer
+	streamRefs int
 
 	downloadLimiter bandwidthLimiter
 	uploadLimiter   bandwidthLimiter
@@ -1520,6 +1570,10 @@ func (p *P2PManager) setSelfAddr(addr string) {
 	}
 	p.mu.Lock()
 	p.selfAddr = addr
+	if p.selfSeeds == nil {
+		p.selfSeeds = make(map[string]struct{})
+	}
+	p.selfSeeds[addr] = struct{}{}
 	p.mu.Unlock()
 }
 
@@ -1532,26 +1586,28 @@ func (p *P2PManager) getSelfAddr() string {
 	return p.selfAddr
 }
 
-// Start поднимает локальный HTTP-сервер раздачи чанков на свободном порту
-// и запускает цикл announce (раз в 25 секунд).
+// Start поднимает локальный HTTP-сервер раздачи чанков (на фиксированном
+// порту из настроек или на свободном), запускает цикл announce и UPnP.
 func (p *P2PManager) Start() error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/p2p/chunk/", p.handleSeedChunk)
+	p.seedMu.Lock()
+	defer p.seedMu.Unlock()
 
-	ln, err := net.Listen("tcp", ":0")
+	p.mu.Lock()
+	fixedPort := p.fixedPort
+	upnpEnabled := p.upnpEnabled
+	p.mu.Unlock()
+
+	ln, port, note, err := listenSeedListener(fixedPort)
 	if err != nil {
 		return fmt.Errorf("не удалось запустить P2P-сервер: %w", err)
 	}
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok {
-		_ = ln.Close()
-		return errors.New("не удалось определить порт P2P-сервера")
-	}
+	srv := newSeedHTTPServer(p)
 
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	p.mu.Lock()
-	p.listenPort = addr.Port
+	p.listenPort = port
 	p.seedServer = srv
+	p.seedRunning = true
+	p.listenNote = note
 	p.mu.Unlock()
 
 	go func() {
@@ -1560,22 +1616,32 @@ func (p *P2PManager) Start() error {
 		}
 	}()
 	go p.announceLoop()
+	p.updateSelfAddrs(port, localLANIPStrings())
+	p.syncUPnPLoop(port, upnpEnabled)
 	return nil
 }
 
-// Stop останавливает локальный P2P-сервер и цикл announce.
+// Stop останавливает локальный P2P-сервер, цикл announce и UPnP-проброс.
 func (p *P2PManager) Stop() {
 	p.stopOnce.Do(func() {
 		close(p.stopCh)
 		p.flushAllStates()
+		p.syncUPnPLoop(0, false)
+		p.upnpWG.Wait()
+
+		p.seedMu.Lock()
 		p.mu.Lock()
 		srv := p.seedServer
+		p.seedRunning = false
+		p.seedServer = nil
 		p.mu.Unlock()
+		p.seedMu.Unlock()
 		if srv != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = srv.Shutdown(ctx)
 		}
+		p.closeStreamServer()
 	})
 }
 
@@ -1755,8 +1821,6 @@ func (p *P2PManager) registerMetaWithToken(meta FileMeta, complete bool, p2pToke
 	meta.Name = safeLocalName(meta.Name)
 
 	p.stateMu.Lock()
-	defer p.stateMu.Unlock()
-
 	st := p.states[meta.ID]
 	if st == nil {
 		st = &localFileState{chunkSet: make(map[int]bool)}
@@ -1782,6 +1846,8 @@ func (p *P2PManager) registerMetaWithToken(meta FileMeta, complete bool, p2pToke
 		}
 	}
 	_ = p.saveStateNowLocked(st)
+	p.stateMu.Unlock()
+	p.notifyStreamWaiters(meta.ID)
 }
 
 func (p *P2PManager) getStateMeta(id string) (FileMeta, bool) {
@@ -1871,8 +1937,17 @@ func (p *P2PManager) announceOnce() {
 	if port <= 0 {
 		return
 	}
+	lanIPs := localLANIPStrings()
+	if lanIPs == nil {
+		lanIPs = []string{}
+	}
+	p.updateSelfAddrs(port, lanIPs)
 	for _, id := range p.localIDs() {
-		body, err := json.Marshal(map[string]any{"id": id, "port": port})
+		body, err := json.Marshal(map[string]any{
+			"id":      id,
+			"port":    port,
+			"lan_ips": lanIPs,
+		})
 		if err != nil {
 			continue
 		}
@@ -2043,6 +2118,7 @@ type WatchPartySnapshot struct {
 	Host     string                          `json:"host"`
 	Playing  bool                            `json:"playing"`
 	Position float64                         `json:"position"`
+	Speed    float64                         `json:"speed"`
 	Seq      int64                           `json:"seq"`
 	Members  map[string]WatchPartyMemberInfo `json:"members"`
 }
@@ -2053,6 +2129,7 @@ type WatchPartyRequest struct {
 	Action   string  `json:"action"`
 	Progress int     `json:"progress"`
 	Position float64 `json:"position"`
+	Speed    float64 `json:"speed"`
 }
 
 func (p *P2PManager) watchPartyRequest(method, fileID string, body *WatchPartyRequest) (WatchPartySnapshot, error) {
@@ -2672,6 +2749,8 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 	}
 	_ = p.saveStateNowLocked(st)
 	p.stateMu.Unlock()
+	p.notifyStreamWaiters(id)
+	p.notifyStreamFileWaiters(path)
 	// Сообщаем серверу, что мы тоже раздаём уже скачанные чанки.
 	p.triggerAnnounce()
 
@@ -2686,6 +2765,7 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 			_ = p.saveStateNowLocked(st)
 		}
 		p.stateMu.Unlock()
+		p.notifyStreamWaiters(id)
 		p.triggerAnnounce()
 		completed = true
 		p.updateDownloadJob(job, func(j *downloadJob) {
@@ -2850,12 +2930,53 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 		}
 		roundMissing := append([]int(nil), missing...)
 
-		roundJobs := make(chan int)
+		// Динамическая выдача чанков без отдельной горутины: воркеры сами
+		// забирают следующий чанк, приоритетные (запрошенные потоковым
+		// плеером) идут первыми, остальные — по порядку.
+		var roundMu sync.Mutex
+		pending := make(map[int]bool, len(roundMissing))
+		for _, idx := range roundMissing {
+			pending[idx] = true
+		}
+		nextSeq := 0
+		nextChunk := func() (int, bool) {
+			roundMu.Lock()
+			defer roundMu.Unlock()
+			if roundCtx.Err() != nil || len(pending) == 0 {
+				return 0, false
+			}
+			chosen := -1
+			var bestPriority int64
+			job.priorityMu.Lock()
+			for idx, pri := range job.priority {
+				if pri > bestPriority && pending[idx] {
+					bestPriority = pri
+					chosen = idx
+				}
+			}
+			job.priorityMu.Unlock()
+			if chosen < 0 {
+				for nextSeq < len(roundMissing) && !pending[roundMissing[nextSeq]] {
+					nextSeq++
+				}
+				if nextSeq >= len(roundMissing) {
+					return 0, false
+				}
+				chosen = roundMissing[nextSeq]
+				nextSeq++
+			}
+			delete(pending, chosen)
+			return chosen, true
+		}
 		for i := 0; i < fileDownloadWorkers; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for idx := range roundJobs {
+				for {
+					idx, ok := nextChunk()
+					if !ok {
+						return
+					}
 					if roundCtx.Err() != nil {
 						return
 					}
@@ -2889,20 +3010,10 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 					}
 					doneBytes.Add(int64(len(data)))
 					p.markChunkWithSource(&meta, idx, fromPeer)
+					job.clearPriority(idx)
 				}
 			}()
 		}
-
-		go func() {
-			defer close(roundJobs)
-			for _, idx := range roundMissing {
-				select {
-				case roundJobs <- idx:
-				case <-roundCtx.Done():
-					return
-				}
-			}
-		}()
 		wg.Wait()
 		roundCancel()
 
@@ -3068,9 +3179,9 @@ func (p *P2PManager) markChunk(meta *FileMeta, idx int) {
 // markChunkWithSource запоминает чанк и учитывает, откуда он получен.
 func (p *P2PManager) markChunkWithSource(meta *FileMeta, idx int, fromPeer bool) {
 	p.stateMu.Lock()
-	defer p.stateMu.Unlock()
 	st := p.states[meta.ID]
 	if st == nil {
+		p.stateMu.Unlock()
 		return
 	}
 	if st.chunkSet == nil {
@@ -3092,9 +3203,13 @@ func (p *P2PManager) markChunkWithSource(meta *FileMeta, idx int, fromPeer bool)
 	if len(st.chunkSet) >= len(meta.ChunkHashes) {
 		st.Complete = true
 		_ = p.saveStateNowLocked(st)
+		p.stateMu.Unlock()
+		p.notifyStreamWaiters(meta.ID)
 		return
 	}
 	p.markStateDirtyLocked(st)
+	p.stateMu.Unlock()
+	p.notifyStreamWaiters(meta.ID)
 }
 
 // chunkHTTPError — ошибка HTTP-статуса при получении чанка.
@@ -3140,12 +3255,11 @@ func (p *P2PManager) fetchChunkWithSource(ctx context.Context, base, token, p2pT
 		lastForSeed bool
 	}
 	sources := make([]chunkSource, 0, len(seeds)*2+1)
-	selfAddr := p.getSelfAddr()
 	ownPort := p.ListenPort()
 	if n := len(seeds); n > 0 {
 		for i := 0; i < n; i++ {
 			seed := strings.TrimSpace(seeds[(index+i)%n])
-			if seed == "" || (selfAddr != "" && seed == selfAddr) {
+			if seed == "" || p.isSelfSeed(seed) {
 				continue
 			}
 			if failedSeeds != nil {
@@ -3156,11 +3270,13 @@ func (p *P2PManager) fetchChunkWithSource(ctx context.Context, base, token, p2pT
 			candidates := []string{seed}
 			// Два клиента на одном компьютере видят друг друга под одним
 			// внешним IP сервера; без NAT-loopback помогаем им через 127.0.0.1.
+			// Для LAN-адресов fallback на loopback не нужен.
 			if host, port, err := net.SplitHostPort(seed); err == nil {
 				ip := net.ParseIP(host)
 				isLoopback := strings.EqualFold(host, "localhost") ||
 					(ip != nil && ip.IsLoopback())
-				if !isLoopback && port != strconv.Itoa(ownPort) {
+				isLAN := ip != nil && ip.IsPrivate()
+				if !isLoopback && !isLAN && port != strconv.Itoa(ownPort) {
 					candidates = append([]string{net.JoinHostPort("127.0.0.1", port)}, candidates...)
 				}
 			}

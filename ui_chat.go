@@ -774,24 +774,26 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			r.wpActionBtn.SetIconAndTip("🍿", "Создать общий просмотр")
 			r.wpActionBtn.SetDisabled(false)
 			r.wpActionBtn.SetActive(false)
+			r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 		} else {
 			r.wpMembers.SetText("Зрители:\n" + formatWatchPartyMembers(wp.Members))
 			if !wp.Joined {
 				r.wpActionBtn.SetIconAndTip("➕", "Присоединиться к просмотру")
 				r.wpActionBtn.SetDisabled(false)
 				r.wpActionBtn.SetActive(false)
+				r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 			} else {
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр (включён — нажмите, чтобы выйти)")
 				r.wpActionBtn.SetDisabled(false)
 				r.wpActionBtn.SetActive(true)
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр включён (нажмите, чтобы выключить)")
+				r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 				if wp.Playing {
 					r.centerPlayBtn.SetText("")
 					r.centerPlayBtn.SetIcon(centerPauseIconRes)
 				}
 			}
 		}
-		r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 	} else {
 		r.wpMembers.Hide()
 		r.bottomBtns.Objects = []fyne.CanvasObject{r.fileDlBtn}
@@ -1720,6 +1722,7 @@ func (a *App) syncP2PConfig() {
 	a.p2p.SetServer(mediaHostOnly(host), srv.FileServerPort, srv.FileServerToken)
 	a.p2p.SetDownloadLimitKBps(a.cfg.DownloadLimitKBps)
 	a.p2p.SetUploadLimitKBps(a.cfg.UploadLimitKBps)
+	a.p2p.SetNetworkOptions(a.cfg.P2PFixedPort, a.cfg.P2PUPnP)
 	a.wakeRoomFeed()
 }
 
@@ -2773,7 +2776,93 @@ func (a *App) onFileCardWatch(msg ChatMessage) {
 		a.openDownloadedFile(msg)
 		return
 	}
+	if msg.FileKind == "video" && a.videoWatchMode() == VideoWatchModeStream {
+		if !a.ensureDependencies(false, true, "Просмотр видео", func() { a.onFileCardWatch(msg) }) {
+			return
+		}
+		a.startFileDownload(msg, false)
+		a.openStreamingVideo(msg)
+		return
+	}
 	a.startFileDownload(msg, true)
+}
+
+// openStreamingVideo запускает mpv, который читает недокачанный файл через
+// локальный HTTP-сервер по мере поступления чанков.
+func (a *App) openStreamingVideo(msg ChatMessage) {
+	if a.p2p == nil {
+		return
+	}
+	name := msg.FileName
+	if st := a.getFileCard(msg.FileID); st.Meta != nil && st.Meta.Name != "" {
+		name = st.Meta.Name
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "video"
+	}
+	streamURL, release, err := a.p2p.OpenStream(msg.FileID, name)
+	if err != nil {
+		dialog.ShowError(fmt.Errorf("Не удалось открыть поток: %w", err), a.win)
+		return
+	}
+	a.launchSoloMPV("Видео: "+filepath.Base(name), streamURL, release)
+}
+
+// launchSoloMPV запускает одиночное окно mpv (локальный файл или поток).
+// release вызывается при закрытии окна или замене плеера.
+func (a *App) launchSoloMPV(title, target string, release func()) {
+	mpvPath, err := getBinaryPath("mpv.exe")
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		dialog.ShowError(err, a.win)
+		return
+	}
+	mpvArgs := []string{
+		"--force-window=yes",
+		"--keep-open=yes",
+		"--osc=yes",
+		"--title=" + title,
+	}
+	if geom := strings.TrimSpace(a.cfg.StreamWindowGeometry); isValidStreamGeometry(geom) {
+		mpvArgs = append(mpvArgs, "--geometry="+geom)
+	}
+	mpvArgs = append(mpvArgs, target)
+	cmd := exec.Command(mpvPath, mpvArgs...)
+	a.stopAllVideoPlayers("")
+	if err := cmd.Start(); err != nil {
+		if release != nil {
+			release()
+		}
+		dialog.ShowError(fmt.Errorf("Не удалось запустить mpv: %w", err), a.win)
+		return
+	}
+	a.wpMu.Lock()
+	a.soloMPVCmd = cmd
+	a.soloStreamStop = release
+	a.wpMu.Unlock()
+	geomDone := make(chan struct{})
+	go watchMPVWindowGeometry(cmd.Process.Pid, geomDone, a.queueStreamWindowGeometry)
+	go func(proc *exec.Cmd) {
+		_ = proc.Wait()
+		close(geomDone)
+		a.wpMu.Lock()
+		wasActive := a.soloMPVCmd == proc
+		var stop func()
+		if wasActive {
+			a.soloMPVCmd = nil
+			stop = a.soloStreamStop
+			a.soloStreamStop = nil
+		}
+		a.wpMu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		if wasActive {
+			a.flushStreamWindowGeometry()
+		}
+	}(cmd)
 }
 
 // startFileDownload запускает фоновую P2P-загрузку файла.
@@ -2951,43 +3040,5 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 		return
 	}
 
-	mpvPath, err := getBinaryPath("mpv.exe")
-	if err != nil {
-		dialog.ShowError(err, a.win)
-		return
-	}
-	mpvArgs := []string{
-		"--force-window=yes",
-		"--keep-open=yes",
-		"--osc=yes",
-		"--title=Видео: " + filepath.Base(path),
-	}
-	if geom := strings.TrimSpace(a.cfg.StreamWindowGeometry); isValidStreamGeometry(geom) {
-		mpvArgs = append(mpvArgs, "--geometry="+geom)
-	}
-	mpvArgs = append(mpvArgs, path)
-	cmd := exec.Command(mpvPath, mpvArgs...)
-	a.stopAllVideoPlayers("")
-	if err := cmd.Start(); err != nil {
-		dialog.ShowError(fmt.Errorf("Не удалось запустить mpv: %w", err), a.win)
-		return
-	}
-	a.wpMu.Lock()
-	a.soloMPVCmd = cmd
-	a.wpMu.Unlock()
-	geomDone := make(chan struct{})
-	go watchMPVWindowGeometry(cmd.Process.Pid, geomDone, a.queueStreamWindowGeometry)
-	go func(proc *exec.Cmd) {
-		_ = proc.Wait()
-		close(geomDone)
-		a.wpMu.Lock()
-		wasActive := a.soloMPVCmd == proc
-		if wasActive {
-			a.soloMPVCmd = nil
-		}
-		a.wpMu.Unlock()
-		if wasActive {
-			a.flushStreamWindowGeometry()
-		}
-	}(cmd)
+	a.launchSoloMPV("Видео: "+filepath.Base(path), path, nil)
 }

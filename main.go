@@ -111,6 +111,9 @@ type App struct {
 	wpSessions       map[string]*watchPartyState
 	wpPlayer         *mpvPartyPlayer
 	soloMPVCmd       *exec.Cmd
+	soloStreamStop   func()
+	wpSendMu         sync.Mutex
+	wpSendQueue      []wpSendJob
 
 	// Ленивое окно «Загрузки»: виджеты создаются только при открытии
 	// и освобождаются при закрытии.
@@ -206,6 +209,7 @@ type App struct {
 
 	// Обновления клиента в окне «Настройки».
 	updateBusy         atomic.Bool
+	networkStatusLabel *widget.Label
 	updateVersionLabel *widget.Label
 	updateStatusLabel  *widget.Label
 	updateCheckBtn     *widget.Button

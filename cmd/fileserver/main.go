@@ -48,7 +48,7 @@ import (
 
 const (
 	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
-	ServerVersion = "1.0.6"
+	ServerVersion = "1.0.7"
 
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
@@ -164,6 +164,7 @@ type wpState struct {
 	Host      string
 	Playing   bool
 	Position  float64
+	Speed     float64
 	UpdatedAt time.Time
 	LastSeen  time.Time
 	Seq       int64
@@ -176,6 +177,7 @@ type wpSnapshot struct {
 	Host     string               `json:"host"`
 	Playing  bool                 `json:"playing"`
 	Position float64              `json:"position"`
+	Speed    float64              `json:"speed"`
 	Seq      int64                `json:"seq"`
 	Members  map[string]*wpMember `json:"members"`
 }
@@ -186,6 +188,27 @@ type wpRequest struct {
 	Action   string  `json:"action"`
 	Progress int     `json:"progress"`
 	Position float64 `json:"position"`
+	Speed    float64 `json:"speed"`
+}
+
+const (
+	wpSpeedMin     = 0.25
+	wpSpeedMax     = 4.0
+	wpSpeedDefault = 1.0
+)
+
+// normalizeWatchPartySpeed приводит скорость просмотра к допустимому диапазону.
+func normalizeWatchPartySpeed(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return wpSpeedDefault
+	}
+	if v < wpSpeedMin {
+		v = wpSpeedMin
+	}
+	if v > wpSpeedMax {
+		v = wpSpeedMax
+	}
+	return math.Round(v*100) / 100
 }
 
 // metaResponse — ответ /api/meta/{id}: метаданные плюс живые P2P-сиды.
@@ -1650,6 +1673,7 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		st.Host = req.Nick
 		st.Playing = false
 		st.Position = 0
+		st.Speed = wpSpeedDefault
 		st.UpdatedAt = now
 		st.LastSeen = now
 		st.Members = make(map[string]*wpMember)
@@ -1662,7 +1686,11 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 			st.Active = true
 			st.Playing = false
 			st.Position = 0
+			st.Speed = wpSpeedDefault
 			st.UpdatedAt = now
+		}
+		if st.Speed <= 0 {
+			st.Speed = wpSpeedDefault
 		}
 		if st.Host == "" {
 			st.Host = req.Nick
@@ -1719,6 +1747,18 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		st.UpdatedAt = now
 		st.LastSeen = now
 		st.Seq++
+	case "speed":
+		st = ensureState()
+		st.Active = true
+		if st.Host == "" {
+			st.Host = req.Nick
+		}
+		ensureMember(req.Progress)
+		st.Position = req.Position
+		st.Speed = normalizeWatchPartySpeed(req.Speed)
+		st.UpdatedAt = now
+		st.LastSeen = now
+		st.Seq++
 	default:
 		return st, http.StatusBadRequest, "unknown action"
 	}
@@ -1742,6 +1782,7 @@ func (s *fileServer) removeWatchPartyMemberLocked(fileID string, st *wpState, ni
 		st.Host = ""
 		st.Playing = false
 		st.Position = 0
+		st.Speed = wpSpeedDefault
 		st.UpdatedAt = now
 	} else if st.Host == nick {
 		names := make([]string, 0, len(st.Members))
@@ -1771,6 +1812,7 @@ func (s *fileServer) detachNickFromOtherWatchPartiesLocked(exceptFileID, nick st
 func watchPartySnapshotLocked(st *wpState) wpSnapshot {
 	snap := wpSnapshot{
 		Members: make(map[string]*wpMember),
+		Speed:   wpSpeedDefault,
 	}
 	if st == nil {
 		return snap
@@ -1782,9 +1824,11 @@ func watchPartySnapshotLocked(st *wpState) wpSnapshot {
 	snap.Active = true
 	snap.Host = st.Host
 	snap.Playing = st.Playing
+	speed := normalizeWatchPartySpeed(st.Speed)
+	snap.Speed = speed
 	pos := st.Position
 	if st.Playing && !st.UpdatedAt.IsZero() {
-		pos += time.Since(st.UpdatedAt).Seconds()
+		pos += time.Since(st.UpdatedAt).Seconds() * speed
 	}
 	if pos < 0 || math.IsNaN(pos) || math.IsInf(pos, 0) {
 		pos = 0
@@ -1901,10 +1945,13 @@ func (s *fileServer) handleChunk(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAnnounce запоминает, что клиент раздаёт файл на указанном порту.
+// Дополнительно принимает приватные LAN-адреса клиента (lan_ips), чтобы
+// участники одной локальной сети могли качать напрямую, минуя сервер.
 func (s *fileServer) handleAnnounce(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID   string `json:"id"`
-		Port int    `json:"port"`
+		ID     string   `json:"id"`
+		Port   int      `json:"port"`
+		LANIPs []string `json:"lan_ips,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
@@ -1922,13 +1969,38 @@ func (s *fileServer) handleAnnounce(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	addr := net.JoinHostPort(remoteIP(r), strconv.Itoa(req.Port))
+	portStr := strconv.Itoa(req.Port)
+	addr := net.JoinHostPort(remoteIP(r), portStr)
+	addrs := []string{addr}
+	seen := map[string]bool{addr: true}
+	for _, raw := range req.LANIPs {
+		if len(addrs) > 16 {
+			break
+		}
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || !isLANSeedIP(ip) {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		lanAddr := net.JoinHostPort(ip.String(), portStr)
+		if seen[lanAddr] {
+			continue
+		}
+		seen[lanAddr] = true
+		addrs = append(addrs, lanAddr)
+	}
+
 	owner, _ := s.authenticate(r)
+	now := time.Now()
 	s.mu.Lock()
 	if s.seeds[req.ID] == nil {
 		s.seeds[req.ID] = make(map[string]time.Time)
 	}
-	s.seeds[req.ID][addr] = time.Now()
+	for _, a := range addrs {
+		s.seeds[req.ID][a] = now
+	}
 	if owner != "" {
 		if s.seedOwners == nil {
 			s.seedOwners = make(map[string]map[string]string)
@@ -1936,7 +2008,9 @@ func (s *fileServer) handleAnnounce(w http.ResponseWriter, r *http.Request) {
 		if s.seedOwners[req.ID] == nil {
 			s.seedOwners[req.ID] = make(map[string]string)
 		}
-		s.seedOwners[req.ID][addr] = owner
+		for _, a := range addrs {
+			s.seedOwners[req.ID][a] = owner
+		}
 	}
 	s.mu.Unlock()
 
@@ -1945,6 +2019,17 @@ func (s *fileServer) handleAnnounce(w http.ResponseWriter, r *http.Request) {
 		"addr":  addr,
 		"seeds": len(s.activeSeeds(req.ID)),
 	})
+}
+
+func isLANSeedIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	return ip.IsPrivate()
 }
 
 // ---------- Метаданные и сиды ----------

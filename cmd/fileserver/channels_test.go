@@ -180,7 +180,10 @@ func TestChannelCleanupTimerDeletesDataAndKeepsRetiredSeeds(t *testing.T) {
 		_, active := srv.files[fileID]
 		_, retired := srv.retired[fileID]
 		srv.mu.Unlock()
-		return !active && retired
+		srv.wpMu.Lock()
+		_, hasWP := srv.watchParties[fileID]
+		srv.wpMu.Unlock()
+		return !active && retired && !hasWP
 	})
 	if !cleaned {
 		t.Fatal("таймер очистки не сработал")

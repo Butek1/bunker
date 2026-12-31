@@ -5,6 +5,31 @@ import (
 	"testing"
 )
 
+func TestNormalizeVideoWatchModeConfig(t *testing.T) {
+	if got := normalizeVideoWatchMode(""); got != VideoWatchModeStream {
+		t.Fatalf("пустой режим должен быть stream, получено %q", got)
+	}
+	if got := normalizeVideoWatchMode("DOWNLOAD"); got != VideoWatchModeDownload {
+		t.Fatalf("DOWNLOAD должен нормализоваться в download, получено %q", got)
+	}
+	if got := normalizeVideoWatchMode("bad"); got != VideoWatchModeStream {
+		t.Fatalf("неизвестный режим должен быть stream, получено %q", got)
+	}
+	if DefaultConfig().VideoWatchMode != VideoWatchModeStream {
+		t.Fatal("по умолчанию VideoWatchMode должен быть stream")
+	}
+	cfg := &Config{VideoWatchMode: "download"}
+	normalizeConfig(cfg)
+	if cfg.VideoWatchMode != VideoWatchModeDownload {
+		t.Fatalf("normalizeConfig должна сохранить download, получено %q", cfg.VideoWatchMode)
+	}
+	cfg.VideoWatchMode = "unknown"
+	normalizeConfig(cfg)
+	if cfg.VideoWatchMode != VideoWatchModeStream {
+		t.Fatalf("normalizeConfig должна сбросить неизвестный режим в stream, получено %q", cfg.VideoWatchMode)
+	}
+}
+
 func TestNormalizeStreamPlayerConfig(t *testing.T) {
 	if got := normalizeStreamPlayer(""); got != StreamPlayerMPV {
 		t.Fatalf("пустой StreamPlayer должен стать mpv, получено %q", got)

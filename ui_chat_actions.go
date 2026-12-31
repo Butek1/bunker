@@ -157,6 +157,12 @@ func (a *App) showChatMessageMenu(msg ChatMessage, pos fyne.Position) {
 			}
 		}))
 	}
+	if msg.Kind == "file" && msg.FileKind == "video" && msg.FileID != "" {
+		if len(items) > 0 {
+			items = append(items, fyne.NewMenuItemSeparator())
+		}
+		items = append(items, a.videoWatchModeMenuItems()...)
+	}
 	if own && msg.Kind == "text" && msg.ID != "" {
 		items = append(items, fyne.NewMenuItem("Редактировать", func() {
 			a.openEditChatMessageDialog(msg)
@@ -174,6 +180,40 @@ func (a *App) showChatMessageMenu(msg ChatMessage, pos fyne.Position) {
 		return
 	}
 	widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), a.win.Canvas(), pos)
+}
+
+// videoWatchMode возвращает текущий режим просмотра видео (по умолчанию — потоковый).
+func (a *App) videoWatchMode() string {
+	if a == nil || a.cfg == nil {
+		return VideoWatchModeStream
+	}
+	return normalizeVideoWatchMode(a.cfg.VideoWatchMode)
+}
+
+// setVideoWatchMode меняет режим просмотра видео без записи на диск
+// (сохранение выполняет вызывающее действие меню).
+func (a *App) setVideoWatchMode(mode string) {
+	if a == nil || a.cfg == nil {
+		return
+	}
+	a.cfg.VideoWatchMode = normalizeVideoWatchMode(mode)
+}
+
+// videoWatchModeMenuItems возвращает пункты выбора режима просмотра видео
+// с отметкой активного режима (для контекстного меню видеокарточки).
+func (a *App) videoWatchModeMenuItems() []*fyne.MenuItem {
+	mode := a.videoWatchMode()
+	streamItem := fyne.NewMenuItem("Качать и смотреть", func() {
+		a.setVideoWatchMode(VideoWatchModeStream)
+		a.saveConfig()
+	})
+	streamItem.Checked = mode == VideoWatchModeStream
+	downloadItem := fyne.NewMenuItem("Сначала скачать, потом посмотреть", func() {
+		a.setVideoWatchMode(VideoWatchModeDownload)
+		a.saveConfig()
+	})
+	downloadItem.Checked = mode == VideoWatchModeDownload
+	return []*fyne.MenuItem{streamItem, downloadItem}
 }
 
 const chatMessageTextLimit = 4000

@@ -144,6 +144,16 @@ type Config struct {
 	DownloadLimitKBps int `json:"download_limit_kbps,omitempty"`
 	UploadLimitKBps   int `json:"upload_limit_kbps,omitempty"`
 
+	// P2P-раздача: 0 — случайный свободный порт, 1..65535 — фиксированный.
+	// UPnP автоматически пробрасывает этот порт на роутере (TCP).
+	P2PFixedPort int  `json:"p2p_fixed_port,omitempty"`
+	P2PUPnP      bool `json:"p2p_upnp,omitempty"`
+
+	// Режим просмотра видео, которое ещё не скачано:
+	// "stream" — качать и смотреть одновременно (по умолчанию),
+	// "download" — сначала скачать полностью, затем открыть.
+	VideoWatchMode string `json:"video_watch_mode,omitempty"`
+
 	// Серверы (панель серверов слева) и активный сервер.
 	Servers        []ServerEntry `json:"Servers"`
 	ActiveServerID string        `json:"ActiveServerID"`
@@ -206,6 +216,7 @@ func DefaultConfig() *Config {
 		StreamResolution:  StreamResolutionAuto,
 		StreamSource:      StreamSourceDesktop,
 		StreamAudioDevice: "",
+		VideoWatchMode:    VideoWatchModeStream,
 
 		SelectedOutputDevice: "",
 		MasterOutputVolume:   100,
@@ -250,6 +261,23 @@ const (
 	StreamPlayerMPV    = "mpv"
 	StreamPlayerFFplay = "ffplay"
 )
+
+// Режимы просмотра видео, которое ещё не полностью скачано.
+const (
+	VideoWatchModeStream   = "stream"   // качать и смотреть одновременно
+	VideoWatchModeDownload = "download" // сначала скачать, потом посмотреть
+)
+
+// normalizeVideoWatchMode приводит значение к "stream" или "download".
+// По умолчанию используется "stream" («качать и смотреть»).
+func normalizeVideoWatchMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case VideoWatchModeDownload:
+		return VideoWatchModeDownload
+	default:
+		return VideoWatchModeStream
+	}
+}
 
 // normalizeAudioPacketMs приводит длительность исходящего пакета к 10, 20 или 40 мс.
 func normalizeAudioPacketMs(ms int) int {
@@ -393,6 +421,9 @@ func normalizeConfig(c *Config) {
 	if c.UploadLimitKBps < 0 {
 		c.UploadLimitKBps = 0
 	}
+	if c.P2PFixedPort < 0 || c.P2PFixedPort > 65535 {
+		c.P2PFixedPort = 0
+	}
 
 	// Серверы: при первом запуске (или миграции старого config.json)
 	// создаём запись из текущих MumbleAddr/MediaMTXIP.
@@ -491,6 +522,7 @@ func normalizeConfig(c *Config) {
 	c.AudioPacketMs = normalizeAudioPacketMs(c.AudioPacketMs)
 
 	c.UserStatus = normalizeUserStatus(c.UserStatus)
+	c.VideoWatchMode = normalizeVideoWatchMode(c.VideoWatchMode)
 
 	switch c.VoiceMode {
 	case VoiceModeVAD, VoiceModeAlways:
