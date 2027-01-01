@@ -87,6 +87,7 @@ type pendingUpload struct {
 	FileID    string
 	LocalPath string
 	TempFile  bool // временный файл (вставка из буфера), удалить после отправки
+	P2POnly   bool // раздача локального файла по P2P без загрузки на сервер
 	Time      time.Time
 	Seq       uint64
 	Progress  float64 // 0..1
@@ -574,6 +575,28 @@ func (r *chatMessageRow) updateUploadProgress(u pendingUpload) {
 }
 
 func uploadCardStatusText(u pendingUpload) string {
+	if u.P2POnly {
+		switch u.State {
+		case pendingUploadFailed:
+			if msg := strings.TrimSpace(u.ErrMsg); msg != "" {
+				return "Ошибка P2P-раздачи: " + msg
+			}
+			return "Ошибка P2P-раздачи"
+		case pendingUploadProcessing:
+			return "Регистрация в чате…"
+		case pendingUploadWaitingNetwork:
+			return "Ожидание сети для продолжения…"
+		default:
+			pct := int(u.Progress * 100)
+			if pct < 0 {
+				pct = 0
+			}
+			if pct >= 100 {
+				return "Отправка метаданных…"
+			}
+			return fmt.Sprintf("Подготовка P2P-раздачи… %d%%", pct)
+		}
+	}
 	switch u.State {
 	case pendingUploadFailed:
 		if msg := strings.TrimSpace(u.ErrMsg); msg != "" {
@@ -666,6 +689,12 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		}
 	}
 	st.Done = done
+	p2pOnly := st.Meta != nil && st.Meta.P2POnly
+	sourceShare := false
+	if r.app != nil && r.app.p2p != nil {
+		p2pOnly = p2pOnly || r.app.p2p.IsP2POnly(msg.FileID)
+		sourceShare = r.app.p2p.IsSourceShare(msg.FileID)
+	}
 
 	kind := msg.FileKind
 	icon := "📦"
@@ -720,6 +749,9 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	r.fileName.SetText(name)
 
 	metaText := formatFileSize(size)
+	if p2pOnly {
+		metaText += "  ·  P2P (без сервера)"
+	}
 	if st.SeedsLoaded {
 		metaText += fmt.Sprintf("  ·  сидов: %d", st.Seeds)
 	} else {
@@ -740,11 +772,19 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		r.fileStatus.SetText(fmt.Sprintf("Скачивание: %.0f%% (%.1f МБ/с)", progress*100, st.SpeedMBps))
 	case done:
 		progress = 1
-		r.fileStatus.SetText("Готово (100%)")
+		if sourceShare {
+			r.fileStatus.SetText("Раздаётся напрямую (P2P)")
+		} else {
+			r.fileStatus.SetText("Готово (100%)")
+		}
 	case st.ErrMsg != "":
 		r.fileStatus.SetText("Ошибка: " + st.ErrMsg)
 	default:
-		r.fileStatus.SetText("Не скачано")
+		if p2pOnly {
+			r.fileStatus.SetText("Не скачано (P2P)")
+		} else {
+			r.fileStatus.SetText("Не скачано")
+		}
 	}
 	r.thinBar.SetValue(progress)
 
@@ -997,7 +1037,7 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 
 	// Нижняя панель ввода: компактная заглушка «+», поле ввода и кнопка отправки.
 	a.chatPlusBtn = widget.NewButton("+", func() {
-		a.chooseAndUploadFile()
+		a.showChatAttachMenu()
 	})
 	a.chatPlusBtn.Importance = widget.LowImportance
 
@@ -2350,6 +2390,9 @@ func (a *App) mergeFeedFiles(channelID uint32, files []FileMeta, pruneBefore tim
 			if s.Meta.CreatedAt.IsZero() {
 				s.Meta.CreatedAt = meta.CreatedAt
 			}
+			if meta.P2POnly {
+				s.Meta.P2POnly = true
+			}
 		})
 
 		if idx, ok := existing[meta.ID]; ok {
@@ -2443,6 +2486,52 @@ func (a *App) chooseAndUploadFile() {
 	})
 }
 
+// chooseAndShareFileP2P открывает диалог выбора локального видео, которое
+// будет раздаваться напрямую по P2P без загрузки байт на сервер.
+func (a *App) chooseAndShareFileP2P() {
+	if a.p2p == nil {
+		a.setStatusNote("Файловый сервер недоступен", true)
+		return
+	}
+	a.showFileOpenDialog(func(rc fyne.URIReadCloser, err error) {
+		if err != nil {
+			dialog.ShowError(err, a.win)
+			return
+		}
+		if rc == nil {
+			return
+		}
+		path := localPathFromURI(rc.URI())
+		_ = rc.Close()
+		if path == "" {
+			return
+		}
+		a.startP2PShare(path)
+	})
+}
+
+// showChatAttachMenu показывает меню вложений: обычная отправка на сервер
+// или P2P-раздача локального видео без загрузки.
+func (a *App) showChatAttachMenu() {
+	if a == nil || a.win == nil {
+		return
+	}
+	items := []*fyne.MenuItem{
+		fyne.NewMenuItem("📎 Отправить файл", func() {
+			a.chooseAndUploadFile()
+		}),
+		fyne.NewMenuItem("🎬 Поделиться видео по P2P (без загрузки)", func() {
+			a.chooseAndShareFileP2P()
+		}),
+	}
+	pos := fyne.NewPos(16, 16)
+	if a.chatPlusBtn != nil && a.fyneApp != nil {
+		origin := a.fyneApp.Driver().AbsolutePositionForObject(a.chatPlusBtn)
+		pos = fyne.NewPos(origin.X, origin.Y)
+	}
+	widget.ShowPopUpMenuAtPosition(fyne.NewMenu("", items...), a.win.Canvas(), pos)
+}
+
 func localPathFromURI(uri fyne.URI) string {
 	if uri == nil {
 		return ""
@@ -2507,9 +2596,62 @@ func (a *App) startFileUploadToChannel(localPath string, chID uint32, tempFile b
 	a.enqueueFileUpload(localPath, chID, tempFile, info)
 }
 
+// startP2PShare запускает P2P-раздачу локального файла в текущем канале.
+func (a *App) startP2PShare(localPath string) {
+	a.startP2PShareToChannel(localPath, a.viewedChannelID, false)
+}
+
+// startP2PShareToChannel запускает P2P-раздачу файла без загрузки на сервер.
+func (a *App) startP2PShareToChannel(localPath string, chID uint32, tempFile bool) {
+	if a.p2p == nil {
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
+		return
+	}
+	if a.channelLocked[chID] {
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
+		if chID == a.viewedChannelID {
+			a.showChannelPasswordDialog(chID)
+		}
+		return
+	}
+	info, err := os.Stat(localPath)
+	if err != nil {
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
+		if !a.closing.Load() && a.win != nil {
+			dialog.ShowError(err, a.win)
+		}
+		return
+	}
+	if info.IsDir() {
+		if tempFile {
+			removeTempUploadFile(localPath)
+		}
+		if !a.closing.Load() && a.win != nil {
+			dialog.ShowInformation("Файл", "Нельзя поделиться папкой — выберите файл.", a.win)
+		}
+		return
+	}
+	a.enqueueP2PShare(localPath, chID, tempFile, info)
+}
+
 // enqueueFileUpload создаёт карточку отправки и запускает фоновую загрузку.
 // Вызывается из UI-потока после проверки файла.
 func (a *App) enqueueFileUpload(localPath string, chID uint32, tempFile bool, info os.FileInfo) {
+	a.enqueueFileUploadMode(localPath, chID, tempFile, info, false)
+}
+
+// enqueueP2PShare создаёт карточку P2P-раздачи и запускает подготовку метаданных.
+func (a *App) enqueueP2PShare(localPath string, chID uint32, tempFile bool, info os.FileInfo) {
+	a.enqueueFileUploadMode(localPath, chID, tempFile, info, true)
+}
+
+func (a *App) enqueueFileUploadMode(localPath string, chID uint32, tempFile bool, info os.FileInfo, p2pOnly bool) {
 	name := filepath.Base(localPath)
 	sender := a.chatSelfNick()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2522,20 +2664,21 @@ func (a *App) enqueueFileUpload(localPath string, chID uint32, tempFile bool, in
 		Size:      info.Size(),
 		LocalPath: localPath,
 		TempFile:  tempFile,
+		P2POnly:   p2pOnly,
 		Time:      time.Now(),
 		State:     pendingUploadSending,
 		cancel:    cancel,
 	})
 	a.refreshChatList(true)
 
-	go a.runPendingUploadAttempt(uploadID, localPath, chID, sender, ctx, cancel)
+	go a.runPendingUploadAttempt(uploadID, localPath, chID, sender, ctx, cancel, p2pOnly)
 }
 
 // runPendingUploadAttempt выполняет одну попытку отправки файла для карточки.
 // При сетевой ошибке карточка переводится в ожидание сети и сохраняется.
-func (a *App) runPendingUploadAttempt(uploadID, localPath string, chID uint32, sender string, ctx context.Context, cancel context.CancelFunc) {
+func (a *App) runPendingUploadAttempt(uploadID, localPath string, chID uint32, sender string, ctx context.Context, cancel context.CancelFunc, p2pOnly bool) {
 	defer cancel()
-	meta, uploadErr := a.p2p.UploadFile(ctx, localPath, chID, sender, func(sent, total int64) {
+	onProgress := func(sent, total int64) {
 		progress := 0.0
 		if total > 0 {
 			progress = float64(sent) / float64(total)
@@ -2552,7 +2695,16 @@ func (a *App) runPendingUploadAttempt(uploadID, localPath string, chID uint32, s
 			}
 			a.updatePendingUploadProgress(uploadID, progress)
 		})
-	})
+	}
+	var (
+		meta      *FileMeta
+		uploadErr error
+	)
+	if p2pOnly {
+		meta, uploadErr = a.p2p.ShareFile(ctx, localPath, chID, sender, onProgress)
+	} else {
+		meta, uploadErr = a.p2p.UploadFile(ctx, localPath, chID, sender, onProgress)
+	}
 	if uploadErr != nil {
 		if a.closing.Load() {
 			return
@@ -2641,13 +2793,14 @@ func (a *App) resumeWaitingUploads() {
 		return
 	}
 	type resumedUpload struct {
-		row    pendingUpload
-		id     string
-		path   string
-		chID   uint32
-		sender string
-		ctx    context.Context
-		cancel context.CancelFunc
+		row     pendingUpload
+		id      string
+		path    string
+		chID    uint32
+		sender  string
+		p2pOnly bool
+		ctx     context.Context
+		cancel  context.CancelFunc
 	}
 	var tasks []resumedUpload
 	a.pendingMu.Lock()
@@ -2664,13 +2817,14 @@ func (a *App) resumeWaitingUploads() {
 		p.Progress = 0
 		p.ErrMsg = ""
 		tasks = append(tasks, resumedUpload{
-			row:    *p,
-			id:     id,
-			path:   p.LocalPath,
-			chID:   p.ChannelID,
-			sender: p.Sender,
-			ctx:    ctx,
-			cancel: cancel,
+			row:     *p,
+			id:      id,
+			path:    p.LocalPath,
+			chID:    p.ChannelID,
+			sender:  p.Sender,
+			p2pOnly: p.P2POnly,
+			ctx:     ctx,
+			cancel:  cancel,
 		})
 	}
 	a.pendingMu.Unlock()
@@ -2680,7 +2834,7 @@ func (a *App) resumeWaitingUploads() {
 		}
 	}
 	for _, t := range tasks {
-		go a.runPendingUploadAttempt(t.id, t.path, t.chID, t.sender, t.ctx, t.cancel)
+		go a.runPendingUploadAttempt(t.id, t.path, t.chID, t.sender, t.ctx, t.cancel, t.p2pOnly)
 	}
 }
 
@@ -2760,6 +2914,15 @@ func (a *App) finishPendingUpload(uploadID string, meta *FileMeta, chID uint32, 
 func (a *App) onFileCardDownload(msg ChatMessage) {
 	done := a.getFileCard(msg.FileID).Done || (a.p2p != nil && a.p2p.IsComplete(msg.FileID))
 	if done {
+		if a.p2p != nil && a.p2p.IsSourceShare(msg.FileID) {
+			path := a.p2p.LocalPathByIDName(msg.FileID, msg.FileName)
+			if _, err := os.Stat(path); err == nil {
+				if err := exec.Command("explorer.exe", "/select,"+path).Start(); err != nil {
+					dialog.ShowError(fmt.Errorf("Не удалось открыть папку: %w", err), a.win)
+				}
+				return
+			}
+		}
 		a.openDownloadsFolder()
 		return
 	}

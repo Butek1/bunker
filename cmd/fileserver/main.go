@@ -48,7 +48,7 @@ import (
 
 const (
 	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
-	ServerVersion = "1.0.7"
+	ServerVersion = "1.0.8"
 
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
@@ -112,6 +112,9 @@ type FileMeta struct {
 	DiskName    string    `json:"DiskName"`
 	ChannelID   uint32    `json:"ChannelID"`
 	Sender      string    `json:"Sender"`
+	// P2POnly означает, что байты файла не хранятся на сервере: он принял
+	// только метаданные и SHA-256 чанков, а раздача идёт напрямую от клиентов.
+	P2POnly bool `json:"P2POnly,omitempty"`
 }
 
 // fileListEntry — элемент ответа GET /api/files?channel=<id>.
@@ -122,6 +125,7 @@ type fileListEntry struct {
 	Sender    string    `json:"Sender"`
 	ChannelID uint32    `json:"ChannelID"`
 	CreatedAt time.Time `json:"CreatedAt"`
+	P2POnly   bool      `json:"P2POnly,omitempty"`
 }
 
 // ChannelMessage — сообщение истории канала (текст, файл или видео).
@@ -555,6 +559,12 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleUpload(w, r)
+	case r.URL.Path == "/api/share":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleShare(w, r)
 	case r.URL.Path == "/api/files":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1533,6 +1543,99 @@ func (s *fileServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, meta)
 }
 
+const (
+	maxShareMetaBytes = 32 << 20
+	maxShareChunks    = 262144
+	maxShareChunkSize = 64 << 20
+)
+
+// shareRequest — тело POST /api/share: метаданные локального файла без байт.
+type shareRequest struct {
+	Name        string   `json:"Name"`
+	Size        int64    `json:"Size"`
+	ChunkSize   int      `json:"ChunkSize"`
+	ChunkHashes []string `json:"ChunkHashes"`
+	ChannelID   uint32   `json:"ChannelID"`
+	Sender      string   `json:"Sender"`
+}
+
+// handleShare регистрирует файл, который клиент раздаёт напрямую по P2P:
+// сервер сохраняет только метаданные и хеши чанков, не принимая байты файла.
+func (s *fileServer) handleShare(w http.ResponseWriter, r *http.Request) {
+	var req shareRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxShareMetaBytes)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if !s.channelAccessAllowed(r, req.ChannelID) {
+		http.Error(w, "channel password required", http.StatusForbidden)
+		return
+	}
+
+	name := sanitizeName(strings.TrimSpace(req.Name))
+	if name == "" {
+		name = "file"
+	}
+	if req.Size < 0 {
+		http.Error(w, "bad size", http.StatusBadRequest)
+		return
+	}
+	if req.ChunkSize <= 0 || req.ChunkSize > maxShareChunkSize {
+		http.Error(w, "bad chunk size", http.StatusBadRequest)
+		return
+	}
+	expectedChunks := 0
+	if req.Size > 0 {
+		expected := (req.Size + int64(req.ChunkSize) - 1) / int64(req.ChunkSize)
+		if expected > maxShareChunks {
+			http.Error(w, "too many chunks", http.StatusBadRequest)
+			return
+		}
+		expectedChunks = int(expected)
+	}
+	if len(req.ChunkHashes) != expectedChunks {
+		http.Error(w, "chunk hashes mismatch", http.StatusBadRequest)
+		return
+	}
+	hashes := make([]string, len(req.ChunkHashes))
+	for i, h := range req.ChunkHashes {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if len(h) != 64 {
+			http.Error(w, "bad chunk hash", http.StatusBadRequest)
+			return
+		}
+		if _, err := hex.DecodeString(h); err != nil {
+			http.Error(w, "bad chunk hash", http.StatusBadRequest)
+			return
+		}
+		hashes[i] = h
+	}
+
+	sender := strings.TrimSpace(req.Sender)
+	if rs := []rune(sender); len(rs) > 64 {
+		sender = string(rs[:64])
+	}
+	id := randomID()
+	meta := &FileMeta{
+		ID:          id,
+		Name:        name,
+		Size:        req.Size,
+		ChunkSize:   req.ChunkSize,
+		ChunkHashes: hashes,
+		CreatedAt:   time.Now().UTC(),
+		DiskName:    "",
+		ChannelID:   req.ChannelID,
+		Sender:      sender,
+		P2POnly:     true,
+	}
+	if err := s.saveMeta(meta); err != nil {
+		http.Error(w, "cannot save metadata", http.StatusInternalServerError)
+		return
+	}
+	log.Printf("share: %s (%s, %d байт, чанков: %d, P2P) от %s", id, name, meta.Size, len(hashes), remoteIP(r))
+	writeJSON(w, http.StatusOK, meta)
+}
+
 // handleFiles отдаёт список файлов комнаты для ленты чата.
 // GET /api/files?channel=<id> возвращает JSON-массив, отсортированный по CreatedAt.
 func (s *fileServer) handleFiles(w http.ResponseWriter, r *http.Request) {
@@ -1563,6 +1666,7 @@ func (s *fileServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 			Sender:    meta.Sender,
 			ChannelID: meta.ChannelID,
 			CreatedAt: meta.CreatedAt,
+			P2POnly:   meta.P2POnly,
 		})
 	}
 	s.mu.Unlock()
@@ -1894,6 +1998,10 @@ func (s *fileServer) handleChunk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	if meta.P2POnly {
+		http.Error(w, "file is shared via P2P only", http.StatusNotFound)
+		return
+	}
 	if index < 0 || index >= len(meta.ChunkHashes) {
 		http.Error(w, "chunk out of range", http.StatusRequestedRangeNotSatisfiable)
 		return
@@ -2078,7 +2186,7 @@ func (s *fileServer) loadMeta() {
 		if err := json.Unmarshal(data, &meta); err != nil {
 			continue
 		}
-		if !validID(meta.ID) || meta.DiskName == "" || meta.ChunkSize <= 0 {
+		if !validID(meta.ID) || meta.ChunkSize <= 0 || (meta.DiskName == "" && !meta.P2POnly) {
 			continue
 		}
 		s.files[meta.ID] = &meta
@@ -2126,13 +2234,29 @@ func (s *fileServer) cleanup() {
 
 	s.mu.Lock()
 	expired := make([]*FileMeta, 0)
+	now := time.Now()
 	for id, meta := range s.files {
-		if meta.CreatedAt.Before(cutoff) {
-			expired = append(expired, meta)
-			delete(s.files, id)
-			delete(s.seeds, id)
-			delete(s.seedOwners, id)
+		if !meta.CreatedAt.Before(cutoff) {
+			continue
 		}
+		if meta.P2POnly {
+			// Файл без серверных байт живёт, пока его кто-то раздаёт по P2P.
+			live := false
+			for addr, seen := range s.seeds[id] {
+				if now.Sub(seen) <= seedTTL {
+					live = true
+					continue
+				}
+				delete(s.seeds[id], addr)
+			}
+			if live {
+				continue
+			}
+		}
+		expired = append(expired, meta)
+		delete(s.files, id)
+		delete(s.seeds, id)
+		delete(s.seedOwners, id)
 	}
 	s.mu.Unlock()
 
@@ -2213,7 +2337,8 @@ func (s *fileServer) enforceStorageLimit() {
 	entries := make([]storageEntry, 0, len(s.files))
 	var total int64
 	for id, meta := range s.files {
-		if meta == nil {
+		if meta == nil || meta.P2POnly {
+			// P2P-файлы не занимают серверное хранилище и не вытесняются лимитом.
 			continue
 		}
 		entries = append(entries, storageEntry{
@@ -2814,7 +2939,9 @@ func (s *fileServer) formatStats() string {
 			continue
 		}
 		files = append(files, *meta)
-		total += meta.Size
+		if !meta.P2POnly {
+			total += meta.Size
+		}
 	}
 	activeSeeds := make(map[string]bool)
 	for _, seedMap := range s.seeds {
@@ -2882,9 +3009,13 @@ func (s *fileServer) formatStats() string {
 	} else {
 		b.WriteString("Файлы:\n")
 		for _, meta := range files {
-			fmt.Fprintf(&b, "  - %s | %s | %.2f МБ | %s | %s\n",
+			kind := ""
+			if meta.P2POnly {
+				kind = " | P2P"
+			}
+			fmt.Fprintf(&b, "  - %s | %s | %.2f МБ | %s | %s%s\n",
 				meta.ID, meta.Name, float64(meta.Size)/(1024*1024), meta.Sender,
-				meta.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+				meta.CreatedAt.Local().Format("2006-01-02 15:04:05"), kind)
 		}
 	}
 	return b.String()

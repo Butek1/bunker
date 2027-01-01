@@ -307,13 +307,19 @@ func (r *downloadRowUI) update(d DownloadInfo) {
 	}
 
 	chunkSources := ""
-	if d.ServerChunks+d.PeerChunks > 0 {
+	if d.P2POnly && d.PeerChunks > 0 {
+		chunkSources = fmt.Sprintf("P2P: %d", d.PeerChunks)
+	} else if d.ServerChunks+d.PeerChunks > 0 {
 		chunkSources = fmt.Sprintf("сервер: %d, P2P: %d", d.ServerChunks, d.PeerChunks)
 	}
 	var status string
 	switch {
 	case d.Complete:
-		status = "Готово"
+		if d.SharedSource {
+			status = "Раздаётся напрямую (P2P)"
+		} else {
+			status = "Готово"
+		}
 		if chunkSources != "" {
 			status += " (" + chunkSources + ")"
 		}
@@ -323,7 +329,11 @@ func (r *downloadRowUI) update(d DownloadInfo) {
 			status += " • " + chunkSources
 		}
 	case d.WaitingPeers:
-		status = "Ожидание пиров (сервер удалил файл)"
+		if d.P2POnly {
+			status = "Ожидание хоста (P2P)"
+		} else {
+			status = "Ожидание пиров (сервер удалил файл)"
+		}
 		if chunkSources != "" {
 			status += " • " + chunkSources
 		}

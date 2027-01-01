@@ -97,6 +97,7 @@ type MPVController struct {
 	seekPendingAt time.Time
 	localActionAt time.Time
 	closed        bool
+	streamRelease func()
 
 	// OnLocalAction вызывается при действиях пользователя в окне mpv ("play", "pause", "seek").
 	OnLocalAction func(fileID, action string, position float64)
@@ -115,7 +116,8 @@ const (
 )
 
 // StartMPVParty запускает mpv.exe для файла localPath с открытым JSON IPC-пайпом.
-func StartMPVParty(fileID, localPath, geometry string, startPaused bool, startPos, startSpeed float64, onAction func(string, string, float64), onExit func(string), onGeometryChange func(string)) (*MPVController, error) {
+// streamRelease, если задан, вызывается при закрытии плеера (остановка потока).
+func StartMPVParty(fileID, localPath, geometry string, startPaused bool, startPos, startSpeed float64, streamRelease func(), onAction func(string, string, float64), onExit func(string), onGeometryChange func(string)) (*MPVController, error) {
 	startSpeed = normalizeWatchPartySpeed(startSpeed)
 	mpvPath, err := getBinaryPath("mpv.exe")
 	if err != nil {
@@ -167,6 +169,7 @@ func StartMPVParty(fileID, localPath, geometry string, startPaused bool, startPo
 		paused:        startPaused,
 		speed:         startSpeed,
 		suppressUntil: time.Now().Add(1500 * time.Millisecond),
+		streamRelease: streamRelease,
 		OnLocalAction: onAction,
 		OnExit:        onExit,
 	}
@@ -535,6 +538,8 @@ func (c *MPVController) Close() {
 	f := c.pipe
 	c.pipe = nil
 	cmd := c.cmd
+	release := c.streamRelease
+	c.streamRelease = nil
 	c.mu.Unlock()
 
 	if f != nil {
@@ -542,6 +547,9 @@ func (c *MPVController) Close() {
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
+	}
+	if release != nil {
+		release()
 	}
 }
 
@@ -602,6 +610,19 @@ func (a *App) localFileProgressPct(fileID string) int {
 		pct = 99
 	}
 	return pct
+}
+
+// isP2POnlyFile сообщает, что файл раздаётся напрямую без серверных байт:
+// его можно смотреть в Watch Party из потока, не дожидаясь 100% загрузки.
+func (a *App) isP2POnlyFile(fileID string) bool {
+	if a == nil {
+		return false
+	}
+	if a.p2p != nil && a.p2p.IsP2POnly(fileID) {
+		return true
+	}
+	st := a.getFileCard(fileID)
+	return st.Meta != nil && st.Meta.P2POnly
 }
 
 // findChatFileMessage находит карточку файла по ID среди всех каналов.
@@ -778,7 +799,7 @@ func (a *App) onWatchPartyTogglePlay(msg ChatMessage) {
 		return
 	}
 	pct := a.localFileProgressPct(msg.FileID)
-	if pct < 100 {
+	if pct < 100 && !a.isP2POnlyFile(msg.FileID) {
 		dialog.ShowInformation("Совместный просмотр", "Сначала дождитесь загрузки видео до 100%.", a.win)
 		return
 	}
@@ -1179,7 +1200,7 @@ func (a *App) applyWatchPartySnapshotWithLocal(fileID string, channelID uint32, 
 // Если состояние воспроизведения совпадает и позиции отличаются не более чем
 // на 1.5 секунды, плеер не трогается.
 func (a *App) reconcileWatchPartyWithSnapshot(fileID string, channelID uint32, snap WatchPartySnapshot) {
-	if a.localFileProgressPct(fileID) < 100 {
+	if a.localFileProgressPct(fileID) < 100 && !a.isP2POnlyFile(fileID) {
 		return
 	}
 	a.wpMu.Lock()
@@ -1496,12 +1517,24 @@ func (a *App) ensureWatchPartyMPV(msg ChatMessage, startPaused bool, startPos fl
 	if _, err := os.Stat(path); err != nil && stCard.Meta != nil {
 		path = a.p2p.LocalPath(*stCard.Meta)
 	}
-	if _, err := os.Stat(path); err != nil {
-		return
+	var streamRelease func()
+	if _, statErr := os.Stat(path); statErr != nil || !a.p2p.IsComplete(msg.FileID) {
+		// P2POnly-файл может быть ещё не докачан: открываем потоковый URL,
+		// который дожидается нужных чанков. Обычный файл без локальной копии
+		// не запускаем, как и раньше.
+		if !a.isP2POnlyFile(msg.FileID) {
+			return
+		}
+		streamURL, release, streamErr := a.p2p.OpenStream(msg.FileID, name)
+		if streamErr != nil {
+			return
+		}
+		path = streamURL
+		streamRelease = release
 	}
 
 	a.stopAllVideoPlayers(msg.FileID)
-	ctrl, err := StartMPVParty(msg.FileID, path, a.cfg.StreamWindowGeometry, startPaused, startPos, speed,
+	ctrl, err := StartMPVParty(msg.FileID, path, a.cfg.StreamWindowGeometry, startPaused, startPos, speed, streamRelease,
 		func(fileID, action string, pos float64) {
 			if a.closing.Load() {
 				return
@@ -1537,6 +1570,9 @@ func (a *App) ensureWatchPartyMPV(msg ChatMessage, startPaused bool, startPos fl
 		a.queueStreamWindowGeometry,
 	)
 	if err != nil {
+		if streamRelease != nil {
+			streamRelease()
+		}
 		dialog.ShowError(err, a.win)
 		return
 	}

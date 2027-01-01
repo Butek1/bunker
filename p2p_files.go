@@ -254,6 +254,8 @@ type DownloadInfo struct {
 	ServerChunks      int
 	PeerChunks        int
 	Path              string
+	P2POnly           bool
+	SharedSource      bool
 }
 
 // downloadJob — runtime-состояние активной или приостановленной загрузки.
@@ -317,6 +319,7 @@ type FileMeta struct {
 	CreatedAt   time.Time `json:"CreatedAt,omitempty"`
 	ChannelID   uint32    `json:"ChannelID"`
 	Sender      string    `json:"Sender"`
+	P2POnly     bool      `json:"P2POnly,omitempty"`
 }
 
 // fileMetaResponse — ответ /api/meta/{id}: метаданные и список живых P2P-сидов.
@@ -341,6 +344,9 @@ type localFileState struct {
 	// UserPaused — ручная пауза пользователем; такие загрузки не
 	// возобновляются автоматически при переподключении/старте.
 	UserPaused bool `json:"UserPaused,omitempty"`
+	// SourcePath — исходный локальный файл, который клиент раздаёт по P2P
+	// без копирования в ./downloads (только для P2POnly-файлов).
+	SourcePath string `json:"SourcePath,omitempty"`
 	chunkSet   map[int]bool
 }
 
@@ -1120,6 +1126,7 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 		done         int64
 		serverChunks int
 		peerChunks   int
+		sourcePath   string
 	}
 	states := make([]stateSnap, 0)
 	p.stateMu.Lock()
@@ -1133,6 +1140,7 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			done:         localStateDoneBytes(st),
 			serverChunks: st.ServerChunks,
 			peerChunks:   st.PeerChunks,
+			sourcePath:   strings.TrimSpace(st.SourcePath),
 		})
 	}
 	p.stateMu.Unlock()
@@ -1185,6 +1193,11 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			ServerChunks: snap.serverChunks,
 			PeerChunks:   snap.peerChunks,
 			Path:         p.dataPath(&snap.meta),
+			P2POnly:      snap.meta.P2POnly,
+			SharedSource: snap.sourcePath != "",
+		}
+		if snap.sourcePath != "" {
+			di.Path = snap.sourcePath
 		}
 		if snap.complete {
 			di.Complete = true
@@ -1249,6 +1262,10 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 		if name == "" {
 			name = "file"
 		}
+		p2pOnly := false
+		if meta, ok := p.getStateMeta(id); ok {
+			p2pOnly = meta.P2POnly
+		}
 		di := DownloadInfo{
 			ID:                id,
 			Name:              safeLocalName(name),
@@ -1263,6 +1280,7 @@ func (p *P2PManager) Downloads() []DownloadInfo {
 			ServerUnavailable: j.serverUnavailable,
 			Seeds:             j.seeds,
 			Path:              p.LocalPathByIDName(id, name),
+			P2POnly:           p2pOnly,
 		}
 		if !di.Active && !di.Paused && !di.WaitingNetwork {
 			di.Paused = true
@@ -1677,18 +1695,57 @@ func (p *P2PManager) dataPath(meta *FileMeta) string {
 	return filepath.Join(p.dir, meta.ID+"_"+safeLocalName(meta.Name))
 }
 
+// sourcePathByID возвращает исходный путь файла, раздаваемого по P2P.
+func (p *P2PManager) sourcePathByID(id string) string {
+	if p == nil {
+		return ""
+	}
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if st := p.states[id]; st != nil {
+		return strings.TrimSpace(st.SourcePath)
+	}
+	return ""
+}
+
 // LocalPath возвращает путь к локальному файлу по метаданным.
 func (p *P2PManager) LocalPath(meta FileMeta) string {
+	if meta.P2POnly {
+		if src := p.sourcePathByID(meta.ID); src != "" {
+			return src
+		}
+	}
 	return p.dataPath(&meta)
 }
 
 // LocalPathByIDName возвращает путь к локальному файлу по id и имени.
 func (p *P2PManager) LocalPathByIDName(id, name string) string {
 	id = strings.TrimSpace(id)
+	if src := p.sourcePathByID(id); src != "" {
+		return src
+	}
 	if name == "" {
 		name = "file"
 	}
 	return filepath.Join(p.dir, id+"_"+safeLocalName(name))
+}
+
+// IsP2POnly сообщает, что файл раздаётся напрямую и не хранится на сервере.
+func (p *P2PManager) IsP2POnly(id string) bool {
+	if p == nil {
+		return false
+	}
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if st := p.states[id]; st != nil {
+		return st.Meta.P2POnly
+	}
+	return false
+}
+
+// IsSourceShare сообщает, что текущий клиент раздаёт исходный локальный файл.
+func (p *P2PManager) IsSourceShare(id string) bool {
+	return p.sourcePathByID(id) != ""
 }
 
 func (p *P2PManager) loadStates() {
@@ -1869,7 +1926,8 @@ func (p *P2PManager) getP2PToken(id string) string {
 	return ""
 }
 
-// IsComplete сообщает, что файл полностью скачан и лежит в ./downloads.
+// IsComplete сообщает, что файл полностью доступен локально: скачан в
+// ./downloads или (для P2POnly) раздаётся из исходного файла.
 func (p *P2PManager) IsComplete(id string) bool {
 	p.stateMu.Lock()
 	st := p.states[id]
@@ -1879,11 +1937,16 @@ func (p *P2PManager) IsComplete(id string) bool {
 	}
 	complete := st.Complete
 	meta := st.Meta
+	sourcePath := strings.TrimSpace(st.SourcePath)
 	p.stateMu.Unlock()
 	if !complete {
 		return false
 	}
-	info, err := os.Stat(p.dataPath(&meta))
+	path := p.dataPath(&meta)
+	if meta.P2POnly && sourcePath != "" {
+		path = sourcePath
+	}
+	info, err := os.Stat(path)
 	return err == nil && !info.IsDir() && info.Size() == meta.Size
 }
 
@@ -1892,6 +1955,15 @@ func (p *P2PManager) localIDs() []string {
 	defer p.stateMu.Unlock()
 	ids := make([]string, 0, len(p.states))
 	for id, st := range p.states {
+		if st == nil {
+			continue
+		}
+		if src := strings.TrimSpace(st.SourcePath); src != "" {
+			if info, err := os.Stat(src); err == nil && !info.IsDir() && info.Size() == st.Meta.Size {
+				ids = append(ids, id)
+				continue
+			}
+		}
 		if _, err := os.Stat(p.dataPath(&st.Meta)); err == nil {
 			ids = append(ids, id)
 		}
@@ -2055,7 +2127,8 @@ func (p *P2PManager) handleSeedChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta := st.Meta
-	have := st.chunkSet[index]
+	sourcePath := strings.TrimSpace(st.SourcePath)
+	have := st.chunkSet[index] || sourcePath != ""
 	p.stateMu.Unlock()
 	if !have {
 		http.Error(w, "chunk not downloaded", http.StatusNotFound)
@@ -2068,7 +2141,11 @@ func (p *P2PManager) handleSeedChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	f, err := os.Open(p.dataPath(&meta))
+	openPath := p.dataPath(&meta)
+	if meta.P2POnly && sourcePath != "" {
+		openPath = sourcePath
+	}
+	f, err := os.Open(openPath)
 	if err != nil {
 		http.Error(w, "file unavailable", http.StatusNotFound)
 		return
@@ -2428,6 +2505,210 @@ func (p *P2PManager) UploadFile(ctx context.Context, localPath string, channelID
 	return &meta, nil
 }
 
+// shareFileRequest — метаданные локального файла для POST /api/share.
+type shareFileRequest struct {
+	Name        string   `json:"Name"`
+	Size        int64    `json:"Size"`
+	ChunkSize   int      `json:"ChunkSize"`
+	ChunkHashes []string `json:"ChunkHashes"`
+	ChannelID   uint32   `json:"ChannelID"`
+	Sender      string   `json:"Sender"`
+}
+
+// ShareFile регистрирует локальный файл для прямой P2P-раздачи: считает
+// SHA-256 чанков на месте, отправляет на сервер только метаданные и начинает
+// раздавать исходный файл без копирования в ./downloads.
+func (p *P2PManager) ShareFile(ctx context.Context, localPath string, channelID uint32, sender string, onProgress func(processed, total int64)) (*FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	base, token := p.apiBase()
+	if base == "" {
+		return nil, errors.New("не настроен адрес файлового сервера")
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, errors.New("нельзя поделиться папкой")
+	}
+	total := info.Size()
+	chunkSize := fileChunkSizeDefault
+	expectedChunks := 0
+	if total > 0 {
+		expectedChunks = int((total + int64(chunkSize) - 1) / int64(chunkSize))
+	}
+	hashes := make([]string, 0, expectedChunks)
+	buf := make([]byte, chunkSize)
+	var processed int64
+	lastPct := int64(-1)
+	var lastCall time.Time
+	report := func(done int64, force bool) {
+		if onProgress == nil {
+			return
+		}
+		pct := int64(100)
+		if total > 0 {
+			pct = done * 100 / total
+		}
+		if !force {
+			if pct <= lastPct {
+				return
+			}
+			now := time.Now()
+			if !lastCall.IsZero() && now.Sub(lastCall) < 100*time.Millisecond {
+				return
+			}
+			lastPct = pct
+			lastCall = now
+		}
+		onProgress(done, total)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		n, readErr := io.ReadFull(f, buf)
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil && readErr != io.ErrUnexpectedEOF {
+			_ = f.Close()
+			return nil, readErr
+		}
+		if n <= 0 {
+			break
+		}
+		sum := sha256.Sum256(buf[:n])
+		hashes = append(hashes, hex.EncodeToString(sum[:]))
+		processed += int64(n)
+		report(processed, false)
+		if readErr == io.ErrUnexpectedEOF || (total > 0 && processed >= total) {
+			break
+		}
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	if len(hashes) != expectedChunks || processed != total {
+		return nil, errors.New("файл изменился во время подготовки к раздаче")
+	}
+	report(processed, true)
+
+	reqBody, err := json.Marshal(shareFileRequest{
+		Name:        filepath.Base(localPath),
+		Size:        total,
+		ChunkSize:   chunkSize,
+		ChunkHashes: hashes,
+		ChannelID:   channelID,
+		Sender:      strings.TrimSpace(sender),
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/share", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Auth-Token", token)
+	p.configureRequest(req, channelID, "")
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: не удалось отправить метаданные: %w", ErrNetworkUnavailable, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		p.notifyUnauthorized()
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, ErrChannelPasswordRequired
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := fmt.Sprintf("сервер отклонил P2P-раздачу (%s): %s", resp.Status, strings.TrimSpace(string(body)))
+		if resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusGatewayTimeout {
+			return nil, fmt.Errorf("%w: %s", ErrNetworkUnavailable, msg)
+		}
+		return nil, errors.New(msg)
+	}
+
+	var meta FileMeta
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&meta); err != nil {
+		return nil, fmt.Errorf("некорректный ответ сервера файлов: %w", err)
+	}
+	if meta.ID == "" {
+		return nil, errors.New("сервер файлов не вернул ID файла")
+	}
+	if meta.ChunkSize <= 0 {
+		meta.ChunkSize = chunkSize
+	}
+	if len(meta.ChunkHashes) == 0 {
+		meta.ChunkHashes = hashes
+	}
+	meta.Name = safeLocalName(meta.Name)
+	meta.P2POnly = true
+
+	absPath, err := filepath.Abs(localPath)
+	if err != nil {
+		absPath = filepath.Clean(localPath)
+	}
+	p.registerSharedSource(meta, absPath, "")
+	p.triggerAnnounce()
+	// Ответ /api/share, как и /api/upload, не содержит P2PToken: сразу
+	// получаем метаданные, чтобы отдавать чанки другим клиентам.
+	metaCtx, metaCancel := context.WithTimeout(ctx, 5*time.Second)
+	_, _, _ = p.fetchMetaContext(metaCtx, meta.ID)
+	metaCancel()
+	return &meta, nil
+}
+
+// registerSharedSource сохраняет состояние файла, раздаваемого из исходного
+// локального пути, и помечает все чанки доступными.
+func (p *P2PManager) registerSharedSource(meta FileMeta, sourcePath, p2pToken string) {
+	if meta.ChunkSize <= 0 {
+		meta.ChunkSize = fileChunkSizeDefault
+	}
+	meta.Name = safeLocalName(meta.Name)
+	p.stateMu.Lock()
+	st := p.states[meta.ID]
+	if st == nil {
+		st = &localFileState{}
+		p.states[meta.ID] = st
+	}
+	st.Meta = meta
+	st.SourcePath = strings.TrimSpace(sourcePath)
+	st.Complete = true
+	st.Requested = true
+	st.UserPaused = false
+	st.chunkSet = make(map[int]bool, len(meta.ChunkHashes))
+	st.Chunks = make([]int, 0, len(meta.ChunkHashes))
+	for i := range meta.ChunkHashes {
+		st.chunkSet[i] = true
+		st.Chunks = append(st.Chunks, i)
+	}
+	if tok := strings.TrimSpace(p2pToken); tok != "" {
+		st.P2PToken = tok
+	}
+	_ = p.saveStateNowLocked(st)
+	p.stateMu.Unlock()
+	p.notifyStreamWaiters(meta.ID)
+}
+
 // cacheLocalCopy копирует файл в ./downloads/<id>_<Name>.
 func (p *P2PManager) cacheLocalCopy(meta *FileMeta, srcPath string) error {
 	if err := os.MkdirAll(p.dir, 0o755); err != nil {
@@ -2639,6 +2920,10 @@ func (p *P2PManager) DownloadFile(ctx context.Context, id string, onProgress fun
 	}
 	if meta.ChunkSize <= 0 {
 		meta.ChunkSize = fileChunkSizeDefault
+	}
+	if meta.P2POnly {
+		// Сервер хранит только метаданные — WebSeed недоступен.
+		serverUnavailable.Store(true)
 	}
 	if p.IsComplete(id) {
 		if onProgress != nil {
@@ -3291,8 +3576,8 @@ func (p *P2PManager) fetchChunkWithSource(ctx context.Context, base, token, p2pT
 			}
 		}
 	}
-	serverGone := serverUnavailable
-	if !serverUnavailable {
+	serverGone := serverUnavailable || meta.P2POnly
+	if !serverGone {
 		// Главный сервер — надёжный WebSeed-источник.
 		sources = append(sources, chunkSource{
 			url:      base + "/api/chunk/" + url.PathEscape(meta.ID) + "/" + strconv.Itoa(index),

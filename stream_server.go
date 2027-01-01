@@ -356,6 +356,13 @@ func (p *P2PManager) handleStreamHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	localPath := p.dataPath(&meta)
+	if meta.P2POnly {
+		if src := p.sourcePathByID(meta.ID); src != "" {
+			if info, statErr := os.Stat(src); statErr == nil && !info.IsDir() {
+				localPath = src
+			}
+		}
+	}
 	f, err := p.openStreamFile(r.Context(), localPath)
 	if err != nil {
 		if r.Context().Err() != nil {
