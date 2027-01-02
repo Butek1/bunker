@@ -133,7 +133,7 @@ func newOutgoingPipe(c *gumble.Client) *outgoingPipe {
 	sink := c.AudioOutgoing()
 	go func() {
 		defer close(p.done)
-		defer close(sink) // закрытие sink завершает поток gumble и сбрасывает последний кадр
+		defer close(sink) // закрытие sink завершает поток gumble и сбрасывает состояние Opus-кодера
 		for {
 			select {
 			case <-p.stop:
@@ -157,10 +157,29 @@ func (p *outgoingPipe) Send(buf gumble.AudioBuffer) bool {
 		return false
 	}
 	select {
+	case <-p.stop:
+		return false
+	default:
+	}
+	select {
+	case <-p.stop:
+		return false
 	case p.queue <- buf:
 		return true
 	default:
-		// Очередь переполнена — пропускаем кадр, чтобы не тормозить аудиопоток.
+	}
+	// Очередь переполнена: отбрасываем самый старый кадр, чтобы не копить
+	// устаревший звук и задержку, и кладём свежий кадр.
+	select {
+	case <-p.queue:
+	default:
+	}
+	select {
+	case <-p.stop:
+		return false
+	case p.queue <- buf:
+		return true
+	default:
 		return false
 	}
 }
@@ -194,10 +213,12 @@ func (l *mumbleAudioListener) Stop() {
 
 // OnAudioStream вызывается gumble при старте потока от пользователя.
 func (l *mumbleAudioListener) OnAudioStream(e *gumble.AudioStreamEvent) {
-	if e == nil || e.C == nil || e.User == nil {
+	if e == nil || e.C == nil || e.User == nil || l.mc == nil {
 		return
 	}
 	session := e.User.Session
+	mc := l.mc
+	audio := mc.audio
 	go func() {
 		for {
 			select {
@@ -205,27 +226,17 @@ func (l *mumbleAudioListener) OnAudioStream(e *gumble.AudioStreamEvent) {
 				if !ok {
 					return
 				}
-				if pkt != nil && len(pkt.AudioBuffer) > 0 {
+				if audio != nil && pkt != nil && len(pkt.AudioBuffer) > 0 {
 					if audioPacketHasSignal(pkt.AudioBuffer) {
-						l.mc.MarkSpeaking(session)
+						mc.MarkSpeaking(session)
 					}
-					l.mc.audio.AddIncoming(session, pkt.AudioBuffer)
+					audio.AddIncoming(session, pkt.AudioBuffer)
 				}
 			case <-l.stop:
-				// Соединение закрывается. Некоторое время продолжаем вычитывать канал,
-				// чтобы не заблокировать readRoutine gumble, но звук уже не микшируем.
-				drain := time.NewTimer(2 * time.Second)
-				defer drain.Stop()
-				for {
-					select {
-					case _, ok := <-e.C:
-						if !ok {
-							return
-						}
-					case <-drain.C:
-						return
-					}
-				}
+				// Соединение закрывается. Канал потока буферизован и отправка
+				// в него неблокирующая, поэтому досушивать его не нужно:
+				// выходим сразу и освобождаем горутину/буферы.
+				return
 			}
 		}
 	}()

@@ -189,6 +189,98 @@ func TestHandlePermissionDeniedForPermanentChannel(t *testing.T) {
 	}
 }
 
+func TestOutgoingPipeSendOverflowAndClosed(t *testing.T) {
+	p := &outgoingPipe{queue: make(chan gumble.AudioBuffer, 2)}
+	a := gumble.AudioBuffer{1}
+	b := gumble.AudioBuffer{2}
+	c := gumble.AudioBuffer{3}
+
+	if !p.Send(a) || !p.Send(b) {
+		t.Fatal("первые кадры должны приниматься в очередь")
+	}
+	if !p.Send(c) {
+		t.Fatal("при переполнении свежий кадр должен приниматься вместо самого старого")
+	}
+	if len(p.queue) != 2 {
+		t.Fatalf("размер очереди %d, ожидалось 2", len(p.queue))
+	}
+	if got := <-p.queue; got[0] != b[0] {
+		t.Fatalf("ожидался второй кадр после вытеснения первого, получено %v", got)
+	}
+	if got := <-p.queue; got[0] != c[0] {
+		t.Fatalf("ожидался третий кадр, получено %v", got)
+	}
+	if p.Send(nil) || p.Send(gumble.AudioBuffer{}) {
+		t.Fatal("пустой буфер не должен приниматься")
+	}
+
+	p.closed.Store(true)
+	if p.Send(a) {
+		t.Fatal("Send после Close должен возвращать false")
+	}
+
+	pStop := &outgoingPipe{queue: make(chan gumble.AudioBuffer, 2), stop: make(chan struct{})}
+	close(pStop.stop)
+	if pStop.Send(a) {
+		t.Fatal("Send при закрытом stop должен возвращать false")
+	}
+}
+
+func TestNewOutgoingPipeForwardsAndCloses(t *testing.T) {
+	c := &gumble.Client{}
+	p := newOutgoingPipe(c)
+	if !p.Send(gumble.AudioBuffer{1, 2, 3}) {
+		t.Fatal("кадр должен быть принят новым outgoingPipe")
+	}
+	p.Close()
+	if p.Send(gumble.AudioBuffer{4, 5, 6}) {
+		t.Fatal("после Close Send должен возвращать false")
+	}
+	select {
+	case <-p.done:
+	default:
+		t.Fatal("после Close горутина outgoingPipe должна завершиться")
+	}
+}
+
+func TestMumbleAudioListenerConsumesStreamPackets(t *testing.T) {
+	e := NewAudioEngine()
+	mc := NewMumbleClient(e)
+	al := &mumbleAudioListener{mc: mc, stop: make(chan struct{})}
+
+	ch := make(chan *gumble.AudioPacket, 4)
+	ch <- &gumble.AudioPacket{AudioBuffer: gumble.AudioBuffer{100, 200, 300}}
+	ch <- &gumble.AudioPacket{AudioBuffer: gumble.AudioBuffer{0, 0, 0}}
+	close(ch)
+
+	al.OnAudioStream(&gumble.AudioStreamEvent{
+		User: &gumble.User{Session: 9},
+		C:    ch,
+	})
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		e.mixMu.Lock()
+		st := e.streams[9]
+		var count int
+		if st != nil {
+			count = st.count
+		}
+		e.mixMu.Unlock()
+		if count == 6 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("пакеты потока не дошли до микшера: count=%d", count)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !mc.IsSpeaking(9) {
+		t.Fatal("ненулевой пакет должен отмечать говорящего")
+	}
+	al.Stop()
+}
+
 func TestLastChannelSurvivesNetworkDisconnectAndClearsExplicitly(t *testing.T) {
 	mc := NewMumbleClient(NewAudioEngine())
 	mc.lastChannelID = 42

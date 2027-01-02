@@ -18,7 +18,7 @@ import (
 
 const (
 	// AppVersion — текущая версия клиента Bunker (читается release.bat).
-	AppVersion = "1.0.9"
+	AppVersion = "1.0.10"
 
 	// defaultUpdateRepo — GitHub-репозиторий Bunker по умолчанию для обновлений.
 	defaultUpdateRepo = "Butek1/bunker"

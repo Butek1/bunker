@@ -3,6 +3,7 @@ package gumble
 import (
 	"crypto/tls"
 	"errors"
+	"log"
 	"math"
 	"net"
 	"runtime"
@@ -183,15 +184,24 @@ func (c *Client) AudioOutgoing() chan<- AudioBuffer {
 	ch := make(chan AudioBuffer)
 	go func() {
 		var seq int64
-		previous := <-ch
 		for p := range ch {
-			previous.writeAudio(c, seq, false)
-			previous = p
+			if len(p) == 0 {
+				continue
+			}
+			// Отправляем кадр сразу, не удерживая previous до следующего:
+			// это убирает лишнюю задержку в один аудиопакет.
+			if err := p.writeAudio(c, seq, false); err != nil {
+				log.Printf("gumble: не удалось отправить аудиокадр (%d сэмплов): %v", len(p), err)
+			}
 			seq = (seq + 1) % math.MaxInt32
 		}
-		if previous != nil {
-			previous.writeAudio(c, seq, true)
-		}
+		// Закрытие исходящего потока сбрасывает состояние кодера (как раньше
+		// делал финальный кадр), чтобы следующий поток начинался с чистого Opus.
+		c.Do(func() {
+			if c.AudioEncoder != nil {
+				c.AudioEncoder.Reset()
+			}
+		})
 	}()
 	return ch
 }
@@ -243,6 +253,10 @@ func (c *Client) readRoutine() {
 			handlers[pType](c, data)
 		}
 	}
+
+	// Закрываем все каналы входящих потоков, чтобы горутины слушателей
+	// завершились сразу после разрыва соединения.
+	c.closeAllAudioStreams()
 
 	wasSynced := c.State() == StateSynced
 	atomic.StoreUint32(&c.state, uint32(StateDisconnected))

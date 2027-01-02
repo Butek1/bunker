@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"sync"
@@ -27,6 +28,9 @@ const (
 
 	// Максимальная длительность исходящего пакета (40 мс = 1920 сэмплов).
 	maxOutgoingPacketFrames = audioSampleRate / 1000 * 40
+	// Аккумулятор хвоста с запасом на добивку до минимального валидного кадра
+	// Opus (120 сэмплов = 2.5 мс), чтобы не выделять память в аудиопотоке.
+	maxOutgoingAccumFrames = maxOutgoingPacketFrames + 120
 
 	// Максимальная длина кадра для fade VAD (100 мс). Обычный кадр 10 мс,
 	// запас нужен на случай нестандартного framecount от аудиодрайвера.
@@ -35,7 +39,55 @@ const (
 	// Кольцо исходящих PCM-кадров: переиспользует буферы между кадрами захвата.
 	// Слотов с запасом больше, чем очередь outgoingPipe (32) + удержание gumble.
 	outgoingRingSlots = 36
+
+	// Если поток ещё не набрал порог Jitter Buffer, но новых пакетов нет
+	// дольше этого времени, начинаем воспроизводить то, что уже пришло.
+	// Иначе короткие PTT/VAD-фразы при большом буфере терялись бы целиком.
+	unprimedFlushDelay = 200 * time.Millisecond
+
+	// После столь длительной паузы без новых пакетов (когда буфер уже пуст)
+	// поток снова требует первичной набивки Jitter Buffer. Короткие микропробелы
+	// и паузы между словами состояние primed не сбрасывают.
+	streamIdleReset = 2 * time.Second
 )
+
+// validOpusFrameSamples — допустимые длительности кадра Opus при 48 кГц:
+// 2.5, 5, 10, 20, 40 и 60 мс.
+var validOpusFrameSamples = [...]int{120, 240, 480, 960, 1920, 2880}
+
+// isValidOpusFrameSize сообщает, является ли длина PCM-кадра допустимой
+// длительностью кадра Opus (2.5/5/10/20/40/60 мс при 48 кГц).
+func isValidOpusFrameSize(n int) bool {
+	for _, v := range validOpusFrameSamples {
+		if n == v {
+			return true
+		}
+	}
+	return false
+}
+
+// nextValidOpusFrameSize возвращает ближайшую допустимую длину кадра Opus
+// не меньше n (для добивки неполного хвоста тишиной).
+func nextValidOpusFrameSize(n int) int {
+	for _, v := range validOpusFrameSamples {
+		if v >= n {
+			return v
+		}
+	}
+	return validOpusFrameSamples[len(validOpusFrameSamples)-1]
+}
+
+// largestValidOpusFrameSize возвращает максимальную допустимую длину кадра
+// Opus не больше n или 0, если n меньше минимального кадра.
+func largestValidOpusFrameSize(n int) int {
+	best := 0
+	for _, v := range validOpusFrameSamples {
+		if v <= n {
+			best = v
+		}
+	}
+	return best
+}
 
 // Режимы передачи звука.
 const (
@@ -58,10 +110,12 @@ type UserResolver interface {
 
 // mixStream — кольцевой буфер входящих сэмплов одного пользователя.
 type mixStream struct {
-	ring   []int16
-	head   int
-	count  int
-	primed bool // накоплен порог jitter buffer, можно микшировать
+	ring       []int16
+	head       int
+	count      int
+	primed     bool      // накоплен порог jitter buffer, можно микшировать
+	lastWrite  time.Time // время последнего пакета (сброс недобранного короткого потока)
+	emptySince time.Time // когда кольцо опустело после воспроизведения (сброс primed по простою)
 }
 
 func newMixStream() *mixStream {
@@ -73,6 +127,8 @@ func (s *mixStream) clear() {
 	s.head = 0
 	s.count = 0
 	s.primed = false
+	s.lastWrite = time.Time{}
+	s.emptySince = time.Time{}
 }
 
 // write добавляет сэмплы в кольцо; при переполнении отбрасывает самые старые.
@@ -84,6 +140,8 @@ func (s *mixStream) write(samples []int16) {
 	if capN == 0 {
 		return
 	}
+	s.lastWrite = time.Now()
+	s.emptySince = time.Time{}
 	if len(samples) >= capN {
 		copy(s.ring, samples[len(samples)-capN:])
 		s.head = 0
@@ -105,16 +163,14 @@ func (s *mixStream) write(samples []int16) {
 
 // mix потребляет до maxSamples сэмплов из кольца в acc с усилением gain
 // (100 = 1.0; 0 = сэмплы потребляются без добавления в микс).
-// При опустошении кольца состояние первичной набивки сбрасывается.
+// primed не сбрасывается при опустошении: иначе любой микропробел при
+// большом Jitter Buffer требовал бы повторного накопления всего порога.
 func (s *mixStream) mix(acc []int64, maxSamples, gain int) int {
 	n := s.count
 	if n > maxSamples {
 		n = maxSamples
 	}
 	if n <= 0 {
-		if s.count == 0 {
-			s.primed = false
-		}
 		return 0
 	}
 	capN := len(s.ring)
@@ -136,7 +192,7 @@ func (s *mixStream) mix(acc []int64, maxSamples, gain int) int {
 	s.count -= n
 	if s.count == 0 {
 		s.head = 0
-		s.primed = false
+		s.emptySince = time.Now()
 	}
 	return n
 }
@@ -155,11 +211,13 @@ type AudioEngine struct {
 	closed atomic.Bool
 
 	// Захват (микрофон)
-	capMu      sync.Mutex
-	capDev     *malgo.Device
-	capID      *malgo.DeviceID
-	capName    string
-	capRunning bool
+	capMu           sync.Mutex
+	capDev          *malgo.Device
+	capID           *malgo.DeviceID
+	capName         string
+	capRunning      bool
+	capFrameLogged  atomic.Bool // реальный framecount первого колбэка уже залогирован
+	playFrameLogged atomic.Bool // реальный framecount первого колбэка уже залогирован
 
 	// Воспроизведение
 	playMu       sync.Mutex
@@ -206,9 +264,8 @@ type AudioEngine struct {
 	// аккумулятор для склейки кадров захвата и кольцо буферов для gumble.
 	outMu       sync.Mutex
 	packetMs    atomic.Int32
-	outAccum    [maxOutgoingPacketFrames]int16
+	outAccum    [maxOutgoingAccumFrames]int16
 	outAccumLen int
-	outSilence  [maxOutgoingPacketFrames]int16
 	pcmRing     [outgoingRingSlots][maxOutgoingPacketFrames]int16
 	pcmRingNext int
 
@@ -658,10 +715,16 @@ func (e *AudioEngine) SetOutputBufferMs(ms int) error {
 // При изменении на лету накопленный хвост отправляется сразу.
 func (e *AudioEngine) SetPacketDurationMs(ms int) {
 	ms = normalizeAudioPacketMs(ms)
-	if int32(ms) == e.packetMs.Swap(int32(ms)) {
+	if int32(ms) == e.packetMs.Load() {
 		return
 	}
 	e.outMu.Lock()
+	// Смена длительности и сброс старого хвоста выполняются под одним
+	// outMu, чтобы onCapture не смешал кадры разных длительностей.
+	if int32(ms) == e.packetMs.Swap(int32(ms)) {
+		e.outMu.Unlock()
+		return
+	}
 	mc := e.client.Load()
 	if mc != nil && mc.CanTransmit() {
 		e.flushOutgoingTailLocked(mc)
@@ -701,6 +764,68 @@ func (e *AudioEngine) stopPlaybackLocked() {
 		e.playDev = nil
 	}
 	e.playID = nil
+	e.playFrameLogged.Store(false)
+}
+
+// formatTypeName возвращает читаемое имя формата сэмплов malgo для логов.
+func formatTypeName(f malgo.FormatType) string {
+	switch f {
+	case malgo.FormatS16:
+		return "S16"
+	case malgo.FormatF32:
+		return "F32"
+	case malgo.FormatU8:
+		return "U8"
+	case malgo.FormatS24:
+		return "S24"
+	case malgo.FormatS32:
+		return "S32"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint32(f))
+	}
+}
+
+// logPlaybackDevice логирует запрошенные и реально согласованные параметры
+// устройства воспроизведения. Возвращает ошибку, если клиентский формат
+// устройства не совпал со строго требуемым 48000 Hz / 1 канал / S16.
+func logPlaybackDevice(dev *malgo.Device, requestedPeriodFrames uint32, bufferMs int, name string) error {
+	if name == "" {
+		name = "default"
+	}
+	actualRate := dev.SampleRate()
+	actualCh := dev.PlaybackChannels()
+	actualFmt := dev.PlaybackFormat()
+	log.Printf("audio playback opened: requested={rate=%d channels=%d format=S16 periodFrames=%d bufferMs=%d} actual={rate=%d channels=%d format=%s internal={rate=%d channels=%d format=%s}} device=%q",
+		audioSampleRate, audioChannels, requestedPeriodFrames, bufferMs,
+		actualRate, actualCh, formatTypeName(actualFmt),
+		dev.PlaybackInternalSampleRate(), dev.PlaybackInternalChannels(), formatTypeName(dev.PlaybackInternalFormat()),
+		name)
+	if actualRate != audioSampleRate || actualCh != audioChannels || actualFmt != malgo.FormatS16 {
+		return fmt.Errorf("устройство вывода открыто с неверным форматом: %d Hz, %d каналов, %s (требуется %d Hz, %d канал, S16)",
+			actualRate, actualCh, formatTypeName(actualFmt), audioSampleRate, audioChannels)
+	}
+	return nil
+}
+
+// logCaptureDevice логирует запрошенные и реально согласованные параметры
+// устройства захвата. Возвращает ошибку при несовпадении строгого формата.
+func logCaptureDevice(dev *malgo.Device, requestedPeriodFrames uint32, name string) error {
+	if name == "" {
+		name = "default"
+	}
+	actualRate := dev.SampleRate()
+	actualCh := dev.CaptureChannels()
+	actualFmt := dev.CaptureFormat()
+	log.Printf("audio capture opened: requested={rate=%d channels=%d format=S16 periodFrames=%d} actual={rate=%d channels=%d format=%s internal={rate=%d channels=%d format=%s}} device=%q",
+		audioSampleRate, audioChannels, requestedPeriodFrames,
+		actualRate, actualCh, formatTypeName(actualFmt),
+		dev.CaptureInternalSampleRate(), dev.CaptureInternalChannels(), formatTypeName(dev.CaptureInternalFormat()),
+		name)
+	if actualRate != audioSampleRate || actualCh != audioChannels || actualFmt != malgo.FormatS16 {
+		return fmt.Errorf("микрофон открыт с неверным форматом: %d Hz, %d каналов, %s (требуется %d Hz, %d канал, S16)",
+			actualRate, actualCh, formatTypeName(actualFmt), audioSampleRate, audioChannels)
+	}
+	return nil
 }
 
 // startPlaybackLocked останавливает текущее устройство вывода (если есть)
@@ -746,6 +871,12 @@ func (e *AudioEngine) startPlaybackLocked(deviceName string, bufferMs int) error
 	cfg.Playback.Format = malgo.FormatS16
 	cfg.Playback.Channels = audioChannels
 	cfg.SampleRate = audioSampleRate
+	// Строго 48000 Hz / 1 канал / S16 на стороне callback. В WASAPI shared
+	// mode Windows сам конвертирует sample rate устройства (AUTOCONVERTPCM,
+	// SRC_DEFAULT_QUALITY), а miniaudio выполняет только формат/каналы без
+	// дополнительного ресемплинга и сдвига фазы.
+	cfg.Wasapi.NoAutoConvertSRC = 0
+	cfg.Wasapi.NoDefaultQualitySRC = 0
 	// Буфер вывода: миллисекунды -> фреймы при 48 кГц (480..7200).
 	periodFrames := uint32(bufferMs * audioSampleRate / 1000)
 	if periodFrames < 1 {
@@ -770,12 +901,18 @@ func (e *AudioEngine) startPlaybackLocked(deviceName string, bufferMs int) error
 		e.playID = nil
 		return fmt.Errorf("не удалось открыть устройство воспроизведения: %w", err)
 	}
+	if err := logPlaybackDevice(dev, periodFrames, bufferMs, deviceName); err != nil {
+		dev.Uninit()
+		e.playID = nil
+		return err
+	}
 	if err := dev.Start(); err != nil {
 		dev.Uninit()
 		e.playID = nil
 		return fmt.Errorf("не удалось запустить воспроизведение: %w", err)
 	}
 	e.playDev = dev
+	e.playFrameLogged.Store(false)
 	return nil
 }
 
@@ -784,6 +921,9 @@ func (e *AudioEngine) startPlaybackLocked(deviceName string, bufferMs int) error
 func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 	if frames <= 0 || len(outBytes) < frames*2 {
 		return
+	}
+	if !e.playFrameLogged.Load() && e.playFrameLogged.CompareAndSwap(false, true) {
+		log.Printf("audio playback callback: frames=%d (%d ms)", frames, frames*1000/audioSampleRate)
 	}
 	out := unsafe.Slice((*int16)(unsafe.Pointer(&outBytes[0])), frames)
 
@@ -803,14 +943,21 @@ func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 
 	jitterMs := clampInt(int(e.jitterMs.Load()), minJitterBufferMs, maxJitterBufferMs)
 	jitterSamples := jitterMs * audioSampleRate / 1000
-	if jitterSamples > maxPendingSamples {
-		jitterSamples = maxPendingSamples
-	}
+	now := time.Now()
 
 	any := false
 	for session, st := range e.streams {
 		if st.count == 0 {
-			st.primed = false
+			// Микропробел/опустошение не сбрасывают primed: иначе при большом
+			// Jitter Buffer любой короткий провал требовал бы повторной набивки
+			// всего порога (секунды тишины). Сбрасываем только после длительного
+			// простоя пустого кольца (а не сразу после проигрывания большого
+			// накопленного буфера).
+			if st.primed && !st.emptySince.IsZero() && now.Sub(st.emptySince) >= streamIdleReset {
+				st.primed = false
+				st.emptySince = time.Time{}
+				st.lastWrite = time.Time{}
+			}
 			continue
 		}
 		var (
@@ -821,15 +968,26 @@ func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 			nick, inRoom = resolver.ResolveUser(session)
 		}
 		if !inRoom {
-			// Пользователь не в нашей комнате (или уже отключился) — звук не мешаем.
-			st.clear()
+			// Пользователь не в нашей комнате (или уже отключился) — звук не
+			// мешаем и освобождаем буфер, чтобы не копить память на ушедших.
+			delete(e.streams, session)
 			continue
 		}
 
+		// Порог не может превышать ёмкость кольца конкретного потока.
+		streamJitter := jitterSamples
+		if capN := len(st.ring); streamJitter > capN {
+			streamJitter = capN
+		}
 		if !st.primed {
-			if st.count < jitterSamples {
-				// Ещё не набрали буфер дрожания: оставляем сэмплы ждать.
-				continue
+			if st.count < streamJitter {
+				// Пока пакеты продолжают приходить, ждём полный порог Jitter
+				// Buffer (иначе большой буфер переставал бы защищать от джиттера).
+				// Короткую PTT/VAD-фразу короче порога начинаем воспроизводить
+				// только после паузы unprimedFlushDelay от последнего пакета.
+				if st.lastWrite.IsZero() || now.Sub(st.lastWrite) < unprimedFlushDelay {
+					continue
+				}
 			}
 			st.primed = true
 		}
@@ -1003,6 +1161,11 @@ func (e *AudioEngine) StartCapture(micName string) error {
 	cfg.Capture.Channels = audioChannels
 	cfg.SampleRate = audioSampleRate
 	cfg.PeriodSizeInFrames = audioPeriodFrames
+	// Строго 48000 Hz / 1 канал / S16: WASAPI shared mode конвертирует
+	// частоту устройства (AUTOCONVERTPCM + SRC_DEFAULT_QUALITY), miniaudio
+	// сводит каналы и формат без дополнительного ресемплинга/сдвига фазы.
+	cfg.Wasapi.NoAutoConvertSRC = 0
+	cfg.Wasapi.NoDefaultQualitySRC = 0
 	cfg.PerformanceProfile = malgo.LowLatency
 	if devID != nil {
 		cfg.Capture.DeviceID = unsafe.Pointer(devID)
@@ -1019,6 +1182,11 @@ func (e *AudioEngine) StartCapture(micName string) error {
 		e.capID = nil
 		return fmt.Errorf("не удалось открыть микрофон: %w", err)
 	}
+	if err := logCaptureDevice(dev, audioPeriodFrames, micName); err != nil {
+		dev.Uninit()
+		e.capID = nil
+		return err
+	}
 	if err := dev.Start(); err != nil {
 		dev.Uninit()
 		e.capID = nil
@@ -1028,6 +1196,7 @@ func (e *AudioEngine) StartCapture(micName string) error {
 	e.capDev = dev
 	e.capName = micName
 	e.capRunning = true
+	e.capFrameLogged.Store(false)
 	return nil
 }
 
@@ -1046,6 +1215,7 @@ func (e *AudioEngine) stopCaptureLocked() {
 	}
 	e.capID = nil
 	e.capRunning = false
+	e.capFrameLogged.Store(false)
 
 	// При остановке захвата отправляем накопленный неполный хвост, чтобы
 	// последние сэмплы не потерялись при смене микрофона/закрытии.
@@ -1078,6 +1248,9 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 	frames := int(framecount)
 	if frames <= 0 || audioChannels <= 0 {
 		return
+	}
+	if !e.capFrameLogged.Load() && e.capFrameLogged.CompareAndSwap(false, true) {
+		log.Printf("audio capture callback: frames=%d (%d ms)", frames, frames*1000/audioSampleRate)
 	}
 	n := frames * audioChannels
 	if n*2 > len(inBytes) {
@@ -1165,12 +1338,11 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 	// (10/20/40 мс). При fade-out отправляем неполный хвост сразу, чтобы
 	// удалённая сторона не услышала обрыв на последнем громком кадре.
 	e.outMu.Lock()
-	sent := e.enqueueOutgoingLocked(mc, samples)
+	e.enqueueOutgoingLocked(mc, samples)
 	if fadeOut {
-		if !e.flushOutgoingTailLocked(mc) && sent {
-			// Fade-out завершил полный пакет: выталкиваем его из gumble тишиной.
-			e.pushOutgoingSilenceLocked(mc)
-		}
+		// При fade-out отправляем неполный хвост сразу (с добивкой до валидной
+		// длительности кадра Opus), чтобы удалённая сторона не услышала обрыв.
+		e.flushOutgoingTailLocked(mc)
 	}
 	e.outMu.Unlock()
 	e.sending.Store(true)
@@ -1187,18 +1359,14 @@ func (e *AudioEngine) outgoingPacketFrames() int {
 }
 
 // enqueueOutgoingLocked добавляет сэмплы в предалоцированный аккумулятор и
-// отправляет полные пакеты длительностью packetMs. Возвращает true, если
-// хотя бы один полный пакет принят очередью. Вызывать под outMu.
-func (e *AudioEngine) enqueueOutgoingLocked(mc *MumbleClient, samples []int16) bool {
+// отправляет полные пакеты длительностью packetMs. Вызывать под outMu.
+func (e *AudioEngine) enqueueOutgoingLocked(mc *MumbleClient, samples []int16) {
 	pktFrames := e.outgoingPacketFrames()
-	sentAny := false
+	if e.outAccumLen >= pktFrames {
+		e.sendOutgoingLocked(mc, e.outAccum[:pktFrames])
+		e.outAccumLen = 0
+	}
 	for len(samples) > 0 {
-		if e.outAccumLen >= pktFrames {
-			if e.sendOutgoingLocked(mc, e.outAccum[:e.outAccumLen]) {
-				sentAny = true
-			}
-			e.outAccumLen = 0
-		}
 		space := pktFrames - e.outAccumLen
 		take := len(samples)
 		if take > space {
@@ -1208,27 +1376,16 @@ func (e *AudioEngine) enqueueOutgoingLocked(mc *MumbleClient, samples []int16) b
 		e.outAccumLen += take
 		samples = samples[take:]
 		if e.outAccumLen >= pktFrames {
-			if e.sendOutgoingLocked(mc, e.outAccum[:e.outAccumLen]) {
-				sentAny = true
-			}
+			e.sendOutgoingLocked(mc, e.outAccum[:pktFrames])
 			e.outAccumLen = 0
 		}
 	}
-	return sentAny
 }
 
-// pushOutgoingSilenceLocked отправляет пакет тишины, выталкивающий
-// удерживаемый gumble предыдущий кадр в сеть. Вызывать под outMu.
-func (e *AudioEngine) pushOutgoingSilenceLocked(mc *MumbleClient) {
-	pktFrames := e.outgoingPacketFrames()
-	if pktFrames > len(e.outSilence) {
-		pktFrames = len(e.outSilence)
-	}
-	e.sendOutgoingLocked(mc, e.outSilence[:pktFrames])
-}
-
-// flushOutgoingTailLocked отправляет накопленный неполный хвост (при fade-out
-// или остановке захвата) и выталкивает его из удержания gumble пакетом тишины.
+// flushOutgoingTailLocked отправляет накопленный неполный хвост (при fade-out,
+// смене длительности пакета или остановке захвата). Хвост дополняется тишиной
+// до ближайшей допустимой длительности кадра Opus (2.5/5/10/20/40/60 мс),
+// иначе opus_encode вернёт ошибку и последние сэмплы будут потеряны.
 // Возвращает true, если хвост был отправлен. Вызывать под outMu.
 func (e *AudioEngine) flushOutgoingTailLocked(mc *MumbleClient) bool {
 	if e.outAccumLen == 0 || mc == nil || !mc.CanTransmit() {
@@ -1236,15 +1393,21 @@ func (e *AudioEngine) flushOutgoingTailLocked(mc *MumbleClient) bool {
 		return false
 	}
 	n := e.outAccumLen
-	sent := e.sendOutgoingLocked(mc, e.outAccum[:n])
-	e.outAccumLen = 0
-	if !sent {
-		return false
+	pad := nextValidOpusFrameSize(n)
+	if pad > len(e.outAccum) {
+		pad = largestValidOpusFrameSize(len(e.outAccum))
+		if pad < n {
+			// Аномально длинный хвост: отправляем валидный префикс.
+			e.outAccumLen = 0
+			return e.sendOutgoingLocked(mc, e.outAccum[:pad])
+		}
 	}
-	// gumble кодирует удерживаемый кадр при поступлении следующего: тишина
-	// выталкивает хвост в сеть, чтобы он не ждал следующего пакета.
-	e.pushOutgoingSilenceLocked(mc)
-	return true
+	for i := n; i < pad; i++ {
+		e.outAccum[i] = 0
+	}
+	sent := e.sendOutgoingLocked(mc, e.outAccum[:pad])
+	e.outAccumLen = 0
+	return sent
 }
 
 // sendOutgoingLocked копирует сэмплы в очередной слот кольца и ставит кадр
@@ -1253,6 +1416,10 @@ func (e *AudioEngine) flushOutgoingTailLocked(mc *MumbleClient) bool {
 // Вызывать под outMu.
 func (e *AudioEngine) sendOutgoingLocked(mc *MumbleClient, samples []int16) bool {
 	if mc == nil || len(samples) == 0 {
+		return false
+	}
+	if !isValidOpusFrameSize(len(samples)) {
+		log.Printf("audio: пропущен недопустимый для Opus кадр %d сэмплов", len(samples))
 		return false
 	}
 	buf := e.nextOutgoingBufferLocked(samples)

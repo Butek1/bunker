@@ -22,6 +22,64 @@ var (
 	errNoCodec              = errors.New("gumble: no audio codec")
 )
 
+// audioStreamChannelSize — ограниченный буфер пакетов на одного пользователя.
+// Буфер развязывает сетевой readRoutine и микшер/слушателя: при переполнении
+// отбрасывается самый старый пакет, а не блокируется чтение всего соединения.
+const audioStreamChannelSize = 32
+
+// enqueueAudioPacket неблокирующе кладёт пакет в канал потока. При переполнении
+// вытесняет самый старый пакет, чтобы не накапливать задержку.
+func enqueueAudioPacket(ch chan *AudioPacket, packet *AudioPacket) {
+	select {
+	case ch <- packet:
+		return
+	default:
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- packet:
+	default:
+	}
+}
+
+// closeAudioStreamsForUserLocked закрывает и удаляет каналы потоков
+// пользователя у всех слушателей. Вызывать под c.volatile.Lock().
+func (c *Client) closeAudioStreamsForUserLocked(user *User) {
+	if c == nil || c.Config == nil || user == nil {
+		return
+	}
+	for item := c.Config.AudioListeners.head; item != nil; item = item.next {
+		if ch := item.streams[user]; ch != nil {
+			delete(item.streams, user)
+			close(ch)
+		}
+	}
+}
+
+// closeAllAudioStreams закрывает каналы всех активных потоков (например,
+// при разрыве соединения), чтобы слушатели не оставались заблокированы.
+func (c *Client) closeAllAudioStreams() {
+	if c == nil || c.Config == nil {
+		return
+	}
+	c.volatile.Lock()
+	defer c.volatile.Unlock()
+	for item := c.Config.AudioListeners.head; item != nil; item = item.next {
+		for user, ch := range item.streams {
+			delete(item.streams, user)
+			close(ch)
+		}
+	}
+}
+
+type newAudioStream struct {
+	listener AudioListener
+	event    AudioStreamEvent
+}
+
 var handlers = [...]func(*Client, []byte) error{
 	(*Client).handleVersion,
 	(*Client).handleUDPTunnel,
@@ -137,7 +195,7 @@ func (c *Client) handleUDPTunnel(buffer []byte) error {
 		return err
 	}
 
-	event := AudioPacket{
+	event := &AudioPacket{
 		Client: c,
 		Sender: user,
 		Target: &VoiceTarget{
@@ -156,24 +214,33 @@ func (c *Client) handleUDPTunnel(buffer []byte) error {
 		event.HasPosition = true
 	}
 
+	// Каналы потоков создаются и пополняются под volatile-блокировкой, но
+	// отправка неблокирующая (буферизованный канал), поэтому readRoutine не
+	// застревает на медленном слушателе/микшере. Колбэк OnAudioStream
+	// вызывается уже после снятия блокировки.
+	var newStreams []newAudioStream
 	c.volatile.Lock()
 	for item := c.Config.AudioListeners.head; item != nil; item = item.next {
-		c.volatile.Unlock()
 		ch := item.streams[user]
 		if ch == nil {
-			ch = make(chan *AudioPacket)
+			ch = make(chan *AudioPacket, audioStreamChannelSize)
 			item.streams[user] = ch
-			event := AudioStreamEvent{
-				Client: c,
-				User:   user,
-				C:      ch,
-			}
-			item.listener.OnAudioStream(&event)
+			newStreams = append(newStreams, newAudioStream{
+				listener: item.listener,
+				event: AudioStreamEvent{
+					Client: c,
+					User:   user,
+					C:      ch,
+				},
+			})
 		}
-		ch <- &event
-		c.volatile.Lock()
+		enqueueAudioPacket(ch, event)
 	}
 	c.volatile.Unlock()
+
+	for i := range newStreams {
+		newStreams[i].listener.OnAudioStream(&newStreams[i].event)
+	}
 
 	return nil
 }
@@ -456,10 +523,14 @@ func (c *Client) handleUserRemove(buffer []byte) error {
 		}
 
 		event.User.client = nil
+		event.User.decoder = nil
 		if event.User.Channel != nil {
 			delete(event.User.Channel.Users, session)
 		}
 		delete(c.Users, session)
+		// Закрываем каналы потоков слушателей, чтобы горутины чтения
+		// завершились и не удерживали карту/декодер ушедшего пользователя.
+		c.closeAudioStreamsForUserLocked(event.User)
 		if packet.Reason != nil {
 			event.String = *packet.Reason
 		}

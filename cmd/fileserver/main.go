@@ -48,7 +48,7 @@ import (
 
 const (
 	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
-	ServerVersion = "1.0.9"
+	ServerVersion = "1.0.10"
 
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second

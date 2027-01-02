@@ -51,11 +51,23 @@ type AudioStreamEvent struct {
 type AudioBuffer []int16
 
 func (a AudioBuffer) writeAudio(client *Client, seq int64, final bool) error {
-	encoder := client.AudioEncoder
+	var (
+		encoder   AudioEncoder
+		dataBytes int
+		targetID  byte
+	)
+	client.Do(func() {
+		encoder = client.AudioEncoder
+		if client.Config != nil {
+			dataBytes = client.Config.audioDataBytes()
+		}
+		if target := client.VoiceTarget; target != nil {
+			targetID = byte(target.ID)
+		}
+	})
 	if encoder == nil {
 		return nil
 	}
-	dataBytes := client.Config.audioDataBytes()
 	raw, err := encoder.Encode(a, len(a), dataBytes)
 	if final {
 		defer encoder.Reset()
@@ -64,10 +76,6 @@ func (a AudioBuffer) writeAudio(client *Client, seq int64, final bool) error {
 		return err
 	}
 
-	var targetID byte
-	if target := client.VoiceTarget; target != nil {
-		targetID = byte(target.ID)
-	}
 	// TODO: re-enable positional audio
 	return client.Conn.WriteAudio(byte(4), targetID, seq, final, raw, nil, nil, nil)
 }

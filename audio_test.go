@@ -300,6 +300,16 @@ func TestJitterBuffer2500msPrimesAndPlays(t *testing.T) {
 	}
 }
 
+func streamState(e *AudioEngine, session uint32) (count int, primed, exists bool) {
+	e.mixMu.Lock()
+	defer e.mixMu.Unlock()
+	st := e.streams[session]
+	if st == nil {
+		return 0, false, false
+	}
+	return st.count, st.primed, true
+}
+
 func TestJitterBufferPrimingAndReset(t *testing.T) {
 	e := NewAudioEngine()
 	e.SetResolver(staticUserResolver{1: "alice"})
@@ -325,48 +335,346 @@ func TestJitterBufferPrimingAndReset(t *testing.T) {
 	e.AddIncoming(1, first)
 	e.onPlayback(outBytes, 480)
 	assertSilent()
-	e.mixMu.Lock()
-	st := e.streams[1]
-	countFirst := st.count
-	primedFirst := st.primed
-	e.mixMu.Unlock()
-	if primedFirst || countFirst != 480 {
+	countFirst, primedFirst, ok := streamState(e, 1)
+	if !ok || primedFirst || countFirst != 480 {
 		t.Fatalf("после 480 сэмплов primed=%v count=%d, ожидалось false/480", primedFirst, countFirst)
 	}
 
 	e.AddIncoming(1, second) // ровно 960 == порог
 	e.onPlayback(outBytes, 480)
-	for i, want := range first {
-		if out[i] != want {
-			t.Fatalf("сэмпл %d: получено %d, ожидалось %d", i, out[i], want)
-		}
-	}
-	e.mixMu.Lock()
-	st = e.streams[1]
-	primedAtThreshold := st.primed
-	countAfterPlay := st.count
-	e.mixMu.Unlock()
+	assertSamples(t, out, first)
+	countAfterPlay, primedAtThreshold, _ := streamState(e, 1)
 	if !primedAtThreshold || countAfterPlay != 480 {
 		t.Fatalf("на пороге primed=%v count=%d, ожидалось true/480", primedAtThreshold, countAfterPlay)
 	}
 
 	e.onPlayback(outBytes, 480)
-	for i, want := range second {
-		if out[i] != want {
-			t.Fatalf("сэмпл %d: получено %d, ожидалось %d", i, out[i], want)
-		}
-	}
-	e.mixMu.Lock()
-	st = e.streams[1]
-	countEmpty := st.count
-	primedEmpty := st.primed
-	e.mixMu.Unlock()
-	if primedEmpty || countEmpty != 0 {
-		t.Fatalf("после опустошения primed=%v count=%d, ожидалось false/0", primedEmpty, countEmpty)
+	assertSamples(t, out, second)
+	countEmpty, primedEmpty, _ := streamState(e, 1)
+	if !primedEmpty || countEmpty != 0 {
+		t.Fatalf("после опустошения primed=%v count=%d, ожидалось true/0 (микропробел не должен требовать перенабивки)", primedEmpty, countEmpty)
 	}
 
-	// После опустошения новые сэмплы снова ждут набивку порога.
+	// Микропробел после набивки: новые сэмплы воспроизводятся сразу, без
+	// повторного ожидания всего Jitter Buffer.
+	e.AddIncoming(1, first)
+	e.onPlayback(outBytes, 480)
+	assertSamples(t, out, first)
+	countEmpty, primedEmpty, _ = streamState(e, 1)
+	if !primedEmpty || countEmpty != 0 {
+		t.Fatalf("после микропробела primed=%v count=%d, ожидалось true/0", primedEmpty, countEmpty)
+	}
+
+	// Большой накопленный буфер мог долго проигрываться после последнего
+	// пакета: давний lastWrite сам по себе не должен сбрасывать primed.
+	e.mixMu.Lock()
+	e.streams[1].lastWrite = time.Now().Add(-streamIdleReset - time.Millisecond)
+	e.mixMu.Unlock()
+	e.onPlayback(outBytes, 480)
+	assertSilent()
+	_, primedAfterOldWrite, _ := streamState(e, 1)
+	if !primedAfterOldWrite {
+		t.Fatal("давний lastWrite при только что опустевшем кольце не должен сбрасывать primed")
+	}
+
+	// Длительный простой (streamIdleReset) пустого кольца сбрасывает primed,
+	// и новый поток снова набирает порог.
+	e.mixMu.Lock()
+	e.streams[1].emptySince = time.Now().Add(-streamIdleReset - time.Millisecond)
+	e.mixMu.Unlock()
+	e.onPlayback(outBytes, 480)
+	assertSilent()
+	_, primedAfterIdle, _ := streamState(e, 1)
+	if primedAfterIdle {
+		t.Fatal("после длительного простоя primed должен сброситься")
+	}
+
 	e.AddIncoming(1, first)
 	e.onPlayback(outBytes, 480)
 	assertSilent()
+	countAfterReset, primedAfterReset, _ := streamState(e, 1)
+	if primedAfterReset || countAfterReset != 480 {
+		t.Fatalf("после сброса primed=%v count=%d, ожидалось false/480", primedAfterReset, countAfterReset)
+	}
+}
+
+func TestJitterBufferLargeWaitsFullThresholdDuringActiveStream(t *testing.T) {
+	e := NewAudioEngine()
+	e.SetResolver(staticUserResolver{1: "alice"})
+	e.SetJitterBufferMs(2000) // порог 96000 сэмплов
+
+	first := make([]int16, 960)
+	for i := range first {
+		first[i] = 1000
+	}
+	second := make([]int16, 960)
+	for i := range second {
+		second[i] = 2000
+	}
+	outBytes := make([]byte, 480*2)
+	out := unsafe.Slice((*int16)(unsafe.Pointer(&outBytes[0])), 480)
+
+	e.AddIncoming(1, first)
+	// Имитируем: первый пакет пришёл давно, но поток продолжает приходить.
+	e.mixMu.Lock()
+	e.streams[1].lastWrite = time.Now().Add(-unprimedFlushDelay - time.Millisecond)
+	e.mixMu.Unlock()
+	e.AddIncoming(1, second)
+
+	e.onPlayback(outBytes, 480)
+	for i, v := range out {
+		if v != 0 {
+			t.Fatalf("сэмпл %d: при активном потоке большой Jitter Buffer не должен срабатывать раньше порога, получено %d", i, v)
+		}
+	}
+	_, primed, _ := streamState(e, 1)
+	if primed {
+		t.Fatal("primed не должен включаться до набора порога, пока пакеты продолжают приходить")
+	}
+}
+
+func TestJitterBufferLargeShortPhraseFlushedAfterIdle(t *testing.T) {
+	e := NewAudioEngine()
+	e.SetResolver(staticUserResolver{1: "alice"})
+	e.SetJitterBufferMs(2000) // порог 96000 сэмплов
+
+	phrase := make([]int16, 960)
+	for i := range phrase {
+		phrase[i] = int16(1234 + i)
+	}
+	outBytes := make([]byte, 480*2)
+	out := unsafe.Slice((*int16)(unsafe.Pointer(&outBytes[0])), 480)
+
+	e.AddIncoming(1, phrase)
+	e.onPlayback(outBytes, 480)
+	for i, v := range out {
+		if v != 0 {
+			t.Fatalf("сэмпл %d: короткая фраза не должна играть до паузы, получено %d", i, v)
+		}
+	}
+
+	// Имитируем окончание короткой фразы: новых пакетов нет дольше unprimedFlushDelay.
+	e.mixMu.Lock()
+	e.streams[1].lastWrite = time.Now().Add(-unprimedFlushDelay - time.Millisecond)
+	e.mixMu.Unlock()
+
+	e.onPlayback(outBytes, 480)
+	assertSamples(t, out, phrase[:480])
+	e.onPlayback(outBytes, 480)
+	assertSamples(t, out, phrase[480:])
+	count, primed, _ := streamState(e, 1)
+	if !primed || count != 0 {
+		t.Fatalf("после проигрывания короткой фразы primed=%v count=%d, ожидалось true/0", primed, count)
+	}
+}
+
+func TestJitterBufferThresholdClampedToStreamRing(t *testing.T) {
+	e := NewAudioEngine()
+	e.SetResolver(staticUserResolver{1: "alice"})
+	e.SetJitterBufferMs(1000) // 48000 сэмплов, больше ёмкости тестового кольца
+
+	st := &mixStream{ring: make([]int16, 480)}
+	in := make([]int16, 480)
+	for i := range in {
+		in[i] = 777
+	}
+	st.write(in)
+	e.mixMu.Lock()
+	e.streams[1] = st
+	e.mixMu.Unlock()
+
+	outBytes := make([]byte, 480*2)
+	out := unsafe.Slice((*int16)(unsafe.Pointer(&outBytes[0])), 480)
+	e.onPlayback(outBytes, 480)
+	assertSamples(t, out, in)
+}
+
+func TestJitterBufferLargeMixedPacketSizesAndPlayback(t *testing.T) {
+	const thresholdMs = 2000
+	threshold := audioSampleRate * thresholdMs / 1000 // 96000 сэмплов
+	const tailSamples = 48000
+	total := threshold + tailSamples
+	expected := make([]int16, total)
+	for i := range expected {
+		expected[i] = int16(i%30000 + 1)
+	}
+
+	cases := []struct {
+		name   string
+		frames int
+	}{
+		{name: "playback_480", frames: 480},
+		{name: "playback_2400", frames: 2400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewAudioEngine()
+			e.SetResolver(staticUserResolver{1: "alice"})
+			e.SetJitterBufferMs(thresholdMs)
+
+			outBytes := make([]byte, tc.frames*2)
+			out := unsafe.Slice((*int16)(unsafe.Pointer(&outBytes[0])), tc.frames)
+			assertSilent := func() {
+				t.Helper()
+				for i, v := range out {
+					if v != 0 {
+						t.Fatalf("сэмпл %d: ожидалась тишина до набора порога, получено %d", i, v)
+					}
+				}
+			}
+
+			// Отправитель шлёт чередующиеся пакеты 20 и 40 мс (960/1920 сэмплов).
+			packetSizes := []int{960, 1920}
+			fed := 0
+			playPos := 0
+			packetIdx := 0
+
+			for fed < threshold {
+				n := packetSizes[packetIdx%2]
+				packetIdx++
+				if fed+n > threshold {
+					n = threshold - fed
+				}
+				e.AddIncoming(1, expected[fed:fed+n])
+				fed += n
+				e.onPlayback(outBytes, tc.frames)
+				if fed < threshold {
+					assertSilent()
+					continue
+				}
+				assertSamples(t, out, expected[playPos:playPos+tc.frames])
+				playPos += tc.frames
+			}
+
+			// После набивки продолжаем принимать чередующиеся 20/40 мс пакеты и
+			// воспроизводить кадрами другого размера: поток не должен обрываться
+			// и сэмплы не должны переставляться/теряться.
+			for i := 0; i < 20; i++ {
+				n := packetSizes[i%2]
+				if fed+n > total {
+					n = total - fed
+				}
+				if n <= 0 {
+					break
+				}
+				e.AddIncoming(1, expected[fed:fed+n])
+				fed += n
+
+				for consumed := 0; consumed < n; consumed += tc.frames {
+					e.onPlayback(outBytes, tc.frames)
+					if playPos+tc.frames > total {
+						t.Fatalf("воспроизведение вышло за пределы ожидаемых данных: pos=%d total=%d", playPos, total)
+					}
+					assertSamples(t, out, expected[playPos:playPos+tc.frames])
+					playPos += tc.frames
+				}
+			}
+			_, primed, _ := streamState(e, 1)
+			if !primed {
+				t.Fatal("после непрерывного потока primed должен оставаться true")
+			}
+		})
+	}
+}
+
+func TestOpusFrameSizesAndTailPadding(t *testing.T) {
+	for _, v := range []int{120, 240, 480, 960, 1920, 2880} {
+		if !isValidOpusFrameSize(v) {
+			t.Fatalf("длина %d должна быть допустимым кадром Opus", v)
+		}
+	}
+	for _, v := range []int{0, 1, 119, 121, 479, 481, 961, 1441, 2881} {
+		if isValidOpusFrameSize(v) {
+			t.Fatalf("длина %d не должна быть допустимым кадром Opus", v)
+		}
+	}
+	if got := nextValidOpusFrameSize(1); got != 120 {
+		t.Fatalf("nextValidOpusFrameSize(1) = %d, ожидалось 120", got)
+	}
+	if got := nextValidOpusFrameSize(1440); got != 1920 {
+		t.Fatalf("nextValidOpusFrameSize(1440) = %d, ожидалось 1920", got)
+	}
+	if got := largestValidOpusFrameSize(1440); got != 960 {
+		t.Fatalf("largestValidOpusFrameSize(1440) = %d, ожидалось 960", got)
+	}
+	if got := largestValidOpusFrameSize(119); got != 0 {
+		t.Fatalf("largestValidOpusFrameSize(119) = %d, ожидалось 0", got)
+	}
+
+	for _, n := range []int{1, 119, 120, 121, 239, 240, 241, 479, 480, 481, 960, 961, 1440, 1920} {
+		e := NewAudioEngine()
+		mc, p := newTestMumbleClient(e)
+
+		e.outMu.Lock()
+		for i := 0; i < n; i++ {
+			e.outAccum[i] = int16(i + 1)
+		}
+		e.outAccumLen = n
+		sent := e.flushOutgoingTailLocked(mc)
+		e.outMu.Unlock()
+		if !sent {
+			t.Fatalf("хвост %d сэмплов должен быть отправлен", n)
+		}
+		if len(p.queue) != 1 {
+			t.Fatalf("хвост %d сэмплов: в очереди %d пакетов, ожидался 1", n, len(p.queue))
+		}
+		pkt := <-p.queue
+		wantLen := nextValidOpusFrameSize(n)
+		if len(pkt) != wantLen {
+			t.Fatalf("хвост %d сэмплов: длина пакета %d, ожидалось %d", n, len(pkt), wantLen)
+		}
+		for i := 0; i < n; i++ {
+			if pkt[i] != int16(i+1) {
+				t.Fatalf("хвост %d: сэмпл %d = %d, ожидалось %d", n, i, pkt[i], int16(i+1))
+			}
+		}
+		for i := n; i < wantLen; i++ {
+			if pkt[i] != 0 {
+				t.Fatalf("хвост %d: добивка в позиции %d = %d, ожидался 0", n, i, pkt[i])
+			}
+		}
+	}
+}
+
+func TestSendOutgoingRejectsInvalidOpusFrame(t *testing.T) {
+	e := NewAudioEngine()
+	mc, p := newTestMumbleClient(e)
+	if e.sendOutgoingLocked(mc, make([]int16, 1000)) {
+		t.Fatal("кадр недопустимой для Opus длины не должен отправляться")
+	}
+	if len(p.queue) != 0 {
+		t.Fatalf("очередь должна остаться пустой, получено %d", len(p.queue))
+	}
+}
+
+func TestEnqueueOutgoingSplitsLargeCaptureFrames(t *testing.T) {
+	e := NewAudioEngine()
+	e.SetPacketDurationMs(20)
+	mc, p := newTestMumbleClient(e)
+
+	frame := make([]int16, 1920)
+	for i := range frame {
+		frame[i] = int16(i + 1)
+	}
+	e.outMu.Lock()
+	e.enqueueOutgoingLocked(mc, frame)
+	e.outMu.Unlock()
+
+	if len(p.queue) != 2 {
+		t.Fatalf("кадр 40 мс при пакете 20 мс должен дать 2 пакета, получено %d", len(p.queue))
+	}
+	for part := 0; part < 2; part++ {
+		pkt := <-p.queue
+		if len(pkt) != 960 {
+			t.Fatalf("пакет %d: длина %d, ожидалось 960", part, len(pkt))
+		}
+		want := frame[part*960 : (part+1)*960]
+		assertSamples(t, pkt, want)
+	}
+	e.outMu.Lock()
+	accum := e.outAccumLen
+	e.outMu.Unlock()
+	if accum != 0 {
+		t.Fatalf("после полных пакетов аккумулятор должен быть пуст, осталось %d", accum)
+	}
 }
