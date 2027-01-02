@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 )
@@ -308,17 +309,31 @@ func (a *App) handleConnectionChange(connected bool, reason string) {
 		// Авторегистрация по инвайт-ссылке: получаем персональный токен и пароль MediaMTX.
 		a.autoRegisterWithFileServer(false)
 		// Сразу после подключения отправляем актуальный пользовательский статус
-		// и восстанавливаем/сбрасываем флаг стрима [STREAM] в комментарии профиля.
+		// и восстанавливаем флаги [STREAM]/[STREAM:AUDIO] в комментарии профиля.
 		status := a.cfg.UserStatus
-		streaming := a.streaming
+		streamingVideo := a.streaming
+		streamingAudio := a.streamingAudio
 		go func() {
 			_ = a.mumble.SetUserStatus(status)
-			_ = a.mumble.SetStreamingStatus(streaming)
+			_ = a.mumble.SetStreamingStates(streamingVideo, streamingAudio)
 		}()
 	} else {
 		a.connected = false
 		if a.p2p != nil {
 			a.p2p.ClearActiveChannels()
+		}
+		// При обрыве/отключении Mumble завершаем свои трансляции и чужие
+		// плееры: статус в комментарии уже не виден, а процессы не должны
+		// оставаться в фоне до следующего подключения.
+		if a.streaming {
+			a.stopScreenStream()
+		}
+		if a.streamingAudio {
+			a.stopAudioStream()
+		}
+		if a.streamer != nil {
+			a.streamer.StopAllViewers()
+			a.streamer.StopAllAudioViewers()
 		}
 		a.wakeRoomFeed()
 		authFailure := !a.closing.Load() && isMumbleAuthFailure(reason)
@@ -628,15 +643,16 @@ func (a *App) startScreenStream() {
 	ip := a.currentMediaIP()
 
 	settings := StreamSettings{
-		FPS:         a.cfg.StreamFPS,
-		Bitrate:     a.cfg.StreamBitrate,
-		Encoder:     a.cfg.StreamEncoder,
-		Resolution:  normalizeStreamResolution(a.cfg.StreamResolution),
-		Source:      a.cfg.StreamSource,
-		AudioDevice: a.cfg.StreamAudioDevice,
-		MediaIP:     ip,
-		MediaAuth:   a.currentMediaAuth(),
-		Nick:        nick,
+		FPS:                a.cfg.StreamFPS,
+		Bitrate:            a.cfg.StreamBitrate,
+		Encoder:            a.cfg.StreamEncoder,
+		Resolution:         normalizeStreamResolution(a.cfg.StreamResolution),
+		Source:             a.cfg.StreamSource,
+		AudioDevice:        a.cfg.StreamAudioDevice,
+		CaptureWindowAudio: a.cfg.StreamCaptureWindowAudio,
+		MediaIP:            ip,
+		MediaAuth:          a.currentMediaAuth(),
+		Nick:               nick,
 	}
 	target, err := a.streamer.StartStream(settings)
 	if err != nil {
@@ -647,10 +663,7 @@ func (a *App) startScreenStream() {
 	a.streaming = true
 	a.streamURL = target
 	a.updateStreamUI()
-
-	if a.connected {
-		go func() { _ = a.mumble.SetStreamingStatus(true) }()
-	}
+	a.syncStreamingStatusAsync()
 }
 
 func (a *App) stopScreenStream() {
@@ -661,9 +674,7 @@ func (a *App) stopScreenStream() {
 	a.streaming = false
 	a.streamURL = ""
 	a.updateStreamUI()
-	if a.connected {
-		go func() { _ = a.mumble.SetStreamingStatus(false) }()
-	}
+	a.syncStreamingStatusAsync()
 }
 
 // handleStreamExit вызывается в UI-потоке, если ffmpeg завершился неожиданно.
@@ -674,10 +685,7 @@ func (a *App) handleStreamExit(err error, logTail string) {
 	a.streaming = false
 	a.streamURL = ""
 	a.updateStreamUI()
-
-	if a.connected {
-		go func() { _ = a.mumble.SetStreamingStatus(false) }()
-	}
+	a.syncStreamingStatusAsync()
 
 	msg := "Трансляция экрана была остановлена."
 	if err != nil {
@@ -691,6 +699,165 @@ func (a *App) handleStreamExit(err error, logTail string) {
 		msg += "\n\nЖурнал ffmpeg:\n" + strings.TrimSpace(logTail)
 	}
 	dialog.ShowInformation("Стрим экрана", msg, a.win)
+}
+
+// ---------- Аудиотрансляция ----------
+
+func (a *App) toggleAudioStream() {
+	if a.streamingAudio {
+		a.stopAudioStream()
+		return
+	}
+	a.startAudioStream()
+}
+
+func (a *App) startAudioStream() {
+	nick := a.streamNick()
+	if nick == "" {
+		dialog.ShowInformation("Аудиотрансляция", "Укажите ник — он используется в адресе трансляции.", a.win)
+		return
+	}
+	if !a.ensureDependencies(true, false, "Аудиотрансляция", func() { a.startAudioStream() }) {
+		return
+	}
+	device := strings.TrimSpace(a.cfg.AudioStreamDevice)
+	if device == "" {
+		a.chooseAudioStreamDeviceAndStart()
+		return
+	}
+	settings := AudioStreamSettings{
+		Device:    device,
+		MediaIP:   a.currentMediaIP(),
+		MediaAuth: a.currentMediaAuth(),
+		Nick:      nick,
+	}
+	target, err := a.streamer.StartAudioStream(settings)
+	if err != nil {
+		dialog.ShowError(err, a.win)
+		return
+	}
+	a.streamingAudio = true
+	a.audioStreamURL = target
+	a.updateStreamUI()
+	a.syncStreamingStatusAsync()
+}
+
+func (a *App) stopAudioStream() {
+	if !a.streamingAudio {
+		return
+	}
+	a.streamer.StopAudioStream()
+	a.streamingAudio = false
+	a.audioStreamURL = ""
+	a.updateStreamUI()
+	a.syncStreamingStatusAsync()
+}
+
+// handleAudioStreamExit вызывается в UI-потоке, если аудио-ffmpeg завершился
+// не по команде пользователя.
+func (a *App) handleAudioStreamExit(err error, logTail string) {
+	if !a.streamingAudio {
+		return
+	}
+	a.streamingAudio = false
+	a.audioStreamURL = ""
+	a.updateStreamUI()
+	a.syncStreamingStatusAsync()
+
+	msg := "Аудиотрансляция была остановлена."
+	if err != nil {
+		msg += "\n\n" + err.Error()
+	}
+	if logTail != "" {
+		const maxTail = 1500
+		if len(logTail) > maxTail {
+			logTail = logTail[len(logTail)-maxTail:]
+		}
+		msg += "\n\nЖурнал ffmpeg:\n" + strings.TrimSpace(logTail)
+	}
+	dialog.ShowInformation("Аудиотрансляция", msg, a.win)
+}
+
+// syncStreamingStatusAsync отправляет в Mumble актуальные флаги видео- и
+// аудиотрансляции, не блокируя UI-поток.
+func (a *App) syncStreamingStatusAsync() {
+	if a.mumble == nil || !a.connected {
+		return
+	}
+	video, audio := a.streaming, a.streamingAudio
+	go func() {
+		_ = a.mumble.SetStreamingStates(video, audio)
+	}()
+}
+
+// chooseAudioStreamDeviceAndStart загружает список dshow-устройств по запросу
+// пользователя (не при старте приложения) и показывает выбор источника звука.
+func (a *App) chooseAudioStreamDeviceAndStart() {
+	if a.audioDeviceDialogOpen || a.closing.Load() {
+		return
+	}
+	a.audioDeviceDialogOpen = true
+	go func() {
+		devices := listStreamAudioDevices()
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			a.audioDeviceDialogOpen = false
+			if a.closing.Load() {
+				return
+			}
+			if len(devices) == 0 {
+				dialog.ShowInformation("Аудиотрансляция",
+					"Не найдено устройств захвата звука. Включите «Стерео микшер» (Stereo Mix) в параметрах звука Windows или установите виртуальный аудиокабель и повторите попытку.",
+					a.win)
+				return
+			}
+			a.showAudioStreamDeviceDialog(devices)
+		})
+	}()
+}
+
+func (a *App) showAudioStreamDeviceDialog(devices []string) {
+	sel := widget.NewSelect(devices, nil)
+	cur := strings.TrimSpace(a.cfg.AudioStreamDevice)
+	selected := ""
+	for _, dev := range devices {
+		if dev == cur {
+			selected = dev
+			break
+		}
+	}
+	if selected == "" {
+		selected = devices[0]
+	}
+	sel.SetSelected(selected)
+	content := container.NewVBox(
+		widget.NewLabel("Выберите устройство захвата звука:"),
+		sel,
+		widget.NewLabel("Для музыки из AIMP/Winamp включите Stereo Mix или направьте плеер на виртуальный аудиокабель."),
+	)
+	dialog.NewCustomConfirm("Аудиотрансляция", "Запустить", "Отмена", content, func(ok bool) {
+		if !ok || a.closing.Load() {
+			return
+		}
+		dev := strings.TrimSpace(sel.Selected)
+		if dev == "" {
+			return
+		}
+		a.cfg.AudioStreamDevice = dev
+		a.saveConfig()
+		a.startAudioStream()
+	}, a.win).Show()
+}
+
+// copyStreamLink копирует прямую ссылку на поток в системный буфер обмена.
+func (a *App) copyStreamLink(rawURL string) {
+	if a.fyneApp == nil || strings.TrimSpace(rawURL) == "" {
+		return
+	}
+	a.fyneApp.Clipboard().SetContent(rawURL)
+	a.setStatusNote("Ссылка на поток скопирована", false)
 }
 
 // ---------- Обновление клиента ----------

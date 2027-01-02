@@ -257,6 +257,49 @@ func TestOnCaptureFlushesPartialTailOnStop(t *testing.T) {
 	}
 }
 
+func TestJitterBufferRangeAndRingCapacity(t *testing.T) {
+	if maxPendingSamples < audioSampleRate*35/10 {
+		t.Fatalf("ёмкость кольца %d меньше 3.5 с при 48 кГц", maxPendingSamples)
+	}
+	if got := len(newMixStream().ring); got != maxPendingSamples {
+		t.Fatalf("ring mixStream: получено %d, ожидалось %d", got, maxPendingSamples)
+	}
+
+	e := NewAudioEngine()
+	e.SetJitterBufferMs(2500)
+	if got := e.JitterBufferMs(); got != 2500 {
+		t.Fatalf("SetJitterBufferMs(2500) = %d", got)
+	}
+	e.SetJitterBufferMs(5000)
+	if got := e.JitterBufferMs(); got != maxJitterBufferMs {
+		t.Fatalf("SetJitterBufferMs(5000) = %d, ожидалось %d", got, maxJitterBufferMs)
+	}
+	e.SetJitterBufferMs(1)
+	if got := e.JitterBufferMs(); got != minJitterBufferMs {
+		t.Fatalf("SetJitterBufferMs(1) = %d, ожидалось %d", got, minJitterBufferMs)
+	}
+}
+
+func TestJitterBuffer2500msPrimesAndPlays(t *testing.T) {
+	e := NewAudioEngine()
+	e.SetResolver(staticUserResolver{1: "alice"})
+	e.SetJitterBufferMs(2500)
+
+	count := audioSampleRate * 2500 / 1000
+	in := make([]int16, count)
+	for i := range in {
+		in[i] = 1000
+	}
+	e.AddIncoming(1, in)
+
+	outBytes := make([]byte, 480*2)
+	e.onPlayback(outBytes, 480)
+	out := unsafe.Slice((*int16)(unsafe.Pointer(&outBytes[0])), 480)
+	if out[0] != 1000 {
+		t.Fatalf("на пороге 2500 мс ожидалось воспроизведение, получено %d", out[0])
+	}
+}
+
 func TestJitterBufferPrimingAndReset(t *testing.T) {
 	e := NewAudioEngine()
 	e.SetResolver(staticUserResolver{1: "alice"})

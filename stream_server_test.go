@@ -55,6 +55,20 @@ func newStreamTestManager(t *testing.T) *P2PManager {
 	}
 }
 
+func TestStreamContentTypeAudio(t *testing.T) {
+	cases := map[string]string{
+		"song.mp3":   "audio/mpeg",
+		"voice.ogg":  "audio/ogg",
+		"track.flac": "audio/flac",
+		"album.m4a":  "audio/mp4",
+	}
+	for name, want := range cases {
+		if got := videoContentType(name); got != want {
+			t.Errorf("videoContentType(%q) = %q, ожидалось %q", name, got, want)
+		}
+	}
+}
+
 func TestStreamServerServesRangeHeadAndStopsOnRelease(t *testing.T) {
 	payload := []byte("0123456789abcdef") // 16 байт
 	chunkSize := 4

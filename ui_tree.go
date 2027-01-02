@@ -89,10 +89,19 @@ func (a *App) openNodeChat(uid string) {
 	}
 }
 
-// SetRow обновляет подпись и индикатор статуса строки.
-func (r *nodeRow) SetRow(text string, dotColor color.Color, showDot bool) {
+// SetRow обновляет подпись и индикатор статуса строки. При активной речи
+// ник подсвечивается ярким цветом, кружок статуса становится ярко-зелёным.
+func (r *nodeRow) SetRow(text string, dotColor color.Color, showDot, speaking bool) {
 	if r.label.Text != text {
 		r.label.SetText(text)
+	}
+	importance := widget.MediumImportance
+	if speaking {
+		importance = widget.SuccessImportance
+	}
+	if r.label.Importance != importance {
+		r.label.Importance = importance
+		r.label.Refresh()
 	}
 	if showDot {
 		r.dot.FillColor = dotColor
@@ -278,21 +287,26 @@ func (a *App) nodeText(uid string) string {
 	}
 }
 
-// nodeRowData возвращает подпись, цвет кружка и его видимость для узла дерева.
-// Кружок статуса показывается только у участников; у веток комнат он скрыт.
-func (a *App) nodeRowData(uid string) (string, color.Color, bool) {
+// nodeRowData возвращает подпись, цвет кружка, его видимость и признак речи
+// для узла дерева. Кружок статуса показывается только у участников; у веток
+// комнат он скрыт. Говорящий участник получает ярко-зелёный кружок и ник.
+func (a *App) nodeRowData(uid string) (string, color.Color, bool, bool) {
 	text := a.nodeText(uid)
 	if strings.HasPrefix(uid, userNodePref) && a.roster != nil {
 		if sess, ok := parseNodeID(uid, userNodePref); ok {
 			if u, exists := a.roster.Users[sess]; exists {
-				return text, userStatusColor(u.Status), true
+				if a.mumble != nil && a.mumble.IsSpeaking(sess) {
+					return text, discordSpeaking, true, true
+				}
+				return text, userStatusColor(u.Status), true, false
 			}
 		}
 	}
-	return text, color.Transparent, false
+	return text, color.Transparent, false, false
 }
 
-// userLabel формирует подпись пользователя: ник (Вы) [Мут] [150%] 🖥 [Стрим].
+// userLabel формирует подпись пользователя: ник (Вы) [Мут] [150%] 🖥 🎧.
+// Значки трансляций показываются независимо: 🖥 — видео, 🎧 — аудио.
 // Статус отображается цветным кружком в строке дерева (nodeRow).
 func (a *App) userLabel(u RosterUser) string {
 	parts := []string{u.Name}
@@ -307,8 +321,14 @@ func (a *App) userLabel(u RosterUser) string {
 			parts = append(parts, fmt.Sprintf("[%d%%]", v))
 		}
 	}
-	if u.Streaming {
-		parts = append(parts, "🖥 [Стрим]")
+	if u.StreamingVideo {
+		parts = append(parts, "🖥")
+	}
+	if u.StreamingAudio {
+		parts = append(parts, "🎧")
+	}
+	if !u.IsSelf && a.streamer != nil && a.streamer.IsListeningAudio(u.Name) {
+		parts = append(parts, "(Слушаю)")
 	}
 	return strings.Join(parts, " ")
 }
@@ -375,15 +395,20 @@ func (a *App) applyRoster(r *Roster) {
 	}
 	a.roster = r
 
-	// Закрываем окна чужих стримов, которые уже завершились.
+	// Закрываем окна/фоновые плееры чужих стримов, которые уже завершились.
 	if a.streamer != nil {
-		streamingNicks := make(map[string]bool)
+		streamingVideoNicks := make(map[string]bool)
+		streamingAudioNicks := make(map[string]bool)
 		for _, u := range r.Users {
-			if u.Streaming {
-				streamingNicks[u.Name] = true
+			if u.StreamingVideo {
+				streamingVideoNicks[u.Name] = true
+			}
+			if u.StreamingAudio {
+				streamingAudioNicks[u.Name] = true
 			}
 		}
-		a.streamer.SyncActiveStreams(streamingNicks)
+		a.streamer.SyncActiveStreams(streamingVideoNicks)
+		a.streamer.SyncActiveAudioStreams(streamingAudioNicks)
 	}
 
 	// Голосовой канал отличается от просматриваемого чата: чат переключается
@@ -397,6 +422,7 @@ func (a *App) applyRoster(r *Roster) {
 		a.p2p.SetVoiceChannel(selfCh)
 	}
 	voiceChanged := !a.voiceChannelKnown || selfCh != a.voiceChannelID
+	channelActuallyChanged := connectedNow && a.voiceChannelKnown && selfCh != a.voiceChannelID
 	a.voiceChannelKnown = true
 	a.voiceChannelID = selfCh
 	if voiceChanged {
@@ -405,6 +431,16 @@ func (a *App) applyRoster(r *Roster) {
 			delete(a.channelLocked, selfCh)
 		}
 		a.setChatChannel(selfCh)
+	}
+	if channelActuallyChanged {
+		// При смене комнаты/выходе из неё активные трансляции владельца
+		// завершаются, чтобы не оставались ffmpeg-процессы и чужие плееры.
+		if a.streaming {
+			a.stopScreenStream()
+		}
+		if a.streamingAudio {
+			a.stopAudioStream()
+		}
 	}
 
 	a.tree.Refresh()
@@ -653,8 +689,75 @@ func (a *App) watchStream(nick string) {
 		return
 	}
 	ip := a.currentMediaIP()
-	if err := a.streamer.WatchStream(nick, ip, a.currentMediaAuth(), player, a.cfg.StreamWindowGeometry); err != nil {
+	if err := a.streamer.WatchStreamWithBuffer(nick, ip, a.currentMediaAuth(), player, a.cfg.StreamWindowGeometry, a.cfg.StreamBufferSec); err != nil {
 		dialog.ShowError(err, a.win)
+	}
+}
+
+// toggleWatchStream открывает или закрывает окно просмотра видеострима.
+func (a *App) toggleWatchStream(nick string) {
+	if a.streamer == nil {
+		return
+	}
+	if a.streamer.IsWatching(nick) {
+		a.streamer.StopViewer(nick)
+		a.refreshUserNodeByNick(nick)
+		return
+	}
+	a.watchStream(nick)
+	a.refreshUserNodeByNick(nick)
+}
+
+// toggleListenAudio запускает или останавливает фоновое прослушивание
+// аудиотрансляции пользователя через mpv без окна.
+func (a *App) toggleListenAudio(nick string) {
+	if a.streamer == nil {
+		return
+	}
+	if a.streamer.IsListeningAudio(nick) {
+		a.streamer.StopAudioViewer(nick)
+		a.refreshUserNodeByNick(nick)
+		return
+	}
+	if !a.ensureDependencies(false, true, "Прослушивание аудиострима", func() { a.toggleListenAudio(nick) }) {
+		return
+	}
+	if err := a.streamer.WatchAudioStreamWithBuffer(nick, a.currentMediaIP(), a.currentMediaAuth(), a.cfg.StreamBufferSec); err != nil {
+		dialog.ShowError(err, a.win)
+		return
+	}
+	a.refreshUserNodeByNick(nick)
+}
+
+// refreshSpeakingRow обновляет только строку участника, у которого
+// изменилось состояние речи (вызывается в UI-потоке через fyne.Do).
+func (a *App) refreshSpeakingRow(session uint32) {
+	if a.roster == nil || a.tree == nil {
+		return
+	}
+	if _, ok := a.roster.Users[session]; !ok {
+		return
+	}
+	a.tree.RefreshItem(userNodeID(session))
+}
+
+// refreshUserNodeByNick обновляет строку пользователя в дереве и панель
+// выбранного участника после изменения состояния плеера.
+func (a *App) refreshUserNodeByNick(nick string) {
+	if a.roster == nil {
+		return
+	}
+	for sess, u := range a.roster.Users {
+		if u.Name != nick {
+			continue
+		}
+		if a.tree != nil {
+			a.tree.RefreshItem(userNodeID(sess))
+		}
+		if a.selectedUser != nil && a.selectedUser.Session == sess {
+			a.updateUserControls()
+		}
+		return
 	}
 }
 
@@ -690,11 +793,39 @@ func (a *App) showContextMenu(uid string, pos fyne.Position) {
 		items = append(items, fyne.NewMenuItem(muteLabel, func() {
 			a.setUserMuted(nick, sess, !muted)
 		}))
-		watchItem := fyne.NewMenuItem("Смотреть стрим экрана", func() {
-			a.watchStream(nick)
+		watching := a.streamer != nil && a.streamer.IsWatching(nick)
+		watchLabel := "Смотреть видеострим"
+		if watching {
+			watchLabel = "Закрыть видеострим"
+		}
+		watchItem := fyne.NewMenuItem(watchLabel, func() {
+			a.toggleWatchStream(nick)
 		})
-		watchItem.Disabled = !u.Streaming
+		watchItem.Disabled = !u.StreamingVideo && !watching
 		items = append(items, watchItem)
+
+		listening := a.streamer != nil && a.streamer.IsListeningAudio(nick)
+		listenLabel := "Слушать аудиострим"
+		if listening {
+			listenLabel = "Остановить прослушивание"
+		}
+		listenItem := fyne.NewMenuItem(listenLabel, func() {
+			a.toggleListenAudio(nick)
+		})
+		listenItem.Disabled = !u.StreamingAudio && !listening
+		items = append(items, listenItem)
+
+		copyAudio := fyne.NewMenuItem("Скопировать ссылку на аудиопоток", func() {
+			a.copyStreamLink(audioStreamURL(a.currentMediaIP(), nick, a.currentMediaAuth()))
+		})
+		copyAudio.Disabled = !u.StreamingAudio
+		items = append(items, copyAudio)
+
+		copyVideo := fyne.NewMenuItem("Скопировать ссылку на видеопоток", func() {
+			a.copyStreamLink(screenStreamURL(a.currentMediaIP(), nick, a.currentMediaAuth()))
+		})
+		copyVideo.Disabled = !u.StreamingVideo
+		items = append(items, copyVideo)
 		if vol := a.audio.UserVolume(nick); vol != 100 {
 			items = append(items, fyne.NewMenuItem("Сбросить громкость (100%)", func() {
 				a.setUserVolume(nick, sess, 100)

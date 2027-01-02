@@ -7,6 +7,156 @@ import (
 	"testing"
 )
 
+func TestSelectStreamAudio(t *testing.T) {
+	oldLookup := captureWindowPIDLookup
+	defer func() { captureWindowPIDLookup = oldLookup }()
+	captureWindowPIDLookup = func(title string) uint32 {
+		if title == "Test Game" {
+			return 4242
+		}
+		return 0
+	}
+
+	cases := []struct {
+		name       string
+		settings   StreamSettings
+		wantMode   streamAudioMode
+		wantDevice string
+		wantPID    uint32
+	}{
+		{
+			name: "галочка включена + окно -> звук окна",
+			settings: StreamSettings{
+				Source:             StreamSourceWindowPref + "Test Game",
+				AudioDevice:        "Stereo Mix",
+				CaptureWindowAudio: true,
+			},
+			wantMode: streamAudioWindow,
+			wantPID:  4242,
+		},
+		{
+			name: "галочка включена + весь экран -> устройство звука стрима",
+			settings: StreamSettings{
+				Source:             StreamSourceDesktop,
+				AudioDevice:        "Stereo Mix",
+				CaptureWindowAudio: true,
+			},
+			wantMode:   streamAudioDevice,
+			wantDevice: "Stereo Mix",
+		},
+		{
+			name: "галочка снята + окно -> устройство звука стрима",
+			settings: StreamSettings{
+				Source:             StreamSourceWindowPref + "Test Game",
+				AudioDevice:        "Stereo Mix",
+				CaptureWindowAudio: false,
+			},
+			wantMode:   streamAudioDevice,
+			wantDevice: "Stereo Mix",
+		},
+		{
+			name: "галочка включена + окно без PID -> устройство звука стрима",
+			settings: StreamSettings{
+				Source:             StreamSourceWindowPref + "Missing",
+				AudioDevice:        "Stereo Mix",
+				CaptureWindowAudio: true,
+			},
+			wantMode:   streamAudioDevice,
+			wantDevice: "Stereo Mix",
+		},
+	}
+	for _, tc := range cases {
+		got := selectStreamAudio(tc.settings)
+		if got.Mode != tc.wantMode || got.Device != tc.wantDevice || got.PID != tc.wantPID {
+			t.Fatalf("%s: selectStreamAudio = %+v, ожидалось mode=%v device=%q pid=%d",
+				tc.name, got, tc.wantMode, tc.wantDevice, tc.wantPID)
+		}
+	}
+}
+
+func TestBuildFFmpegArgsWindowAudioPipe(t *testing.T) {
+	forceDDAGrab(t, true)
+	pipe := `\\.\pipe\bunker_win_audio_4242_1`
+	args, _, err := buildFFmpegArgs(StreamSettings{
+		FPS:             30,
+		Bitrate:         2500,
+		Encoder:         "x264",
+		Source:          StreamSourceDesktop,
+		AudioDevice:     "Stereo Mix",
+		WindowAudioPipe: pipe,
+		MediaIP:         "127.0.0.1",
+		Nick:            "user1",
+	})
+	if err != nil {
+		t.Fatalf("buildFFmpegArgs со звуком окна: %v", err)
+	}
+	for _, want := range [][2]string{
+		{"-f", "s16le"},
+		{"-ar", "48000"},
+		{"-ac", "2"},
+		{"-i", pipe},
+		{"-map", "0:v:0"},
+		{"-map", "1:a:0"},
+		{"-c:a", "aac"},
+	} {
+		if !containsArgPair(args, want[0], want[1]) {
+			t.Fatalf("в аргументах нет %v: %v", want, args)
+		}
+	}
+	if containsArgPair(args, "-f", "dshow") {
+		t.Fatalf("при захвате звука окна dshow не должен использоваться: %v", args)
+	}
+}
+
+func TestStreamAudioInputArgsFallback(t *testing.T) {
+	args, ok := streamAudioInputArgs(StreamSettings{
+		AudioDevice: "Stereo Mix",
+	})
+	if !ok {
+		t.Fatal("при пустом WindowAudioPipe должен использоваться dshow")
+	}
+	if !containsArgPair(args, "-f", "dshow") || !containsArgPair(args, "-i", "audio=Stereo Mix") {
+		t.Fatalf("неожиданные аргументы dshow: %v", args)
+	}
+	args, ok = streamAudioInputArgs(StreamSettings{
+		AudioDevice:     "Stereo Mix",
+		WindowAudioPipe: `\\.\pipe\bunker_win_audio_4242_1`,
+	})
+	if !ok || !containsArgPair(args, "-f", "s16le") || !containsArgPair(args, "-i", `\\.\pipe\bunker_win_audio_4242_1`) {
+		t.Fatalf("при наличии WindowAudioPipe должен использоваться он: ok=%v args=%v", ok, args)
+	}
+	if args, ok := streamAudioInputArgs(StreamSettings{}); ok || len(args) != 0 {
+		t.Fatalf("без устройства и pipe звук не должен подключаться: ok=%v args=%v", ok, args)
+	}
+}
+
+func TestStreamUsesWindowAudio(t *testing.T) {
+	if !streamUsesWindowAudio(&Config{
+		StreamCaptureWindowAudio: true,
+		StreamSource:             StreamSourceWindowPref + "Game",
+	}) {
+		t.Fatal("при включённой галочке и окне звук должен браться из окна")
+	}
+	if streamUsesWindowAudio(&Config{
+		StreamCaptureWindowAudio: true,
+		StreamSource:             StreamSourceDesktop,
+	}) {
+		t.Fatal("для всего экрана звук окна не используется")
+	}
+	if streamUsesWindowAudio(&Config{
+		StreamCaptureWindowAudio: false,
+		StreamSource:             StreamSourceWindowPref + "Game",
+	}) {
+		t.Fatal("при снятой галочке звук окна не используется")
+	}
+	if streamUsesWindowAudio(&Config{
+		StreamCaptureWindowAudio: true,
+		StreamSource:             StreamSourceWindowPref,
+	}) {
+		t.Fatal("пустой заголовок окна не является конкретным окном")
+	}
+}
+
 func TestBuildFFplayArgs(t *testing.T) {
 	args, target := buildFFplayArgs("user1", "127.0.0.1", "user:pass")
 	if target != "rtsp://user:pass@127.0.0.1:8554/user1_screen" {
@@ -28,6 +178,100 @@ func TestBuildFFplayArgs(t *testing.T) {
 	}
 	if slices.Contains(args, "-rw_timeout") {
 		t.Fatalf("ffplay не поддерживает -rw_timeout для RTSP: %v", args)
+	}
+}
+
+func TestStreamerAudioStateIsIndependent(t *testing.T) {
+	s := NewStreamer()
+	if s.IsStreaming() || s.IsAudioStreaming() {
+		t.Fatal("новый Streamer не должен иметь активных трансляций")
+	}
+	if s.IsWatching("user1") || s.IsListeningAudio("user1") {
+		t.Fatal("новый Streamer не должен иметь активных плееров")
+	}
+	displayURL := audioStreamDisplayURL("127.0.0.1", "user1")
+	if displayURL != "rtsp://127.0.0.1:8554/user1_audio" {
+		t.Fatalf("некорректный отображаемый URL аудио: %s", displayURL)
+	}
+	// Остановка отсутствующих процессов и синхронизация пустого списка безопасны.
+	s.StopAudioStream()
+	s.StopAudioViewer("user1")
+	s.SyncActiveAudioStreams(map[string]bool{})
+	s.StopAllAudioViewers()
+}
+
+func TestAudioStreamURL(t *testing.T) {
+	if got := audioStreamURL("127.0.0.1", "user1", "user:pass"); got != "rtsp://user:pass@127.0.0.1:8554/user1_audio" {
+		t.Fatalf("некорректный RTSP-адрес аудио: %s", got)
+	}
+	if got := audioStreamDisplayURL("127.0.0.1:8555", "user 1"); got != "rtsp://127.0.0.1:8555/user%201_audio" {
+		t.Fatalf("некорректный URL аудио без авторизации: %s", got)
+	}
+	if got := screenStreamURL("127.0.0.1", "user1", ""); got != "rtsp://127.0.0.1:8554/user1_screen" {
+		t.Fatalf("видео URL изменился: %s", got)
+	}
+}
+
+func TestBuildAudioFFmpegArgs(t *testing.T) {
+	args, target, err := buildAudioFFmpegArgs(AudioStreamSettings{
+		Device:    "Stereo Mix (Realtek(R) Audio)",
+		MediaIP:   "127.0.0.1",
+		MediaAuth: "user:pass",
+		Nick:      "user1",
+	})
+	if err != nil {
+		t.Fatalf("buildAudioFFmpegArgs: %v", err)
+	}
+	if target != "rtsp://user:pass@127.0.0.1:8554/user1_audio" {
+		t.Fatalf("некорректный target: %s", target)
+	}
+	for _, want := range [][2]string{
+		{"-f", "dshow"},
+		{"-i", "audio=Stereo Mix (Realtek(R) Audio)"},
+		{"-c:a", "aac"},
+		{"-b:a", "128k"},
+		{"-ar", "48000"},
+		{"-ac", "2"},
+		{"-f", "rtsp"},
+		{"-rtsp_transport", "tcp"},
+	} {
+		if !containsArgPair(args, want[0], want[1]) {
+			t.Fatalf("нет аргумента %v: %v", want, args)
+		}
+	}
+	if !slices.Contains(args, "-vn") {
+		t.Fatalf("аудиопоток должен быть без видео (-vn): %v", args)
+	}
+	if args[len(args)-1] != target {
+		t.Fatalf("RTSP-адрес должен быть последним аргументом ffmpeg: %v", args)
+	}
+	if _, _, err := buildAudioFFmpegArgs(AudioStreamSettings{MediaIP: "127.0.0.1", Nick: "user1"}); err == nil {
+		t.Fatal("ожидалась ошибка без устройства захвата")
+	}
+	if _, _, err := buildAudioFFmpegArgs(AudioStreamSettings{Device: "Stereo Mix", MediaIP: "127.0.0.1"}); err == nil {
+		t.Fatal("ожидалась ошибка без ника")
+	}
+}
+
+func TestBuildAudioMPVArgs(t *testing.T) {
+	args, target := buildAudioMPVArgs("user1", "127.0.0.1", "user:pass")
+	if target != "rtsp://user:pass@127.0.0.1:8554/user1_audio" {
+		t.Fatalf("некорректный RTSP-адрес аудио: %s", target)
+	}
+	for _, want := range []string{
+		"--no-video",
+		"--force-window=no",
+		"--no-keep-open",
+		"--no-terminal",
+		"--rtsp-transport=tcp",
+		"--title=Аудио: user1",
+	} {
+		if !slices.Contains(args, want) {
+			t.Fatalf("в аргументах mpv нет %q: %v", want, args)
+		}
+	}
+	if args[len(args)-1] != target {
+		t.Fatalf("RTSP-адрес должен быть последним аргументом mpv: %v", args)
 	}
 }
 
@@ -56,6 +300,69 @@ func TestBuildMPVArgs(t *testing.T) {
 	}
 	if args[len(args)-1] != target {
 		t.Fatalf("RTSP-адрес должен быть последним аргументом mpv: %v", args)
+	}
+}
+
+func TestBuildMPVArgsWithBuffer(t *testing.T) {
+	pipe := `\\.\pipe\bunker_stream_buffer`
+	low, _ := buildMPVArgsWithBuffer("user1", "127.0.0.1", "", pipe, "", 0.5)
+	for _, want := range []string{
+		"--cache=yes",
+		"--demuxer-max-bytes=2MiB",
+		"--demuxer-readahead-secs=0.5",
+	} {
+		if !slices.Contains(low, want) {
+			t.Fatalf("в низколатентных аргументах mpv нет %q: %v", want, low)
+		}
+	}
+	for _, a := range low {
+		if strings.HasPrefix(a, "--cache-secs=") {
+			t.Fatalf("при буфере 0.5 с не должно быть --cache-secs: %v", low)
+		}
+	}
+
+	high, _ := buildMPVArgsWithBuffer("user1", "127.0.0.1", "", pipe, "", 2.5)
+	for _, want := range []string{
+		"--cache=yes",
+		"--cache-secs=2.5",
+		"--demuxer-readahead-secs=2.5",
+		"--demuxer-max-bytes=16MiB",
+	} {
+		if !slices.Contains(high, want) {
+			t.Fatalf("в аргументах mpv с буфером 2.5 с нет %q: %v", want, high)
+		}
+	}
+
+	audioHigh, _ := buildAudioMPVArgsWithBuffer("user1", "127.0.0.1", "", 3)
+	for _, want := range []string{
+		"--cache=yes",
+		"--cache-secs=3",
+		"--demuxer-readahead-secs=3",
+		"--demuxer-max-bytes=16MiB",
+	} {
+		if !slices.Contains(audioHigh, want) {
+			t.Fatalf("в аргументах аудио-mpv с буфером 3 с нет %q: %v", want, audioHigh)
+		}
+	}
+}
+
+func TestStreamMPVAutoCatchUpRespectsLargeBuffer(t *testing.T) {
+	c := &streamMPVController{
+		speed:     streamMPVSpeedNormal,
+		cacheLow:  2.5,
+		cacheHigh: 3.0,
+	}
+	c.applyCacheDuration(2.6)
+	if c.speed != streamMPVSpeedNormal {
+		t.Fatalf("в пределах целевого буфера скорость должна оставаться %v, получено %v", streamMPVSpeedNormal, c.speed)
+	}
+	c.applyCacheDuration(3.1)
+	if c.speed != streamMPVSpeedFast {
+		t.Fatalf("выше целевого буфера ожидалась скорость %v, получено %v", streamMPVSpeedFast, c.speed)
+	}
+	c.applyCacheDuration(2.4)
+	if c.speed != streamMPVSpeedNormal {
+		t.Fatalf("после снижения кеша ожидалась скорость %v, получено %v", streamMPVSpeedNormal, c.speed)
 	}
 }
 

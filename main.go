@@ -61,17 +61,18 @@ type App struct {
 	selectedRoom   string
 	updatingUI     bool
 
-	// Зона B (низ): панель профиля и 4 крупные кнопки управления.
-	selfAvatar      *avatarWidget
-	selfNameLabel   *widget.Label
-	selfStatusLabel *widget.Label
-	selfMuteBtn     *actionIconBtn
-	selfDeafenBtn   *actionIconBtn
-	selfStreamBtn   *actionIconBtn
-	settingsBtn     *actionIconBtn
-	lastOnline      bool
-	lastSpeaking    bool
-	lastOnlineSet   bool
+	// Зона B (низ): панель профиля и 5 крупных кнопок управления.
+	selfAvatar         *avatarWidget
+	selfNameLabel      *widget.Label
+	selfStatusLabel    *widget.Label
+	selfMuteBtn        *actionIconBtn
+	selfDeafenBtn      *actionIconBtn
+	selfStreamBtn      *actionIconBtn
+	selfAudioStreamBtn *actionIconBtn
+	settingsBtn        *actionIconBtn
+	lastOnline         bool
+	lastSpeaking       bool
+	lastOnlineSet      bool
 
 	// Зона чата: история сообщений по каналам и элементы панели.
 	// voiceChannelID — голосовой канал пользователя в Mumble,
@@ -91,7 +92,7 @@ type App struct {
 	chatEntry             *chatInputEntry
 	chatSendBtn           *widget.Button
 	chatPlusBtn           *widget.Button
-	chatMeasurer          *widget.Label
+	chatMeasurer          *widget.RichText
 	chatWidth             float32
 	chatLastWidth         float32
 
@@ -103,6 +104,8 @@ type App struct {
 
 	// Зона файлов и Watch Party: P2P-менеджер, состояния карточек и плеер mpv.
 	p2p              *P2PManager
+	torrentMu        sync.Mutex
+	torrents         *TorrentManager
 	fileMu           sync.Mutex
 	fileCards        map[string]*fileCardRuntime
 	fileSeedMu       sync.Mutex
@@ -110,6 +113,7 @@ type App struct {
 	wpMu             sync.Mutex
 	wpSessions       map[string]*watchPartyState
 	wpPlayer         *mpvPartyPlayer
+	wpPlayerKey      string
 	soloMPVCmd       *exec.Cmd
 	soloStreamStop   func()
 	wpSendMu         sync.Mutex
@@ -137,75 +141,84 @@ type App struct {
 	wpRoomVideos []ChatMessage
 
 	// Зона C: рабочая область.
-	selTitle          *widget.Label
-	selSubtitle       *widget.Label
-	serverNameLabel   *widget.Label
-	serverAddrLabel   *widget.Label
-	connectBtn        *widget.Button
-	autoCheck         *widget.Check
-	streamBtn         *widget.Button
-	streamSettingsBtn *widget.Button
-	streamStatusLabel *widget.Label
-	statusLabel       *widget.Label
-	selHint           *widget.Label
-	selAvatar         *avatarWidget
-	selUserLabel      *widget.Label
-	userPanel         *fyne.Container
-	roomPanel         *fyne.Container
-	roomDesc          *widget.Label
-	muteBtn           *widget.Button
-	watchBtn          *widget.Button
-	volSlider         *widget.Slider
-	volLabel          *widget.Label
-	joinBtn           *widget.Button
-	leaveBtn          *widget.Button
-	createRoomBtn     *widget.Button
+	selTitle               *widget.Label
+	selSubtitle            *widget.Label
+	serverNameLabel        *widget.Label
+	serverAddrLabel        *widget.Label
+	connectBtn             *widget.Button
+	autoCheck              *widget.Check
+	streamBtn              *widget.Button
+	audioStreamBtn         *widget.Button
+	streamSettingsBtn      *widget.Button
+	streamStatusLabel      *widget.Label
+	audioStreamStatusLabel *widget.Label
+	statusLabel            *widget.Label
+	selHint                *widget.Label
+	selAvatar              *avatarWidget
+	selUserLabel           *widget.Label
+	userPanel              *fyne.Container
+	roomPanel              *fyne.Container
+	roomDesc               *widget.Label
+	muteBtn                *widget.Button
+	watchBtn               *widget.Button
+	listenBtn              *widget.Button
+	volSlider              *widget.Slider
+	volLabel               *widget.Label
+	joinBtn                *widget.Button
+	leaveBtn               *widget.Button
+	createRoomBtn          *widget.Button
 
 	// Окно добавления/изменения сервера.
 	serverWin fyne.Window
 
 	// Единое окно «Настройки».
-	settingsWin        fyne.Window
-	settingsOpen       bool
-	settingsDone       chan struct{}
-	settingsSection    string
-	settingsRight      *fyne.Container
-	settingsScroll     *container.Scroll
-	settingsPages      map[string]fyne.CanvasObject
-	settingsNavBtns    map[string]*widget.Button
-	micSelect          *widget.Select
-	micRefreshBtn      *widget.Button
-	modeSelect         *widget.Select
-	listenCheck        *widget.Check
-	vuMeter            *VUMeter
-	silenceSlider      *widget.Slider
-	speechSlider       *widget.Slider
-	holdSlider         *widget.Slider
-	silenceLabel       *widget.Label
-	speechLabel        *widget.Label
-	holdLabel          *widget.Label
-	audioBitrateSlider *widget.Slider
-	audioBitrateLabel  *widget.Label
-	audioPacketSelect  *widget.Select
-	forceTCPCheck      *widget.Check
-	outSelect          *widget.Select
-	outRefreshBtn      *widget.Button
-	masterSlider       *widget.Slider
-	masterLabel        *widget.Label
-	bufferSlider       *widget.Slider
-	bufferLabel        *widget.Label
-	jitterSlider       *widget.Slider
-	jitterLabel        *widget.Label
-	streamSourceSelect *widget.Select
-	streamAudioSelect  *widget.Select
-	streamSources      []captureSource
-	streamEncSelect    *widget.Select
-	streamPlayerSelect *widget.Select
-	streamResSelect    *widget.Select
-	streamFPSSlider    *widget.Slider
-	streamBitSlider    *widget.Slider
-	streamFPSLabel     *widget.Label
-	streamBitLabel     *widget.Label
+	settingsWin             fyne.Window
+	settingsOpen            bool
+	settingsDone            chan struct{}
+	settingsSection         string
+	settingsRight           *fyne.Container
+	settingsScroll          *container.Scroll
+	settingsPages           map[string]fyne.CanvasObject
+	settingsNavBtns         map[string]*widget.Button
+	micSelect               *widget.Select
+	micRefreshBtn           *widget.Button
+	modeSelect              *widget.Select
+	listenCheck             *widget.Check
+	vuMeter                 *VUMeter
+	silenceSlider           *widget.Slider
+	speechSlider            *widget.Slider
+	holdSlider              *widget.Slider
+	silenceLabel            *widget.Label
+	speechLabel             *widget.Label
+	holdLabel               *widget.Label
+	audioBitrateSlider      *widget.Slider
+	audioBitrateLabel       *widget.Label
+	audioPacketSelect       *widget.Select
+	forceTCPCheck           *widget.Check
+	outSelect               *widget.Select
+	outRefreshBtn           *widget.Button
+	masterSlider            *widget.Slider
+	masterLabel             *widget.Label
+	bufferSlider            *widget.Slider
+	bufferLabel             *widget.Label
+	jitterSlider            *widget.Slider
+	jitterLabel             *widget.Label
+	jitterWarning           *widget.Label
+	streamBufferSlider      *widget.Slider
+	streamBufferLabel       *widget.Label
+	streamSourceSelect      *widget.Select
+	streamAudioSelect       *widget.Select
+	streamWindowAudioCheck  *widget.Check
+	streamAudioHint         *widget.Label
+	audioStreamDeviceSelect *widget.Select
+	streamSources           []captureSource
+	streamEncSelect         *widget.Select
+	streamPlayerSelect      *widget.Select
+	streamResSelect         *widget.Select
+	streamFPSSlider         *widget.Slider
+	streamBitSlider         *widget.Slider
+	streamFPSLabel          *widget.Label
+	streamBitLabel          *widget.Label
 
 	// Обновления клиента в окне «Настройки».
 	updateBusy         atomic.Bool
@@ -215,14 +228,17 @@ type App struct {
 	updateCheckBtn     *widget.Button
 
 	// Состояние.
-	connected       bool
-	connectedAtomic atomic.Bool
-	connecting      bool
-	disconnecting   bool
-	streaming       bool
-	streamURL       string
-	closing         atomic.Bool
-	registering     atomic.Bool
+	connected             bool
+	connectedAtomic       atomic.Bool
+	connecting            bool
+	disconnecting         bool
+	streaming             bool
+	streamURL             string
+	streamingAudio        bool
+	audioStreamURL        string
+	audioDeviceDialogOpen bool
+	closing               atomic.Bool
+	registering           atomic.Bool
 
 	// Сигналы пробуждения фоновых циклов и их завершения при закрытии приложения.
 	done         chan struct{}
@@ -352,6 +368,17 @@ func main() {
 			a.handleStreamExit(err, logTail)
 		})
 	}
+	a.streamer.OnAudioStreamExit = func(err error, logTail string) {
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.handleAudioStreamExit(err, logTail)
+		})
+	}
 	a.streamer.OnGeometryChange = a.queueStreamWindowGeometry
 	a.streamer.OnViewerClosed = func(target string) {
 		a.flushStreamWindowGeometry()
@@ -373,6 +400,35 @@ func main() {
 				msg += "\n\n" + logTail
 			}
 			dialog.ShowInformation("Просмотр стрима", msg, a.win)
+		})
+	}
+	a.streamer.OnAudioViewerClosed = func(target string) {
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			a.refreshUserNodeByNick(target)
+		})
+	}
+	a.streamer.OnAudioViewerExit = func(target string, err error, logTail string) {
+		if a.closing.Load() {
+			return
+		}
+		fyne.Do(func() {
+			if a.closing.Load() {
+				return
+			}
+			if err == nil {
+				return
+			}
+			msg := fmt.Sprintf("Прослушивание аудиострима «%s» завершилось с ошибкой: %v", target, err)
+			if logTail != "" {
+				msg += "\n\n" + logTail
+			}
+			dialog.ShowInformation("Аудиотрансляция", msg, a.win)
 		})
 	}
 
@@ -421,6 +477,17 @@ func main() {
 					return
 				}
 				a.handleChatMessage(msg)
+			})
+		},
+		OnSpeakingChange: func(session uint32, speaking bool) {
+			if a.closing.Load() {
+				return
+			}
+			fyne.Do(func() {
+				if a.closing.Load() {
+					return
+				}
+				a.refreshSpeakingRow(session)
 			})
 		},
 		OnChannelCreated: func(channelID uint32, name, password string) {
@@ -614,7 +681,7 @@ func (a *App) refreshLiveIndicators() {
 
 // ---------- Профиль (панель пользователя) ----------
 
-// updateSelfPanel синхронизирует панель профиля и 4 нижние кнопки с состоянием.
+// updateSelfPanel синхронизирует панель профиля и нижние кнопки с состоянием.
 func (a *App) updateSelfPanel() {
 	if a.selfNameLabel == nil {
 		return
@@ -694,6 +761,22 @@ func (a *App) updateSelfPanel() {
 			a.selfStreamBtn.Enable()
 		} else {
 			a.selfStreamBtn.Disable()
+		}
+	}
+
+	// 4. Кнопка отдельной аудиотрансляции.
+	if a.selfAudioStreamBtn != nil {
+		if a.streamingAudio {
+			a.selfAudioStreamBtn.SetIcon("⏹")
+			a.selfAudioStreamBtn.SetActive(true)
+		} else {
+			a.selfAudioStreamBtn.SetIcon("🎵")
+			a.selfAudioStreamBtn.SetActive(false)
+		}
+		if a.connected || a.streamingAudio {
+			a.selfAudioStreamBtn.Enable()
+		} else {
+			a.selfAudioStreamBtn.Disable()
 		}
 	}
 }
@@ -978,15 +1061,24 @@ func (a *App) shutdown() {
 
 	if a.streamer != nil {
 		a.streamer.StopStream()
+		a.streamer.StopAudioStream()
 		a.streamer.StopAllViewers()
+		a.streamer.StopAllAudioViewers()
 	}
 
 	if a.p2p != nil {
 		a.p2p.Stop()
 	}
+	a.torrentMu.Lock()
+	tm := a.torrents
+	a.torrents = nil
+	a.torrentMu.Unlock()
+	if tm != nil {
+		tm.Close()
+	}
 
 	if a.mumble != nil {
-		_ = a.mumble.SetStreamingStatus(false)
+		_ = a.mumble.SetStreamingStates(false, false)
 		a.mumble.Disconnect()
 	}
 

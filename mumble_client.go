@@ -32,16 +32,17 @@ import (
 // RosterUser — снимок состояния пользователя для UI и микшера.
 // Снимок неизменяемый: при каждом событии создаётся новый.
 type RosterUser struct {
-	Session   uint32
-	Name      string
-	ChannelID uint32
-	Comment   string
-	Streaming bool
-	Status    string // "online", "afk", "dnd"
-	SelfMuted bool
-	Muted     bool
-	Deafened  bool
-	IsSelf    bool
+	Session        uint32
+	Name           string
+	ChannelID      uint32
+	Comment        string
+	StreamingVideo bool   // активен видеострим (экран)
+	StreamingAudio bool   // активен отдельный аудиострим
+	Status         string // "online", "afk", "dnd"
+	SelfMuted      bool
+	Muted          bool
+	Deafened       bool
+	IsSelf         bool
 
 	commentHash []byte
 }
@@ -63,7 +64,7 @@ type Roster struct {
 }
 
 // ChatMessage — сообщение текстового чата Mumble.
-// Kind: "text" — обычный текст, "file" — карточка файла/видео.
+// Kind: "text" — обычный текст, "file" — карточка файла/видео/аудио.
 type ChatMessage struct {
 	ID        string
 	ChannelID uint32 // 0 — корневое лобби «В сети»
@@ -78,7 +79,7 @@ type ChatMessage struct {
 
 	// Поля файлового вложения (Kind == "file").
 	FileID   string
-	FileKind string // "video" | "image" | "file"
+	FileKind string // "video" | "image" | "audio" | "file"
 	FileSize int64
 	FileName string
 }
@@ -99,7 +100,19 @@ type MumbleCallbacks struct {
 	// OnChannelCreated вызывается после создания канала на сервере Mumble.
 	// password непустой, если канал создан защищённым паролем.
 	OnChannelCreated func(channelID uint32, name, password string)
+	// OnSpeakingChange вызывается только при смене состояния «говорит/молчит»
+	// для конкретной сессии (false->true и true->false). Вызывается из фоновой горутины.
+	OnSpeakingChange func(session uint32, speaking bool)
 }
+
+const (
+	// speakingTimeout — сколько держится индикатор речи после последнего
+	// ненулевого голосового пакета или кадра захвата микрофона.
+	speakingTimeout = 250 * time.Millisecond
+	// speakingPollInterval — период лёгкой проверки устаревания индикаторов
+	// речи; монитор работает только при активном подключении к Mumble.
+	speakingPollInterval = 100 * time.Millisecond
+)
 
 // outgoingPipe — буфер между аудиопотоком захвата и gumble.AudioOutgoing().
 // Захват никогда не блокируется: при переполнении буфера кадры отбрасываются.
@@ -193,6 +206,9 @@ func (l *mumbleAudioListener) OnAudioStream(e *gumble.AudioStreamEvent) {
 					return
 				}
 				if pkt != nil && len(pkt.AudioBuffer) > 0 {
+					if audioPacketHasSignal(pkt.AudioBuffer) {
+						l.mc.MarkSpeaking(session)
+					}
 					l.mc.audio.AddIncoming(session, pkt.AudioBuffer)
 				}
 			case <-l.stop:
@@ -225,13 +241,14 @@ type MumbleClient struct {
 	connecting bool
 	connected  bool
 
-	// Собственный комментарий профиля: статус и флаг стрима.
-	// commentMu сериализует отправку SetComment, чтобы последний комментарий
-	// всегда отражал актуальную пару (status, streaming).
-	statusMu  sync.Mutex
-	status    string // "online", "afk", "dnd"
-	streaming bool
-	commentMu sync.Mutex
+	// Собственный комментарий профиля: статус и независимые флаги
+	// видео-/аудиотрансляции. commentMu сериализует отправку SetComment,
+	// чтобы последний комментарий всегда отражал актуальное состояние.
+	statusMu       sync.Mutex
+	status         string // "online", "afk", "dnd"
+	streamingVideo bool
+	streamingAudio bool
+	commentMu      sync.Mutex
 
 	outMu    sync.Mutex
 	outgoing *outgoingPipe
@@ -242,6 +259,14 @@ type MumbleClient struct {
 	audioPacketMs      int  // длительность исходящего пакета (10/20/40 мс)
 	forceTCPAudio      bool // голос только поверх TLS/TCP
 	serverMaxBandwidth int  // MaxBandwidth сервера в бит/с; 0 = неизвестно
+
+	// Индикаторы речи участников (по session Mumble). Карты создаются
+	// лениво и очищаются при отключении; монитор устаревания работает
+	// только пока клиент подключён.
+	speakMu      sync.Mutex
+	lastSpoke    map[uint32]time.Time
+	speaking     map[uint32]bool
+	speakingStop chan struct{}
 
 	stateMu             sync.RWMutex
 	roster              *Roster
@@ -395,6 +420,131 @@ func (m *MumbleClient) applyAudioEncoding() {
 // SetCallbacks задаёт обработчики событий. Вызывать до Connect().
 func (m *MumbleClient) SetCallbacks(cb MumbleCallbacks) {
 	m.callbacks = cb
+}
+
+// audioPacketHasSignal сообщает, содержит ли декодированный пакет ненулевые
+// сэмплы (цифровая тишина не должна подсвечивать говорящего).
+func audioPacketHasSignal(samples []int16) bool {
+	for _, s := range samples {
+		if s != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkSpeaking отмечает голосовую активность участника по session.
+// При переходе «молчит -> говорит» вызывает OnSpeakingChange.
+func (m *MumbleClient) MarkSpeaking(session uint32) {
+	if m == nil {
+		return
+	}
+	m.speakMu.Lock()
+	if m.lastSpoke == nil {
+		m.lastSpoke = make(map[uint32]time.Time)
+	}
+	if m.speaking == nil {
+		m.speaking = make(map[uint32]bool)
+	}
+	m.lastSpoke[session] = time.Now()
+	if m.speaking[session] {
+		m.speakMu.Unlock()
+		return
+	}
+	m.speaking[session] = true
+	cb := m.callbacks.OnSpeakingChange
+	m.speakMu.Unlock()
+	if cb != nil {
+		cb(session, true)
+	}
+}
+
+// MarkSelfSpeaking отмечает передачу собственного микрофона для сессии
+// текущего пользователя. Вызывается из аудиопотока захвата.
+func (m *MumbleClient) MarkSelfSpeaking() {
+	if m == nil {
+		return
+	}
+	m.stateMu.RLock()
+	self := m.selfSession
+	m.stateMu.RUnlock()
+	if self != 0 {
+		m.MarkSpeaking(self)
+	}
+}
+
+// IsSpeaking сообщает, говорил ли участник в течение последних 250 мс.
+func (m *MumbleClient) IsSpeaking(session uint32) bool {
+	if m == nil {
+		return false
+	}
+	m.speakMu.Lock()
+	last, ok := m.lastSpoke[session]
+	m.speakMu.Unlock()
+	return ok && time.Since(last) < speakingTimeout
+}
+
+// startSpeakingMonitor запускает проверку устаревания индикаторов речи.
+// Работает только при активном подключении (останавливается в handleDisconnect).
+func (m *MumbleClient) startSpeakingMonitor() {
+	m.speakMu.Lock()
+	if m.speakingStop != nil {
+		close(m.speakingStop)
+	}
+	m.lastSpoke = make(map[uint32]time.Time)
+	m.speaking = make(map[uint32]bool)
+	stop := make(chan struct{})
+	m.speakingStop = stop
+	m.speakMu.Unlock()
+	go m.speakingLoop(stop)
+}
+
+func (m *MumbleClient) stopSpeakingMonitor() {
+	m.speakMu.Lock()
+	if m.speakingStop != nil {
+		close(m.speakingStop)
+		m.speakingStop = nil
+	}
+	m.lastSpoke = nil
+	m.speaking = nil
+	m.speakMu.Unlock()
+}
+
+func (m *MumbleClient) speakingLoop(stop <-chan struct{}) {
+	ticker := time.NewTicker(speakingPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-ticker.C:
+			m.expireSpeaking(now)
+		}
+	}
+}
+
+// expireSpeaking снимает индикатор речи с участников, у которых истекло
+// 250 мс с последней голосовой активности, и уведомляет UI о переходе.
+func (m *MumbleClient) expireSpeaking(now time.Time) {
+	var expiredBuf [8]uint32
+	expired := expiredBuf[:0]
+	m.speakMu.Lock()
+	for session := range m.speaking {
+		last, ok := m.lastSpoke[session]
+		if ok && now.Sub(last) < speakingTimeout {
+			continue
+		}
+		delete(m.speaking, session)
+		delete(m.lastSpoke, session)
+		expired = append(expired, session)
+	}
+	cb := m.callbacks.OnSpeakingChange
+	m.speakMu.Unlock()
+	if cb != nil {
+		for _, session := range expired {
+			cb(session, false)
+		}
+	}
 }
 
 func (m *MumbleClient) tokensSnapshot() []string {
@@ -867,8 +1017,10 @@ func (m *MumbleClient) SendChannelMessageTo(channelID uint32, text string) error
 }
 
 // selfComment формирует комментарий профиля: "[STATUS:ONLINE]" / "[STATUS:AFK]" /
-// "[STATUS:DND]", а при активном стриме добавляет через пробел " [STREAM]".
-func selfComment(status string, streaming bool) string {
+// "[STATUS:DND]" и независимые флаги "[STREAM]" (видео) и "[STREAM:AUDIO]"
+// (аудио). Старый маркер [STREAM] сохранён для совместимости с прежними
+// клиентами Bunker.
+func selfComment(status string, streamingVideo, streamingAudio bool) string {
 	code := "ONLINE"
 	switch normalizeUserStatus(status) {
 	case UserStatusAFK:
@@ -877,10 +1029,21 @@ func selfComment(status string, streaming bool) string {
 		code = "DND"
 	}
 	comment := "[STATUS:" + code + "]"
-	if streaming {
+	if streamingVideo {
 		comment += " [STREAM]"
 	}
+	if streamingAudio {
+		comment += " [STREAM:AUDIO]"
+	}
 	return comment
+}
+
+// streamFlagsFromComment извлекает независимые флаги видео- и аудиотрансляции
+// из комментария Mumble. Старый [STREAM] без суффикса считается видеостримом.
+func streamFlagsFromComment(comment string) (video, audio bool) {
+	video = strings.Contains(comment, "[STREAM]") || strings.Contains(comment, "[STREAM:VIDEO]")
+	audio = strings.Contains(comment, "[STREAM:AUDIO]")
+	return video, audio
 }
 
 // statusFromComment извлекает пользовательский статус из комментария Mumble.
@@ -910,7 +1073,7 @@ func (m *MumbleClient) syncSelfComment() error {
 	defer m.commentMu.Unlock()
 
 	m.statusMu.Lock()
-	comment := selfComment(m.status, m.streaming)
+	comment := selfComment(m.status, m.streamingVideo, m.streamingAudio)
 	m.statusMu.Unlock()
 
 	c.Do(func() {
@@ -921,11 +1084,30 @@ func (m *MumbleClient) syncSelfComment() error {
 	return nil
 }
 
-// SetStreamingStatus включает/выключает флаг стрима "[STREAM]" в комментарии
-// профиля (с сохранением текущего пользовательского статуса).
+// SetStreamingStatus включает/выключает флаг видеострима "[STREAM]" в
+// комментарии профиля (с сохранением статуса и флага аудиотрансляции).
 func (m *MumbleClient) SetStreamingStatus(active bool) error {
 	m.statusMu.Lock()
-	m.streaming = active
+	m.streamingVideo = active
+	m.statusMu.Unlock()
+	return m.syncSelfComment()
+}
+
+// SetAudioStreamingStatus включает/выключает флаг аудиотрансляции
+// "[STREAM:AUDIO]" в комментарии профиля.
+func (m *MumbleClient) SetAudioStreamingStatus(active bool) error {
+	m.statusMu.Lock()
+	m.streamingAudio = active
+	m.statusMu.Unlock()
+	return m.syncSelfComment()
+}
+
+// SetStreamingStates атомарно применяет оба флага трансляции и отправляет
+// актуальный комментарий профиля.
+func (m *MumbleClient) SetStreamingStates(video, audio bool) error {
+	m.statusMu.Lock()
+	m.streamingVideo = video
+	m.streamingAudio = audio
 	m.statusMu.Unlock()
 	return m.syncSelfComment()
 }
@@ -1028,11 +1210,13 @@ func (m *MumbleClient) handleConnect(e *gumble.ConnectEvent) {
 	// канал, если он существует (после сетевого обрыва и переподключения).
 	m.restoreLastChannel(e.Client)
 	m.syncOutgoing()
+	m.startSpeakingMonitor()
 	m.notifyConnection(true, "")
 }
 
 func (m *MumbleClient) handleDisconnect(e *gumble.DisconnectEvent, al *mumbleAudioListener) {
 	al.Stop()
+	m.stopSpeakingMonitor()
 
 	m.mu.Lock()
 	if m.client == e.Client {
@@ -1181,6 +1365,9 @@ func fileKindForName(name string) string {
 		return "video"
 	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
 		return "image"
+	case ".mp3", ".wav", ".flac", ".ogg", ".oga", ".opus",
+		".m4a", ".aac", ".wma", ".aiff", ".aif", ".ape":
+		return "audio"
 	default:
 		return "file"
 	}
@@ -1311,7 +1498,7 @@ func (m *MumbleClient) rebuildRoster(c *gumble.Client) {
 	}
 
 	// Пользователям, у которых комментарий пришёл только хэшем, запрашиваем текст.
-	// Так мы узнаём статус "[STREAM]" у других участников.
+	// Так мы узнаём статусы "[STREAM]" и "[STREAM:AUDIO]" у других участников.
 	var request []uint32
 	for sess, u := range r.Users {
 		if u.Comment == "" && len(u.commentHash) > 0 {
@@ -1575,18 +1762,20 @@ func buildRoster(c *gumble.Client) *Roster {
 			if u == nil {
 				continue
 			}
+			streamingVideo, streamingAudio := streamFlagsFromComment(u.Comment)
 			ru := RosterUser{
-				Session:     u.Session,
-				Name:        u.Name,
-				ChannelID:   ch.ID,
-				Comment:     u.Comment,
-				Streaming:   strings.Contains(u.Comment, "[STREAM]"),
-				Status:      statusFromComment(u.Comment),
-				SelfMuted:   u.SelfMuted,
-				Muted:       u.Muted,
-				Deafened:    u.Deafened,
-				IsSelf:      u.Session == selfSession,
-				commentHash: append([]byte(nil), u.CommentHash...),
+				Session:        u.Session,
+				Name:           u.Name,
+				ChannelID:      ch.ID,
+				Comment:        u.Comment,
+				StreamingVideo: streamingVideo,
+				StreamingAudio: streamingAudio,
+				Status:         statusFromComment(u.Comment),
+				SelfMuted:      u.SelfMuted,
+				Muted:          u.Muted,
+				Deafened:       u.Deafened,
+				IsSelf:         u.Session == selfSession,
+				commentHash:    append([]byte(nil), u.CommentHash...),
 			}
 			list = append(list, ru)
 			r.Users[ru.Session] = ru

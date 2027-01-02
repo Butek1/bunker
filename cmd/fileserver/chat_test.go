@@ -173,6 +173,38 @@ func TestMessagesIsolationDedupeAndPersistence(t *testing.T) {
 	}
 }
 
+func TestAudioFileMessageRoundTrip(t *testing.T) {
+	_, _, ts := newChatTestServer(t)
+	now := time.Now().UTC()
+	for _, msg := range []ChannelMessage{
+		{ID: "audio-1", ChannelID: 5, Sender: "Alice", Kind: "audio",
+			FileID: "audiofile1", FileKind: "", FileName: "song.mp3", Time: now},
+		{ID: "audio-2", ChannelID: 5, Sender: "Bob", Kind: "file",
+			FileID: "audiofile2", FileKind: "audio", FileName: "voice.ogg", Time: now.Add(time.Second)},
+	} {
+		if code, data := chatRequest(t, ts, http.MethodPost, "/api/messages?channel=5", msg, nil); code != http.StatusOK {
+			t.Fatalf("POST %s: %d %s", msg.ID, code, data)
+		}
+	}
+	code, data := chatRequest(t, ts, http.MethodGet, "/api/messages?channel=5", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET messages: %d %s", code, data)
+	}
+	var got []ChannelMessage
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, data)
+	}
+	if len(got) != 2 {
+		t.Fatalf("ожидалось 2 аудиосообщения, получено %d: %+v", len(got), got)
+	}
+	if got[0].Kind != "audio" || got[0].FileKind != "audio" {
+		t.Fatalf("Kind=audio должен сохранить FileKind=audio: %+v", got[0])
+	}
+	if got[1].Kind != "file" || got[1].FileKind != "audio" {
+		t.Fatalf("Kind=file с FileKind=audio изменён: %+v", got[1])
+	}
+}
+
 func TestMessageEditDeleteAndETag(t *testing.T) {
 	srv, base, ts := newChatTestServer(t)
 	srv.users = map[string]*serverUser{
@@ -396,6 +428,139 @@ func TestDeleteFileAndFileMessageAuthorOnly(t *testing.T) {
 		"ID": "fmsg2", "Text": "x",
 	}, bob); code != http.StatusNotFound {
 		t.Fatalf("PATCH удалённого сообщения: ожидался 404, получен %d", code)
+	}
+}
+
+func TestClearStorageRemovesFileMessages(t *testing.T) {
+	api := newWatchPartyTestAPI(t)
+	srv := api.srv
+	meta := api.upload("/api/upload?name=movie.mp4&channel=7&sender=user1", []byte("video-data"))
+
+	now := time.Now().UTC()
+	for _, msg := range []ChannelMessage{
+		{ID: "txt-clear", ChannelID: 7, Sender: "user1", Kind: "text", Text: "привет", Time: now},
+		{ID: "file-clear", ChannelID: 7, Sender: "user1", Kind: "file", FileID: meta.ID,
+			FileKind: "video", FileName: "movie.mp4", Time: now.Add(time.Second)},
+	} {
+		if status, data := api.request(http.MethodPost, "/api/messages?channel=7", msg); status != http.StatusOK {
+			t.Fatalf("POST message %s: status=%d body=%s", msg.ID, status, data)
+		}
+	}
+	getMessages := func() []ChannelMessage {
+		t.Helper()
+		status, data := api.request(http.MethodGet, "/api/messages?channel=7", nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET messages: status=%d body=%s", status, data)
+		}
+		var msgs []ChannelMessage
+		if err := json.Unmarshal(data, &msgs); err != nil {
+			t.Fatalf("decode messages: %v (%s)", err, data)
+		}
+		return msgs
+	}
+	if got := getMessages(); len(got) != 2 {
+		t.Fatalf("до очистки ожидалось 2 сообщения, получено %d: %+v", len(got), got)
+	}
+
+	if removed := srv.clearStorage(); removed != 1 {
+		t.Fatalf("clearStorage должен вернуть 1 файл, получено %d", removed)
+	}
+	got := getMessages()
+	if len(got) != 1 || got[0].ID != "txt-clear" || got[0].Text != "привет" {
+		t.Fatalf("после clear в чате не должно быть карточки файла: %+v", got)
+	}
+	persistedPath := filepath.Join(srv.stateDir(), "messages", "7.json")
+	raw, err := os.ReadFile(persistedPath)
+	if err != nil {
+		t.Fatalf("чтение истории на диске: %v", err)
+	}
+	var persisted []ChannelMessage
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatalf("decode persisted: %v", err)
+	}
+	if len(persisted) != 1 || persisted[0].ID != "txt-clear" {
+		t.Fatalf("на диске осталась карточка файла: %+v", persisted)
+	}
+}
+
+func TestReconcileAndDeletePurgeFileMessages(t *testing.T) {
+	api := newWatchPartyTestAPI(t)
+	srv := api.srv
+	keep := api.upload("/api/upload?name=keep.mp4&channel=7&sender=user1", []byte("keep"))
+	drop := api.upload("/api/upload?name=drop.mp4&channel=7&sender=user1", []byte("drop"))
+
+	now := time.Now().UTC()
+	// Старая осиротевшая карточка на диске, как после очистки старой версией сервера.
+	msgDir := filepath.Join(srv.stateDir(), "messages")
+	if err := os.MkdirAll(msgDir, 0o755); err != nil {
+		t.Fatalf("mkdir messages: %v", err)
+	}
+	stale := []ChannelMessage{
+		{ID: "stale-file", ChannelID: 9, Sender: "user1", Kind: "file",
+			FileID: "deleted-long-ago", FileName: "old.mp4", Time: now},
+		{ID: "text-9", ChannelID: 9, Sender: "user1", Kind: "text", Text: "остаётся", Time: now.Add(time.Second)},
+	}
+	encoded, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatalf("marshal stale: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(msgDir, "9.json"), encoded, 0o644); err != nil {
+		t.Fatalf("write stale messages: %v", err)
+	}
+
+	if removed := srv.reconcileFileMessages(); removed != 1 {
+		t.Fatalf("reconcileFileMessages должен удалить 1 сообщение, удалено %d", removed)
+	}
+	status, data := api.request(http.MethodGet, "/api/messages?channel=9", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET channel 9: status=%d body=%s", status, data)
+	}
+	var got []ChannelMessage
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("decode channel 9: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "text-9" {
+		t.Fatalf("после reconcile в канале 9: %+v", got)
+	}
+
+	for i, meta := range []FileMeta{keep, drop} {
+		msg := ChannelMessage{
+			ID: "file-msg-" + meta.ID, ChannelID: 7, Sender: "user1", Kind: "file",
+			FileID: meta.ID, FileKind: "video", FileName: meta.Name,
+			Time: now.Add(time.Duration(i+1) * time.Second),
+		}
+		if status, data := api.request(http.MethodPost, "/api/messages?channel=7", msg); status != http.StatusOK {
+			t.Fatalf("POST file message: status=%d body=%s", status, data)
+		}
+	}
+	if !srv.deleteFileByID(drop.ID) {
+		t.Fatal("deleteFileByID не нашёл файл")
+	}
+	status, data = api.request(http.MethodGet, "/api/messages?channel=7", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET channel 7: status=%d body=%s", status, data)
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("decode channel 7: %v", err)
+	}
+	if len(got) != 1 || got[0].FileID != keep.ID {
+		t.Fatalf("после удаления drop в канале осталась неверная история: %+v", got)
+	}
+
+	// cleanup по TTL тоже убирает карточку удалённого файла.
+	srv.mu.Lock()
+	srv.files[keep.ID].CreatedAt = time.Now().UTC().Add(-2 * time.Hour)
+	srv.mu.Unlock()
+	srv.cleanup()
+	status, data = api.request(http.MethodGet, "/api/messages?channel=7", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET channel 7 после cleanup: status=%d body=%s", status, data)
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("decode channel 7 after cleanup: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("после cleanup карточки файлов должны быть удалены: %+v", got)
 	}
 }
 

@@ -2182,31 +2182,70 @@ func (p *P2PManager) handleSeedChunk(w http.ResponseWriter, r *http.Request) {
 
 // ---------- API FileServer ----------
 
+// WatchPartySourceInfo — общий источник видео комнаты Watch Party.
+// Локальные пути участников на сервер не передаются.
+type WatchPartySourceInfo struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // direct, torrent, magnet
+	URL     string `json:"url"`
+	Name    string `json:"name,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	AddedBy string `json:"added_by,omitempty"`
+}
+
 // WatchPartyMemberInfo — состояние участника Watch Party в ответе сервера.
 type WatchPartyMemberInfo struct {
 	Nick     string `json:"nick"`
 	Progress int    `json:"progress"`
 	Ready    bool   `json:"ready"`
+	Source   string `json:"source,omitempty"`
+	State    string `json:"state,omitempty"`
+	Buffer   int    `json:"buffer,omitempty"`
 }
 
 // WatchPartySnapshot — снимок состояния Watch Party с FileServer.
 type WatchPartySnapshot struct {
-	Active   bool                            `json:"active"`
-	Host     string                          `json:"host"`
-	Playing  bool                            `json:"playing"`
-	Position float64                         `json:"position"`
-	Speed    float64                         `json:"speed"`
-	Seq      int64                           `json:"seq"`
-	Members  map[string]WatchPartyMemberInfo `json:"members"`
+	Active      bool                            `json:"active"`
+	Host        string                          `json:"host"`
+	Playing     bool                            `json:"playing"`
+	Position    float64                         `json:"position"`
+	Speed       float64                         `json:"speed"`
+	Seq         int64                           `json:"seq"`
+	FreeControl bool                            `json:"free_control"`
+	Members     map[string]WatchPartyMemberInfo `json:"members"`
+	Sources     []WatchPartySourceInfo          `json:"sources,omitempty"`
 }
 
 // WatchPartyRequest — тело POST /api/wp/{id}.
 type WatchPartyRequest struct {
-	Nick     string  `json:"nick"`
-	Action   string  `json:"action"`
-	Progress int     `json:"progress"`
-	Position float64 `json:"position"`
-	Speed    float64 `json:"speed"`
+	Nick        string                `json:"nick"`
+	Action      string                `json:"action"`
+	Progress    int                   `json:"progress"`
+	Position    float64               `json:"position"`
+	Speed       float64               `json:"speed"`
+	Source      string                `json:"source,omitempty"`
+	State       string                `json:"state,omitempty"`
+	Buffer      int                   `json:"buffer,omitempty"`
+	SourceInfo  *WatchPartySourceInfo `json:"source_info,omitempty"`
+	SourceID    string                `json:"source_id,omitempty"`
+	FreeControl *bool                 `json:"free_control,omitempty"`
+}
+
+// WatchPartyHTTPError — HTTP-ошибка FileServer при работе Watch Party.
+type WatchPartyHTTPError struct {
+	StatusCode int
+	Status     string
+	Body       string
+}
+
+func (e *WatchPartyHTTPError) Error() string {
+	if e == nil {
+		return "ошибка Watch Party"
+	}
+	if e.Body != "" {
+		return fmt.Sprintf("сервер файлов ответил %s: %s", e.Status, e.Body)
+	}
+	return fmt.Sprintf("сервер файлов ответил %s", e.Status)
 }
 
 func (p *P2PManager) watchPartyRequest(method, fileID string, body *WatchPartyRequest) (WatchPartySnapshot, error) {
@@ -2250,7 +2289,11 @@ func (p *P2PManager) watchPartyRequest(method, fileID string, body *WatchPartyRe
 			p.notifyUnauthorized()
 		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return snap, fmt.Errorf("сервер файлов ответил %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return snap, &WatchPartyHTTPError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Body:       strings.TrimSpace(string(msg)),
+		}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&snap); err != nil {
 		return snap, fmt.Errorf("некорректный ответ Watch Party: %w", err)

@@ -3,9 +3,119 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"layeh.com/gumble/gumble"
 )
+
+func TestIsSpeakingAndDecayTimeout(t *testing.T) {
+	mc := NewMumbleClient(NewAudioEngine())
+	const session uint32 = 42
+
+	if mc.IsSpeaking(session) {
+		t.Fatal("неизвестная сессия не должна считаться говорящей")
+	}
+	mc.MarkSpeaking(session)
+	if !mc.IsSpeaking(session) {
+		t.Fatal("после MarkSpeaking сессия должна считаться говорящей")
+	}
+	time.Sleep(speakingTimeout + 30*time.Millisecond)
+	if mc.IsSpeaking(session) {
+		t.Fatalf("индикатор речи должен погаснуть через %v", speakingTimeout)
+	}
+}
+
+func TestSpeakingTransitionsOnly(t *testing.T) {
+	mc := NewMumbleClient(NewAudioEngine())
+	type event struct {
+		session  uint32
+		speaking bool
+	}
+	var events []event
+	mc.SetCallbacks(MumbleCallbacks{
+		OnSpeakingChange: func(session uint32, speaking bool) {
+			events = append(events, event{session, speaking})
+		},
+	})
+
+	mc.MarkSpeaking(7)
+	mc.MarkSpeaking(7)
+	if len(events) != 1 || events[0] != (event{7, true}) {
+		t.Fatalf("ожидался один переход true, получено %+v", events)
+	}
+	mc.expireSpeaking(time.Now().Add(speakingTimeout + time.Millisecond))
+	if len(events) != 2 || events[1] != (event{7, false}) {
+		t.Fatalf("ожидался переход false при истечении таймаута, получено %+v", events)
+	}
+}
+
+func TestAudioPacketHasSignal(t *testing.T) {
+	if audioPacketHasSignal(nil) || audioPacketHasSignal([]int16{0, 0, 0}) {
+		t.Fatal("цифровая тишина не должна считаться голосовой активностью")
+	}
+	if !audioPacketHasSignal([]int16{0, 1, 0}) {
+		t.Fatal("ненулевой пакет должен считаться голосовой активностью")
+	}
+}
+
+func TestFileKindForNameAudio(t *testing.T) {
+	audioExts := []string{
+		".mp3", ".wav", ".flac", ".ogg", ".oga", ".opus",
+		".m4a", ".aac", ".wma", ".aiff", ".aif", ".ape",
+	}
+	for _, ext := range audioExts {
+		if got := fileKindForName("track" + ext); got != "audio" {
+			t.Errorf("fileKindForName(track%s) = %q, ожидалось audio", ext, got)
+		}
+		if got := fileKindForName("TRACK" + strings.ToUpper(ext)); got != "audio" {
+			t.Errorf("fileKindForName(TRACK%s) = %q, ожидалось audio", strings.ToUpper(ext), got)
+		}
+	}
+	if got := fileKindForName("movie.mp4"); got != "video" {
+		t.Fatalf("video распознан неверно: %q", got)
+	}
+	if got := fileKindForName("cover.png"); got != "image" {
+		t.Fatalf("image распознан неверно: %q", got)
+	}
+	if got := fileKindForName("document.pdf"); got != "file" {
+		t.Fatalf("обычный файл распознан неверно: %q", got)
+	}
+}
+
+func TestStreamingStatusCommentAndParsing(t *testing.T) {
+	if got := selfComment(UserStatusOnline, false, false); got != "[STATUS:ONLINE]" {
+		t.Fatalf("пустой комментарий: %q", got)
+	}
+	if got := selfComment(UserStatusDND, true, false); got != "[STATUS:DND] [STREAM]" {
+		t.Fatalf("видеофлаг: %q", got)
+	}
+	if got := selfComment(UserStatusAFK, false, true); got != "[STATUS:AFK] [STREAM:AUDIO]" {
+		t.Fatalf("аудиофлаг: %q", got)
+	}
+	both := selfComment(UserStatusOnline, true, true)
+	if both != "[STATUS:ONLINE] [STREAM] [STREAM:AUDIO]" {
+		t.Fatalf("оба флага: %q", both)
+	}
+
+	cases := []struct {
+		comment string
+		video   bool
+		audio   bool
+	}{
+		{"[STATUS:ONLINE]", false, false},
+		{"[STATUS:ONLINE] [STREAM]", true, false},
+		{"[STATUS:ONLINE] [STREAM:AUDIO]", false, true},
+		{both, true, true},
+		{"старый [STREAM:VIDEO] и [STREAM:AUDIO]", true, true},
+	}
+	for _, tc := range cases {
+		video, audio := streamFlagsFromComment(tc.comment)
+		if video != tc.video || audio != tc.audio {
+			t.Errorf("streamFlagsFromComment(%q) = (%v, %v), ожидалось (%v, %v)",
+				tc.comment, video, audio, tc.video, tc.audio)
+		}
+	}
+}
 
 func TestFindChannelForRestore(t *testing.T) {
 	root := &gumble.Channel{ID: 0, Name: "Root"}

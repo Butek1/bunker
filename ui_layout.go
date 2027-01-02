@@ -80,8 +80,8 @@ func (a *App) buildSidebar() fyne.CanvasObject {
 			row.app = a
 			row.tree = a.tree
 			row.uid = uid
-			text, dotColor, showDot := a.nodeRowData(uid)
-			row.SetRow(text, dotColor, showDot)
+			text, dotColor, showDot, speaking := a.nodeRowData(uid)
+			row.SetRow(text, dotColor, showDot, speaking)
 		},
 	)
 	a.tree.OnSelected = func(uid widget.TreeNodeID) {
@@ -109,7 +109,7 @@ func (a *App) buildSidebar() fyne.CanvasObject {
 }
 
 // buildUserPanel строит нижнюю панель профиля (#232428):
-// верхний ряд — аватар, ник и статус; нижний ряд — 4 крупные кнопки управления.
+// верхний ряд — аватар, ник и статус; нижний ряд — 5 крупных кнопок управления.
 func (a *App) buildUserPanel() fyne.CanvasObject {
 	a.selfAvatar = newAvatarWidget(initialsOf(a.cfg.Nickname), 42, true)
 	a.selfAvatar.SetStatus(a.cfg.UserStatus)
@@ -135,17 +135,20 @@ func (a *App) buildUserPanel() fyne.CanvasObject {
 		a.showQuickNickDialog()
 	})
 
-	// Нижний ряд: 4 крупные кнопки (высота 40px, размер иконки 20px).
+	// Нижний ряд: 5 крупных кнопок (высота 40px, размер иконки 20px).
 	a.selfMuteBtn = newActionIconBtn("🎤", 40, 20, func() { a.toggleSelfMute() })
 	a.selfDeafenBtn = newActionIconBtn("🎧", 40, 20, func() { a.toggleSelfDeafen() })
 	a.selfStreamBtn = newActionIconBtn("🖥", 40, 20, func() { a.toggleStream() })
 	a.selfStreamBtn.Disable()
+	a.selfAudioStreamBtn = newActionIconBtn("🎵", 40, 20, func() { a.toggleAudioStream() })
+	a.selfAudioStreamBtn.Disable()
 	a.settingsBtn = newActionIconBtn("⚙", 40, 20, func() { a.openSettings("") })
 
-	buttonsRow := container.NewGridWithColumns(4,
+	buttonsRow := container.NewGridWithColumns(5,
 		a.selfMuteBtn,
 		a.selfDeafenBtn,
 		a.selfStreamBtn,
+		a.selfAudioStreamBtn,
 		a.settingsBtn,
 	)
 
@@ -182,17 +185,23 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 		container.NewBorder(nil, nil, nil, connectBox, container.NewVBox(a.serverNameLabel, a.serverAddrLabel)),
 	))
 
-	// Карточка трансляции экрана.
+	// Карточка трансляции экрана и отдельной аудиотрансляции.
 	a.streamStatusLabel = mutedLabel("Стрим не запущен")
 	a.streamStatusLabel.Wrapping = fyne.TextWrapWord
 	a.streamBtn = widget.NewButton("Начать стрим экрана", func() { a.toggleStream() })
 	a.streamBtn.Importance = widget.HighImportance
+	a.audioStreamStatusLabel = mutedLabel("Аудиотрансляция не запущена")
+	a.audioStreamStatusLabel.Wrapping = fyne.TextWrapWord
+	a.audioStreamBtn = widget.NewButton("Начать аудиотрансляцию", func() { a.toggleAudioStream() })
+	a.audioStreamBtn.Importance = widget.HighImportance
 	a.streamSettingsBtn = widget.NewButton("⚙ Настройки стрима", func() { a.openSettings("stream") })
 	a.streamSettingsBtn.Importance = widget.LowImportance
 	streamCard := makeCard(container.NewVBox(
-		cardTitle("Трансляция экрана"),
+		cardTitle("Трансляции"),
 		a.streamStatusLabel,
 		a.streamBtn,
+		a.audioStreamStatusLabel,
+		a.audioStreamBtn,
 		a.streamSettingsBtn,
 	))
 
@@ -210,13 +219,20 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 	a.selUserLabel.Truncation = fyne.TextTruncateEllipsis
 	a.muteBtn = widget.NewButton("Заглушить", func() { a.toggleMuteSelected() })
 	a.muteBtn.Importance = widget.MediumImportance
-	a.watchBtn = widget.NewButton("Смотреть стрим экрана", func() {
+	a.watchBtn = widget.NewButton("Смотреть видео", func() {
 		if a.selectedUser != nil {
-			a.watchStream(a.selectedUser.Name)
+			a.toggleWatchStream(a.selectedUser.Name)
 		}
 	})
 	a.watchBtn.Importance = widget.HighImportance
 	a.watchBtn.Disable()
+	a.listenBtn = widget.NewButton("Слушать аудиострим", func() {
+		if a.selectedUser != nil {
+			a.toggleListenAudio(a.selectedUser.Name)
+		}
+	})
+	a.listenBtn.Importance = widget.HighImportance
+	a.listenBtn.Disable()
 
 	a.volLabel = widget.NewLabel("Громкость: 100%")
 	a.volSlider = widget.NewSlider(0, 200)
@@ -234,6 +250,7 @@ func (a *App) buildWorkspace() fyne.CanvasObject {
 		a.volSlider,
 		a.muteBtn,
 		a.watchBtn,
+		a.listenBtn,
 	)
 
 	a.selHint = mutedLabel("")
@@ -351,7 +368,7 @@ func (a *App) updateStatus() {
 	a.statusLabel.Refresh()
 }
 
-// updateStreamUI синхронизирует кнопки и подпись трансляции экрана.
+// updateStreamUI синхронизирует кнопки и подписи трансляции экрана и аудио.
 func (a *App) updateStreamUI() {
 	if a.streamBtn == nil {
 		return
@@ -370,6 +387,23 @@ func (a *App) updateStreamUI() {
 		a.streamStatusLabel.SetText("Стрим не запущен")
 	}
 	a.streamBtn.Refresh()
+
+	if a.audioStreamBtn != nil {
+		if a.streamingAudio {
+			a.audioStreamBtn.SetText("Остановить аудиотрансляцию")
+			a.audioStreamBtn.Importance = widget.DangerImportance
+			txt := "● Аудио: " + a.audioStreamURL
+			if !a.connected {
+				txt += "  (Mumble не подключён — друзья не видят статус)"
+			}
+			a.audioStreamStatusLabel.SetText(txt)
+		} else {
+			a.audioStreamBtn.SetText("Начать аудиотрансляцию")
+			a.audioStreamBtn.Importance = widget.HighImportance
+			a.audioStreamStatusLabel.SetText("Аудиотрансляция не запущена")
+		}
+		a.audioStreamBtn.Refresh()
+	}
 	a.updateSelfPanel()
 }
 
@@ -393,11 +427,31 @@ func (a *App) updateUserControls() {
 	a.selAvatar.SetInitials(initialsOf(u.Name))
 	a.selAvatar.SetOnline(true)
 	a.selAvatar.SetStatus(u.Status)
-	if u.Streaming {
+	watching := a.streamer != nil && a.streamer.IsWatching(u.Name)
+	if watching {
+		a.watchBtn.SetText("Закрыть видео")
+	} else {
+		a.watchBtn.SetText("Смотреть видео")
+	}
+	if u.StreamingVideo || watching {
 		a.watchBtn.Enable()
 	} else {
 		a.watchBtn.Disable()
 	}
+	a.watchBtn.Refresh()
+
+	listening := a.streamer != nil && a.streamer.IsListeningAudio(u.Name)
+	if listening {
+		a.listenBtn.SetText("Остановить прослушивание")
+	} else {
+		a.listenBtn.SetText("Слушать аудиострим")
+	}
+	if u.StreamingAudio || listening {
+		a.listenBtn.Enable()
+	} else {
+		a.listenBtn.Disable()
+	}
+	a.listenBtn.Refresh()
 	a.muteBtn.Refresh()
 }
 

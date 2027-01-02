@@ -138,12 +138,11 @@ func mediaHostPort(mediaIP string) string {
 	return net.JoinHostPort(h, "8554")
 }
 
-// screenStreamURL строит RTSP-адрес трансляции экрана пользователя.
+// mediaStreamURL строит RTSP-адрес потока MediaMTX с указанным путём.
 // auth в формате "user:pass"; пустая строка — без авторизации.
-func screenStreamURL(mediaIP, nick, auth string) string {
+func mediaStreamURL(mediaIP, streamPath, auth string) string {
 	host := mediaHostPort(mediaIP)
-	nick = strings.TrimSpace(nick)
-	path := url.PathEscape(nick) + "_screen"
+	streamPath = strings.TrimPrefix(streamPath, "/")
 
 	userinfo := ""
 	auth = strings.TrimSpace(auth)
@@ -154,12 +153,37 @@ func screenStreamURL(mediaIP, nick, auth string) string {
 			userinfo = url.User(auth).String() + "@"
 		}
 	}
-	return fmt.Sprintf("rtsp://%s%s/%s", userinfo, host, path)
+	return fmt.Sprintf("rtsp://%s%s/%s", userinfo, host, streamPath)
+}
+
+// videoStreamPath возвращает путь видеострима пользователя в MediaMTX.
+func videoStreamPath(nick string) string {
+	return url.PathEscape(strings.TrimSpace(nick)) + "_screen"
+}
+
+// audioStreamPath возвращает путь аудиотрансляции пользователя в MediaMTX.
+func audioStreamPath(nick string) string {
+	return url.PathEscape(strings.TrimSpace(nick)) + "_audio"
+}
+
+// screenStreamURL строит RTSP-адрес трансляции экрана пользователя.
+func screenStreamURL(mediaIP, nick, auth string) string {
+	return mediaStreamURL(mediaIP, videoStreamPath(nick), auth)
 }
 
 // screenStreamDisplayURL — тот же адрес, но без логина/пароля: для интерфейса.
 func screenStreamDisplayURL(mediaIP, nick string) string {
 	return screenStreamURL(mediaIP, nick, "")
+}
+
+// audioStreamURL строит RTSP-адрес отдельной аудиотрансляции пользователя.
+func audioStreamURL(mediaIP, nick, auth string) string {
+	return mediaStreamURL(mediaIP, audioStreamPath(nick), auth)
+}
+
+// audioStreamDisplayURL — адрес аудиопотока без логина/пароля для интерфейса.
+func audioStreamDisplayURL(mediaIP, nick string) string {
+	return audioStreamURL(mediaIP, nick, "")
 }
 
 func clampInt(v, lo, hi int) int {
@@ -195,21 +219,114 @@ func evenFloor(v int) int {
 	return v &^ 1
 }
 
+// AudioStreamSettings — параметры запуска отдельной аудиотрансляции.
+type AudioStreamSettings struct {
+	Device    string // имя dshow-устройства захвата звука
+	MediaIP   string
+	MediaAuth string // "user:pass" для MediaMTX, пусто — без авторизации
+	Nick      string
+}
+
+const audioStreamBitrateKbps = 128
+
+// buildAudioFFmpegArgs собирает аргументы ffmpeg для захвата только звука
+// с dshow-устройства и публикации в MediaMTX по RTSP.
+func buildAudioFFmpegArgs(s AudioStreamSettings) (args []string, target string, err error) {
+	device := strings.TrimSpace(s.Device)
+	if device == "" {
+		return nil, "", errors.New("не выбрано устройство захвата звука")
+	}
+	nick := strings.TrimSpace(s.Nick)
+	if nick == "" {
+		return nil, "", errors.New("не указан ник для аудиотрансляции")
+	}
+	target = audioStreamURL(s.MediaIP, nick, s.MediaAuth)
+	args = []string{
+		"-hide_banner",
+		"-loglevel", "warning",
+		"-f", "dshow",
+		"-i", "audio=" + device,
+		"-vn",
+		"-c:a", "aac",
+		"-b:a", strconv.Itoa(audioStreamBitrateKbps) + "k",
+		"-ar", "48000",
+		"-ac", "2",
+		"-f", "rtsp",
+		"-rtsp_transport", "tcp",
+		target,
+	}
+	return args, target, nil
+}
+
 // StreamSettings — параметры запуска трансляции экрана.
 type StreamSettings struct {
-	FPS         int
-	Bitrate     int
-	Encoder     string
-	Resolution  string // "auto" или "1920x1080"/"1600x900"/"1280x720"
-	Source      string // "desktop", "monitor:<index>" или "window:<заголовок>"
-	AudioDevice string // имя dshow-устройства захвата звука; пусто — без звука
-	MediaIP     string
-	MediaAuth   string // "user:pass" для MediaMTX, пусто — без авторизации
-	Nick        string
+	FPS                int
+	Bitrate            int
+	Encoder            string
+	Resolution         string // "auto" или "1920x1080"/"1600x900"/"1280x720"
+	Source             string // "desktop", "monitor:<index>" или "window:<заголовок>"
+	AudioDevice        string // имя dshow-устройства захвата звука; пусто — без звука
+	CaptureWindowAudio bool   // захватывать звук выбранного окна через WASAPI Process Loopback
+	WindowAudioPipe    string // внутренний путь named pipe с PCM (заполняется Streamer)
+	MediaIP            string
+	MediaAuth          string // "user:pass" для MediaMTX, пусто — без авторизации
+	Nick               string
 }
 
 // captureWindowLookup используется buildFFmpegArgs и подменяется в тестах.
 var captureWindowLookup = findCaptureWindowGeometry
+
+// captureWindowPIDLookup ищет PID процесса окна по заголовку; подменяется в тестах.
+var captureWindowPIDLookup = findWindowPIDByTitle
+
+type streamAudioMode int
+
+const (
+	streamAudioNone streamAudioMode = iota
+	streamAudioDevice
+	streamAudioWindow
+)
+
+type streamAudioSelection struct {
+	Mode   streamAudioMode
+	Device string
+	PID    uint32
+}
+
+// selectStreamAudio выбирает источник звука для видеострима:
+// звук окна (WASAPI Process Loopback), dshow-устройство или без звука.
+func selectStreamAudio(s StreamSettings) streamAudioSelection {
+	source := strings.TrimSpace(s.Source)
+	if s.CaptureWindowAudio && strings.HasPrefix(source, StreamSourceWindowPref) {
+		title := strings.TrimSpace(strings.TrimPrefix(source, StreamSourceWindowPref))
+		if title != "" && captureWindowPIDLookup != nil {
+			if pid := captureWindowPIDLookup(title); pid != 0 {
+				return streamAudioSelection{Mode: streamAudioWindow, PID: pid}
+			}
+		}
+	}
+	if device := strings.TrimSpace(s.AudioDevice); device != "" {
+		return streamAudioSelection{Mode: streamAudioDevice, Device: device}
+	}
+	return streamAudioSelection{Mode: streamAudioNone}
+}
+
+// streamAudioInputArgs возвращает аргументы ffmpeg для входа аудиодорожки.
+// Приоритет у захвата звука окна через named pipe, иначе используется dshow.
+func streamAudioInputArgs(s StreamSettings) (args []string, hasAudio bool) {
+	if pipe := strings.TrimSpace(s.WindowAudioPipe); pipe != "" {
+		return []string{
+			"-f", "s16le",
+			"-ar", "48000",
+			"-ac", "2",
+			"-i", pipe,
+		}, true
+	}
+	if device := strings.TrimSpace(s.AudioDevice); device != "" {
+		return []string{"-f", "dshow", "-i", "audio=" + device}, true
+	}
+	return nil, false
+}
 
 // ddagrabSupported проверяет поддержку фильтра ddagrab в установленном ffmpeg.
 // При отсутствии ddagrab транслирование откатывается на резервный gdigrab.
@@ -341,10 +458,8 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	}
 
 	args = append(args, videoInput...)
-	audioDevice := strings.TrimSpace(s.AudioDevice)
-	if audioDevice != "" {
-		args = append(args, "-f", "dshow", "-i", "audio="+audioDevice)
-	}
+	audioArgs, hasAudio := streamAudioInputArgs(s)
+	args = append(args, audioArgs...)
 
 	var vfParts []string
 	if useDDAGrab {
@@ -366,7 +481,7 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 	if len(vfParts) > 0 {
 		args = append(args, "-vf", strings.Join(vfParts, ","))
 	}
-	if audioDevice != "" {
+	if hasAudio {
 		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
 	}
 	args = append(args, codec...)
@@ -376,7 +491,7 @@ func buildFFmpegArgs(s StreamSettings) (args []string, target string, err error)
 		"-bf", "0",
 		"-b:v", fmt.Sprintf("%dk", bitrate),
 	)
-	if audioDevice != "" {
+	if hasAudio {
 		args = append(args,
 			"-c:a", "aac",
 			"-b:a", "128k",
@@ -416,10 +531,8 @@ func buildWGCFFmpegArgs(s StreamSettings, width, height int) (args []string, tar
 		"-framerate", strconv.Itoa(fps),
 		"-i", "pipe:0",
 	}
-	audioDevice := strings.TrimSpace(s.AudioDevice)
-	if audioDevice != "" {
-		args = append(args, "-f", "dshow", "-i", "audio="+audioDevice)
-	}
+	audioArgs, hasAudio := streamAudioInputArgs(s)
+	args = append(args, audioArgs...)
 
 	var vfParts []string
 	if vf := streamScaleFilter(s.Resolution); vf != "" {
@@ -434,7 +547,7 @@ func buildWGCFFmpegArgs(s StreamSettings, width, height int) (args []string, tar
 	if len(vfParts) > 0 {
 		args = append(args, "-vf", strings.Join(vfParts, ","))
 	}
-	if audioDevice != "" {
+	if hasAudio {
 		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
 	}
 	args = append(args, codec...)
@@ -444,7 +557,7 @@ func buildWGCFFmpegArgs(s StreamSettings, width, height int) (args []string, tar
 		"-bf", "0",
 		"-b:v", fmt.Sprintf("%dk", bitrate),
 	)
-	if audioDevice != "" {
+	if hasAudio {
 		args = append(args,
 			"-c:a", "aac",
 			"-b:a", "128k",
@@ -512,8 +625,15 @@ func isValidStreamGeometry(geometry string) bool {
 	return true
 }
 
-// buildMPVArgs собирает аргументы mpv для низколатентного просмотра стрима.
+// buildMPVArgs собирает аргументы mpv для просмотра стрима с буфером по умолчанию.
 func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe, geometry string) ([]string, string) {
+	return buildMPVArgsWithBuffer(targetNick, mediaIP, mediaAuth, ipcPipe, geometry, defaultStreamBufferSec)
+}
+
+// buildMPVArgsWithBuffer собирает аргументы mpv для просмотра стрима.
+// При bufferSec <= 0.5 используется минимальный буфер низкой задержки;
+// при больших значениях включаются кеш и предзагрузка для сглаживания провалов.
+func buildMPVArgsWithBuffer(targetNick, mediaIP, mediaAuth, ipcPipe, geometry string, bufferSec float64) ([]string, string) {
 	targetNick = strings.TrimSpace(targetNick)
 	target := screenStreamURL(mediaIP, targetNick, mediaAuth)
 	args := []string{
@@ -522,12 +642,23 @@ func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe, geometry string) ([]s
 		"--force-window=yes",
 		"--no-keep-open",
 		"--osc=yes",
-		"--cache=yes",
-		"--demuxer-max-bytes=2MiB",
-		"--demuxer-readahead-secs=0.5",
-		"--video-sync=audio",
-		"--title=Экран: " + targetNick,
 	}
+	if bufferSec <= 0.5 {
+		args = append(args,
+			"--cache=yes",
+			"--demuxer-max-bytes=2MiB",
+			"--demuxer-readahead-secs=0.5",
+		)
+	} else {
+		sec := strconv.FormatFloat(bufferSec, 'f', -1, 64)
+		args = append(args,
+			"--cache=yes",
+			"--cache-secs="+sec,
+			"--demuxer-readahead-secs="+sec,
+			"--demuxer-max-bytes=16MiB",
+		)
+	}
+	args = append(args, "--video-sync=audio", "--title=Экран: "+targetNick)
 	if strings.TrimSpace(ipcPipe) != "" {
 		args = append(args, "--input-ipc-server="+ipcPipe)
 	}
@@ -535,6 +666,43 @@ func buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe, geometry string) ([]s
 		args = append(args, "--geometry="+geometry)
 	}
 	args = append(args, target)
+	return args, target
+}
+
+// buildAudioMPVArgs собирает аргументы mpv для фонового прослушивания
+// аудиопотока с буфером по умолчанию.
+func buildAudioMPVArgs(targetNick, mediaIP, mediaAuth string) ([]string, string) {
+	return buildAudioMPVArgsWithBuffer(targetNick, mediaIP, mediaAuth, defaultStreamBufferSec)
+}
+
+// buildAudioMPVArgsWithBuffer собирает аргументы mpv для фонового прослушивания
+// аудиопотока без окна. Поток читается по RTSP поверх TCP.
+func buildAudioMPVArgsWithBuffer(targetNick, mediaIP, mediaAuth string, bufferSec float64) ([]string, string) {
+	targetNick = strings.TrimSpace(targetNick)
+	target := audioStreamURL(mediaIP, targetNick, mediaAuth)
+	args := []string{
+		"--no-video",
+		"--force-window=no",
+		"--no-keep-open",
+		"--no-terminal",
+		"--rtsp-transport=tcp",
+	}
+	if bufferSec <= 0.5 {
+		args = append(args,
+			"--cache=yes",
+			"--demuxer-max-bytes=1MiB",
+			"--demuxer-readahead-secs=1",
+		)
+	} else {
+		sec := strconv.FormatFloat(bufferSec, 'f', -1, 64)
+		args = append(args,
+			"--cache=yes",
+			"--cache-secs="+sec,
+			"--demuxer-readahead-secs="+sec,
+			"--demuxer-max-bytes=16MiB",
+		)
+	}
+	args = append(args, "--title=Аудио: "+targetNick, target)
 	return args, target
 }
 
@@ -593,14 +761,23 @@ type streamMPVController struct {
 	pid              int
 	onGeometryChange func(geom string)
 	lastGeom         string
+
+	// Пороги авто-догона. Для большого буфера не сбрасываем накопленный
+	// запас: ускоряемся только при превышении целевого буфера.
+	cacheHigh float64
+	cacheLow  float64
 }
 
-func newStreamMPVController(pipePath string, pid int, onGeometryChange func(geom string)) *streamMPVController {
+func newStreamMPVController(pipePath string, pid int, onGeometryChange func(geom string), bufferSec float64) *streamMPVController {
 	c := &streamMPVController{
 		pipePath:         pipePath,
 		pid:              pid,
 		speed:            streamMPVSpeedNormal,
 		onGeometryChange: onGeometryChange,
+	}
+	if bufferSec > defaultStreamBufferSec {
+		c.cacheLow = bufferSec
+		c.cacheHigh = bufferSec + 0.5
 	}
 	go c.run()
 	return c
@@ -734,11 +911,18 @@ func (c *streamMPVController) pollLoop(done <-chan struct{}) {
 // applyCacheDuration ускоряет воспроизведение при накоплении кэша и
 // возвращает нормальную скорость после догона прямого эфира.
 func (c *streamMPVController) applyCacheDuration(cache float64) {
+	high, low := c.cacheHigh, c.cacheLow
+	if high <= 0 {
+		high = streamMPVCacheHigh
+	}
+	if low <= 0 {
+		low = streamMPVCacheLow
+	}
 	c.mu.Lock()
 	target := c.speed
-	if cache > streamMPVCacheHigh {
+	if cache > high {
 		target = streamMPVSpeedFast
-	} else if cache < streamMPVCacheLow {
+	} else if cache < low {
 		target = streamMPVSpeedNormal
 	}
 	changed := target != c.speed
@@ -843,32 +1027,51 @@ type runningProc struct {
 	stopCapture func()
 }
 
-// Streamer управляет ffmpeg (трансляция своего экрана) и плеером просмотра чужих стримов.
+// Streamer управляет ffmpeg (трансляция своего экрана/аудио) и плеерами
+// просмотра/прослушивания чужих стримов.
 type Streamer struct {
-	mu      sync.Mutex
-	stream  *runningProc
-	viewers map[string]*runningProc
+	mu           sync.Mutex
+	stream       *runningProc            // видеострим экрана
+	audioStream  *runningProc            // отдельная аудиотрансляция
+	viewers      map[string]*runningProc // окна просмотра видео
+	audioViewers map[string]*runningProc // фоновые mpv для прослушивания аудио
 
-	// OnStreamExit вызывается, если ffmpeg завершился НЕ по нашей команде останова.
+	// OnStreamExit вызывается, если видео-ffmpeg завершился НЕ по нашей команде останова.
 	OnStreamExit func(err error, logTail string)
+	// OnAudioStreamExit вызывается, если аудио-ffmpeg завершился НЕ по нашей команде останова.
+	OnAudioStreamExit func(err error, logTail string)
 	// OnViewerExit вызывается, когда окно просмотра закрылось (err != nil при ошибке запуска/потока).
 	OnViewerExit func(target string, err error, logTail string)
 	// OnViewerClosed вызывается при закрытии любого окна просмотра.
 	OnViewerClosed func(target string)
+	// OnAudioViewerExit вызывается, когда фоновое прослушивание закрылось (err != nil при ошибке).
+	OnAudioViewerExit func(target string, err error, logTail string)
+	// OnAudioViewerClosed вызывается при закрытии любого фонового аудиоплеера.
+	OnAudioViewerClosed func(target string)
 	// OnGeometryChange вызывается при изменении геометрии окна mpv-просмотрщика.
 	OnGeometryChange func(geom string)
 }
 
 // NewStreamer создаёт менеджер трансляций.
 func NewStreamer() *Streamer {
-	return &Streamer{viewers: make(map[string]*runningProc)}
+	return &Streamer{
+		viewers:      make(map[string]*runningProc),
+		audioViewers: make(map[string]*runningProc),
+	}
 }
 
-// IsStreaming сообщает, запущен ли сейчас ffmpeg.
+// IsStreaming сообщает, запущен ли сейчас видео-ffmpeg.
 func (s *Streamer) IsStreaming() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stream != nil
+}
+
+// IsAudioStreaming сообщает, запущен ли сейчас аудио-ffmpeg.
+func (s *Streamer) IsAudioStreaming() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.audioStream != nil
 }
 
 // StartStream запускает ffmpeg для захвата экрана и возвращает RTSP-адрес
@@ -887,7 +1090,24 @@ func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 		wgcWidth   int
 		wgcHeight  int
 		wgcStarted bool
+		audioCap   *windowAudioCapture
 	)
+	stopAudio := func() {
+		if audioCap != nil {
+			audioCap.Stop()
+		}
+	}
+
+	// Звук выбранного окна захватывается напрямую через WASAPI Process
+	// Loopback. При ошибке инициализации WindowAudioPipe остаётся пустым,
+	// и build*FFmpegArgs автоматически использует выбранное dshow-устройство.
+	if selection := selectStreamAudio(settings); selection.Mode == streamAudioWindow {
+		if cap, capErr := startWindowAudioCapture(selection.PID); capErr == nil && cap != nil {
+			audioCap = cap
+			settings.WindowAudioPipe = cap.PipePath()
+		}
+	}
+
 	source := strings.TrimSpace(settings.Source)
 	if strings.HasPrefix(source, StreamSourceWindowPref) {
 		title := strings.TrimSpace(strings.TrimPrefix(source, StreamSourceWindowPref))
@@ -924,6 +1144,7 @@ func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 	if !wgcStarted {
 		args, _, err = buildFFmpegArgs(settings)
 		if err != nil {
+			stopAudio()
 			return "", err
 		}
 	}
@@ -938,6 +1159,7 @@ func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 		if wgcIn != nil {
 			_ = wgcIn.Close()
 		}
+		stopAudio()
 		return displayURL, errors.New("трансляция уже запущена")
 	}
 
@@ -950,6 +1172,9 @@ func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 	if wgcStarted {
 		_, _ = stderr.Write([]byte(fmt.Sprintf("capture: Windows Graphics Capture (WGC) %dx%d\n", wgcWidth, wgcHeight)))
 	}
+	if audioCap != nil {
+		_, _ = stderr.Write([]byte("capture: WASAPI Process Loopback (звук окна)\n"))
+	}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
@@ -959,13 +1184,25 @@ func (s *Streamer) StartStream(settings StreamSettings) (string, error) {
 		if wgcIn != nil {
 			_ = wgcIn.Close()
 		}
+		stopAudio()
 		return "", fmt.Errorf("не удалось запустить ffmpeg: %w", err)
 	}
 	if wgcIn != nil {
 		_ = wgcIn.Close()
 	}
 
-	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr, stopCapture: wgcStop}
+	var stopCapture func()
+	if wgcStop != nil || audioCap != nil {
+		stopCapture = func() {
+			if wgcStop != nil {
+				wgcStop()
+			}
+			if audioCap != nil {
+				audioCap.Stop()
+			}
+		}
+	}
+	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr, stopCapture: stopCapture}
 	s.stream = p
 
 	go func() {
@@ -1012,8 +1249,216 @@ func (s *Streamer) StopStream() {
 	<-p.done
 }
 
-// WatchStream открывает окно выбранного плеера для просмотра стрима пользователя targetNick.
+// StartAudioStream запускает ffmpeg для захвата только звука и возвращает
+// RTSP-адрес аудиотрансляции без логина/пароля (для подписи в интерфейсе).
+func (s *Streamer) StartAudioStream(settings AudioStreamSettings) (string, error) {
+	ffmpegPath, err := getBinaryPath("ffmpeg.exe")
+	if err != nil {
+		return "", err
+	}
+	args, _, err := buildAudioFFmpegArgs(settings)
+	if err != nil {
+		return "", err
+	}
+	displayURL := audioStreamDisplayURL(settings.MediaIP, settings.Nick)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.audioStream != nil {
+		return displayURL, errors.New("аудиотрансляция уже запущена")
+	}
+
+	cmd := exec.Command(ffmpegPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	stderr := &limitedBuffer{max: 8192}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("не удалось запустить ffmpeg: %w", err)
+	}
+
+	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr}
+	s.audioStream = p
+	go func() {
+		waitErr := cmd.Wait()
+		close(p.done)
+
+		s.mu.Lock()
+		if s.audioStream == p {
+			s.audioStream = nil
+		}
+		cb := s.OnAudioStreamExit
+		s.mu.Unlock()
+
+		if p.intentional.Load() {
+			return
+		}
+		if cb != nil {
+			cb(waitErr, stderr.String())
+		}
+	}()
+
+	return displayURL, nil
+}
+
+// StopAudioStream останавливает аудиотрансляцию (если она запущена) и ждёт
+// завершения ffmpeg.
+func (s *Streamer) StopAudioStream() {
+	s.mu.Lock()
+	p := s.audioStream
+	s.audioStream = nil
+	s.mu.Unlock()
+	if p == nil {
+		return
+	}
+	p.intentional.Store(true)
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	<-p.done
+}
+
+// WatchAudioStream запускает фоновый mpv без окна для прослушивания
+// аудиотрансляции пользователя targetNick с буфером по умолчанию.
+func (s *Streamer) WatchAudioStream(targetNick, mediaIP, mediaAuth string) error {
+	return s.WatchAudioStreamWithBuffer(targetNick, mediaIP, mediaAuth, defaultStreamBufferSec)
+}
+
+// WatchAudioStreamWithBuffer запускает фоновый mpv без окна с заданным
+// буфером воспроизведения аудиотрансляции.
+func (s *Streamer) WatchAudioStreamWithBuffer(targetNick, mediaIP, mediaAuth string, bufferSec float64) error {
+	targetNick = strings.TrimSpace(targetNick)
+	if targetNick == "" {
+		return errors.New("не указан пользователь для прослушивания")
+	}
+	mpvPath, err := getBinaryPath("mpv.exe")
+	if err != nil {
+		return err
+	}
+	args, _ := buildAudioMPVArgsWithBuffer(targetNick, mediaIP, mediaAuth, bufferSec)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.audioViewers[targetNick] != nil {
+		return nil
+	}
+
+	cmd := exec.Command(mpvPath, args...)
+	// mpv запускается без окна и без консоли: только фоновое аудио.
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	stderr := &limitedBuffer{max: 4096}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("не удалось запустить mpv: %w", err)
+	}
+
+	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr}
+	if s.audioViewers == nil {
+		s.audioViewers = make(map[string]*runningProc)
+	}
+	s.audioViewers[targetNick] = p
+	go func() {
+		waitErr := cmd.Wait()
+		close(p.done)
+
+		s.mu.Lock()
+		if s.audioViewers[targetNick] == p {
+			delete(s.audioViewers, targetNick)
+		}
+		closedCB := s.OnAudioViewerClosed
+		cb := s.OnAudioViewerExit
+		s.mu.Unlock()
+
+		if closedCB != nil {
+			closedCB(targetNick)
+		}
+		if p.intentional.Load() {
+			return
+		}
+		if cb != nil {
+			cb(targetNick, waitErr, stderr.String())
+		}
+	}()
+	return nil
+}
+
+// IsListeningAudio сообщает, запущено ли фоновое прослушивание для пользователя.
+func (s *Streamer) IsListeningAudio(targetNick string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.audioViewers[strings.TrimSpace(targetNick)] != nil
+}
+
+// StopAudioViewer останавливает фоновое прослушивание указанного пользователя.
+func (s *Streamer) StopAudioViewer(targetNick string) {
+	targetNick = strings.TrimSpace(targetNick)
+	if targetNick == "" {
+		return
+	}
+	s.mu.Lock()
+	p := s.audioViewers[targetNick]
+	if p != nil {
+		delete(s.audioViewers, targetNick)
+	}
+	s.mu.Unlock()
+	if p == nil {
+		return
+	}
+	p.intentional.Store(true)
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	select {
+	case <-p.done:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// SyncActiveAudioStreams останавливает прослушивание пользователей, у которых
+// аудиотрансляция больше не активна.
+func (s *Streamer) SyncActiveAudioStreams(streamingNicks map[string]bool) {
+	s.mu.Lock()
+	var stale []string
+	for nick := range s.audioViewers {
+		if !streamingNicks[nick] {
+			stale = append(stale, nick)
+		}
+	}
+	s.mu.Unlock()
+	for _, nick := range stale {
+		s.StopAudioViewer(nick)
+	}
+}
+
+// StopAllAudioViewers останавливает все фоновые аудиоплееры.
+func (s *Streamer) StopAllAudioViewers() {
+	s.mu.Lock()
+	viewers := s.audioViewers
+	s.audioViewers = make(map[string]*runningProc)
+	s.mu.Unlock()
+
+	for _, p := range viewers {
+		p.intentional.Store(true)
+		if p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+	}
+	for _, p := range viewers {
+		select {
+		case <-p.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// WatchStream открывает окно выбранного плеера для просмотра стрима
+// пользователя targetNick с буфером mpv по умолчанию.
 func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player, geometry string) error {
+	return s.WatchStreamWithBuffer(targetNick, mediaIP, mediaAuth, player, geometry, defaultStreamBufferSec)
+}
+
+// WatchStreamWithBuffer открывает окно выбранного плеера для просмотра стрима
+// пользователя targetNick с заданным буфером mpv.
+func (s *Streamer) WatchStreamWithBuffer(targetNick, mediaIP, mediaAuth, player, geometry string, bufferSec float64) error {
 	targetNick = strings.TrimSpace(targetNick)
 	if targetNick == "" {
 		return errors.New("не указан пользователь для просмотра")
@@ -1046,7 +1491,7 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player, geometry 
 			return err
 		}
 		ipcPipe = streamMPVIPCPipe(targetNick)
-		args, _ = buildMPVArgs(targetNick, mediaIP, mediaAuth, ipcPipe, geometry)
+		args, _ = buildMPVArgsWithBuffer(targetNick, mediaIP, mediaAuth, ipcPipe, geometry, bufferSec)
 	}
 
 	cmd := exec.Command(binaryPath, args...)
@@ -1066,7 +1511,7 @@ func (s *Streamer) WatchStream(targetNick, mediaIP, mediaAuth, player, geometry 
 	p := &runningProc{cmd: cmd, done: make(chan struct{}), stderr: stderr}
 	if ipcPipe != "" {
 		onGeom := s.OnGeometryChange
-		p.ipc = newStreamMPVController(ipcPipe, cmd.Process.Pid, onGeom)
+		p.ipc = newStreamMPVController(ipcPipe, cmd.Process.Pid, onGeom, bufferSec)
 	}
 	if s.viewers == nil {
 		s.viewers = make(map[string]*runningProc)

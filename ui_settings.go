@@ -474,18 +474,21 @@ func (a *App) buildOutputSettingsPage() fyne.CanvasObject {
 		a.applyOutputBuffer(ms)
 	}
 
-	jitterMs := clampInt(a.cfg.JitterBufferMs, 10, 120)
-	a.jitterSlider = widget.NewSlider(10, 120)
-	a.jitterSlider.Step = 1
+	jitterMs := clampInt(a.cfg.JitterBufferMs, minJitterBufferMs, maxJitterBufferMs)
+	a.jitterSlider = widget.NewSlider(minJitterBufferMs, maxJitterBufferMs)
+	a.jitterSlider.Step = 10
 	a.jitterSlider.SetValue(float64(jitterMs))
 	a.jitterLabel = widget.NewLabel(fmt.Sprintf("Буфер дрожания (Jitter Buffer): %d мс", jitterMs))
+	a.jitterWarning = mutedLabel("")
+	a.jitterWarning.Wrapping = fyne.TextWrapWord
+	a.updateJitterLabels(jitterMs)
 	a.jitterSlider.OnChanged = func(v float64) {
 		if a.updatingUI {
 			return
 		}
-		ms := clampInt(int(math.Round(v)), 10, 120)
+		ms := clampInt(int(math.Round(v/10.0))*10, minJitterBufferMs, maxJitterBufferMs)
 		a.cfg.JitterBufferMs = ms
-		a.jitterLabel.SetText(fmt.Sprintf("Буфер дрожания (Jitter Buffer): %d мс", ms))
+		a.updateJitterLabels(ms)
 		a.audio.SetJitterBufferMs(ms)
 	}
 	a.jitterSlider.OnChangeEnded = func(float64) {
@@ -522,10 +525,75 @@ func (a *App) buildOutputSettingsPage() fyne.CanvasObject {
 		a.bufferSlider,
 		a.jitterLabel,
 		a.jitterSlider,
-		mutedLabel("Сглаживает скачки пинга и убирает заикания"),
+		a.jitterWarning,
 		mutedLabel("Изменения применяются сразу: смена устройства и буфера перезапускает вывод."),
 	)
 	return content
+}
+
+// updateJitterLabels обновляет подпись и предупреждение Jitter Buffer.
+func (a *App) updateJitterLabels(ms int) {
+	ms = clampInt(ms, minJitterBufferMs, maxJitterBufferMs)
+	if a.jitterLabel != nil {
+		a.jitterLabel.SetText(fmt.Sprintf("Буфер дрожания (Jitter Buffer): %d мс", ms))
+	}
+	if a.jitterWarning == nil {
+		return
+	}
+	if ms > 300 {
+		a.jitterWarning.SetText("Высокий буфер убирает обрывы на плохой связи, но добавляет задержку голоса.")
+		a.jitterWarning.Importance = widget.WarningImportance
+	} else {
+		a.jitterWarning.SetText("Сглаживает скачки пинга и убирает заикания")
+		a.jitterWarning.Importance = widget.LowImportance
+	}
+	a.jitterWarning.Refresh()
+}
+
+// updateStreamBufferLabel обновляет подпись буфера просмотра стрима.
+func (a *App) updateStreamBufferLabel(sec float64) {
+	if a.streamBufferLabel != nil {
+		a.streamBufferLabel.SetText(fmt.Sprintf("Буфер просмотра стрима: %.1f с", sec))
+	}
+}
+
+// applyConnectionPreset одним кликом переключает буферы для плохой связи
+// (SIM/LTE) или возвращает стандартные низколатентные значения.
+func (a *App) applyConnectionPreset(badNetwork bool) {
+	jitterMs := defaultJitterBufferMs
+	streamSec := defaultStreamBufferSec
+	packetMs := 20
+	if badNetwork {
+		jitterMs = 2000
+		streamSec = 2.5
+		packetMs = 40
+	}
+	a.cfg.JitterBufferMs = jitterMs
+	a.cfg.StreamBufferSec = streamSec
+	a.cfg.AudioPacketMs = packetMs
+	if a.audio != nil {
+		a.audio.SetJitterBufferMs(jitterMs)
+		a.audio.SetPacketDurationMs(packetMs)
+	}
+	if a.mumble != nil {
+		a.mumble.SetAudioPacketMs(packetMs)
+	}
+
+	a.updatingUI = true
+	if a.jitterSlider != nil {
+		a.jitterSlider.SetValue(float64(jitterMs))
+	}
+	if a.streamBufferSlider != nil {
+		a.streamBufferSlider.SetValue(streamSec)
+	}
+	if a.audioPacketSelect != nil {
+		a.audioPacketSelect.SetSelected(audioPacketMsLabel(packetMs))
+	}
+	a.updatingUI = false
+
+	a.updateJitterLabels(jitterMs)
+	a.updateStreamBufferLabel(streamSec)
+	a.saveConfig()
 }
 
 func (a *App) reloadOutputDevices() {
@@ -600,7 +668,22 @@ const (
 	streamPlayerMPVLabel    = "mpv (низкая задержка + авто-догон)"
 	streamPlayerFFplayLabel = "ffplay (минимальный буфер)"
 	streamAudioNoneLabel    = "Без звука"
+
+	streamAudioDeviceHint = "Для захвата звука игр без виртуального кабеля в Windows можно включить «Стерео микшер» (Stereo Mix) в параметрах звука и выбрать его в списке."
+	streamAudioWindowHint = "Звук берётся напрямую из выбранного окна (без виртуального кабеля)."
 )
+
+// streamUsesWindowAudio сообщает, будет ли звук стрима браться напрямую из окна.
+func streamUsesWindowAudio(cfg *Config) bool {
+	if cfg == nil || !cfg.StreamCaptureWindowAudio {
+		return false
+	}
+	source := strings.TrimSpace(cfg.StreamSource)
+	if !strings.HasPrefix(source, StreamSourceWindowPref) {
+		return false
+	}
+	return strings.TrimSpace(strings.TrimPrefix(source, StreamSourceWindowPref)) != ""
+}
 
 func streamPlayerLabel(player string) string {
 	if normalizeStreamPlayer(player) == StreamPlayerFFplay {
@@ -693,18 +776,56 @@ func (a *App) reloadStreamSources() {
 	}
 
 	a.updatingUI = true
-	defer func() { a.updatingUI = false }()
 	a.streamSourceSelect.SetOptions(labels)
 	a.streamSourceSelect.SetSelected(selLabel)
+	a.updatingUI = false
+	a.updateStreamAudioSelectState()
+}
+
+// updateStreamAudioSelectState блокирует выбор dshow-устройства, когда звук
+// берётся напрямую из выбранного окна, и обновляет подсказку под списком.
+func (a *App) updateStreamAudioSelectState() {
+	useWindow := streamUsesWindowAudio(a.cfg)
+	if a.streamAudioSelect != nil {
+		if useWindow {
+			a.streamAudioSelect.Disable()
+		} else {
+			a.streamAudioSelect.Enable()
+		}
+	}
+	if a.streamAudioHint != nil {
+		hint := streamAudioDeviceHint
+		if useWindow {
+			hint = streamAudioWindowHint
+		}
+		if a.streamAudioHint.Text != hint {
+			a.streamAudioHint.SetText(hint)
+		}
+	}
 }
 
 func (a *App) reloadStreamAudioDevices() {
-	if a.streamAudioSelect == nil {
+	if a.streamAudioSelect == nil && a.audioStreamDeviceSelect == nil {
 		return
 	}
 	devices := listStreamAudioDevices()
+	a.updatingUI = true
+	defer func() { a.updatingUI = false }()
+	if a.streamAudioSelect != nil {
+		setAudioDeviceSelect(a.streamAudioSelect, strings.TrimSpace(a.cfg.StreamAudioDevice), devices)
+	}
+	if a.audioStreamDeviceSelect != nil {
+		setAudioDeviceSelect(a.audioStreamDeviceSelect, strings.TrimSpace(a.cfg.AudioStreamDevice), devices)
+	}
+}
+
+// setAudioDeviceSelect заполняет выпадающий список аудиоустройств, добавляя
+// «Без звука» и сохраняя текущее значение, даже если устройство сейчас не найдено.
+func setAudioDeviceSelect(sel *widget.Select, cur string, devices []string) {
+	if sel == nil {
+		return
+	}
 	opts := append([]string{streamAudioNoneLabel}, devices...)
-	cur := strings.TrimSpace(a.cfg.StreamAudioDevice)
 	selLabel := streamAudioNoneLabel
 	if cur != "" {
 		found := false
@@ -719,11 +840,8 @@ func (a *App) reloadStreamAudioDevices() {
 		}
 		selLabel = cur
 	}
-
-	a.updatingUI = true
-	defer func() { a.updatingUI = false }()
-	a.streamAudioSelect.SetOptions(opts)
-	a.streamAudioSelect.SetSelected(selLabel)
+	sel.SetOptions(opts)
+	sel.SetSelected(selLabel)
 }
 
 func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
@@ -738,6 +856,7 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 				}
 				a.cfg.StreamSource = src.ID
 				a.saveConfig()
+				a.updateStreamAudioSelectState()
 				return
 			}
 		}
@@ -745,6 +864,7 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 	streamSourceRefreshBtn := widget.NewButton("🔄 Обновить", func() {
 		a.reloadStreamSources()
 		a.reloadStreamAudioDevices()
+		a.updateStreamAudioSelectState()
 	})
 	streamSourceRefreshBtn.Importance = widget.LowImportance
 	sourceRow := container.NewBorder(nil, nil, nil, streamSourceRefreshBtn, a.streamSourceSelect)
@@ -763,8 +883,37 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 		a.cfg.StreamAudioDevice = dev
 		a.saveConfig()
 	})
+	a.audioStreamDeviceSelect = widget.NewSelect([]string{streamAudioNoneLabel}, func(label string) {
+		if a.updatingUI || label == "" {
+			return
+		}
+		dev := ""
+		if label != streamAudioNoneLabel {
+			dev = label
+		}
+		if dev == a.cfg.AudioStreamDevice {
+			return
+		}
+		a.cfg.AudioStreamDevice = dev
+		a.saveConfig()
+	})
+	a.streamWindowAudioCheck = widget.NewCheck("Захватывать звук выбранного окна", nil)
+	a.streamWindowAudioCheck.SetChecked(a.cfg.StreamCaptureWindowAudio)
+	a.streamWindowAudioCheck.OnChanged = func(checked bool) {
+		if a.updatingUI {
+			return
+		}
+		if a.cfg.StreamCaptureWindowAudio == checked {
+			return
+		}
+		a.cfg.StreamCaptureWindowAudio = checked
+		a.saveConfig()
+		a.updateStreamAudioSelectState()
+	}
+	a.streamAudioHint = mutedLabel(streamAudioDeviceHint)
 	a.reloadStreamSources()
 	a.reloadStreamAudioDevices()
+	a.updateStreamAudioSelectState()
 
 	enc := a.cfg.StreamEncoder
 	if !isSupportedEncoder(enc) {
@@ -781,6 +930,28 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 			return
 		}
 		a.cfg.StreamPlayer = streamPlayerFromLabel(label)
+		a.saveConfig()
+	}
+
+	streamBufferSec := clampFloat(a.cfg.StreamBufferSec, minStreamBufferSec, 4.0)
+	a.streamBufferSlider = widget.NewSlider(minStreamBufferSec, 4.0)
+	a.streamBufferSlider.Step = 0.5
+	a.streamBufferSlider.SetValue(streamBufferSec)
+	a.streamBufferLabel = widget.NewLabel(fmt.Sprintf("Буфер просмотра стрима: %.1f с", streamBufferSec))
+	a.updateStreamBufferLabel(streamBufferSec)
+	a.streamBufferSlider.OnChanged = func(v float64) {
+		if a.updatingUI {
+			return
+		}
+		sec := math.Round(v*2) / 2
+		sec = clampFloat(sec, minStreamBufferSec, 4.0)
+		a.cfg.StreamBufferSec = sec
+		a.updateStreamBufferLabel(sec)
+	}
+	a.streamBufferSlider.OnChangeEnded = func(float64) {
+		if a.updatingUI {
+			return
+		}
 		a.saveConfig()
 	}
 
@@ -861,14 +1032,23 @@ func (a *App) buildStreamSettingsPage() fyne.CanvasObject {
 		widget.NewLabel("Источник видео"),
 		sourceRow,
 		widget.NewLabel("Звук на стриме"),
+		a.streamWindowAudioCheck,
 		a.streamAudioSelect,
-		mutedLabel("Для захвата звука игр без виртуального кабеля в Windows можно включить «Стерео микшер» (Stereo Mix) в параметрах звука и выбрать его в списке."),
+		a.streamAudioHint,
+		widget.NewLabel("Устройство для аудиотрансляции"),
+		a.audioStreamDeviceSelect,
+		mutedLabel("Отдельный аудиопоток (только звук) публикуется как <ник>_audio. Для музыки из AIMP/Winamp выберите Stereo Mix или виртуальный аудиокабель."),
 		widget.NewLabel("Кодировщик"),
 		a.streamEncSelect,
 		widget.NewLabel("Разрешение стрима"),
 		a.streamResSelect,
 		widget.NewLabel("Плеер просмотра стрима"),
 		a.streamPlayerSelect,
+		a.streamBufferLabel,
+		a.streamBufferSlider,
+		mutedLabel("Поставьте 2.0–3.0 с, если стрим замирает на 1–2 секунды. Применяется при следующем открытии плеера."),
+		widget.NewButton("Режим плохой связи (SIM/LTE: буфер 2 с)", func() { a.applyConnectionPreset(true) }),
+		widget.NewButton("Обычный режим", func() { a.applyConnectionPreset(false) }),
 		widget.NewLabel("Зависимости (ffmpeg и mpv)"),
 		ffmpegStatusLabel,
 		mpvStatusLabel,
@@ -915,6 +1095,9 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 	ulEntry := widget.NewEntry()
 	ulEntry.SetText(strconv.Itoa(a.cfg.UploadLimitKBps))
 	ulEntry.SetPlaceHolder("0")
+	torrentEntry := widget.NewEntry()
+	torrentEntry.SetText(strconv.Itoa(a.cfg.TorrentMaxDownloadKBps))
+	torrentEntry.SetPlaceHolder("0")
 
 	fixedPortCheck := widget.NewCheck("Фиксированный порт P2P", func(bool) {})
 	fixedPortCheck.SetChecked(a.cfg.P2PFixedPort > 0)
@@ -948,6 +1131,11 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 			statusLabel.SetText("Раздача: " + err.Error())
 			return
 		}
+		torrentDL, err := parseLimit(torrentEntry.Text)
+		if err != nil {
+			statusLabel.SetText("Торрент-скачивание: " + err.Error())
+			return
+		}
 		fixedPort := 0
 		if fixedPortCheck.Checked {
 			raw := strings.TrimSpace(fixedPortEntry.Text)
@@ -961,6 +1149,7 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 		upnp := upnpCheck.Checked
 		a.cfg.DownloadLimitKBps = dl
 		a.cfg.UploadLimitKBps = ul
+		a.cfg.TorrentMaxDownloadKBps = torrentDL
 		a.cfg.P2PFixedPort = fixedPort
 		a.cfg.P2PUPnP = upnp
 		if a.p2p != nil {
@@ -968,10 +1157,12 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 			a.p2p.SetUploadLimitKBps(ul)
 			a.p2p.SetNetworkOptions(fixedPort, upnp)
 		}
+		a.setTorrentDownloadLimitKBps(torrentDL)
 		a.saveConfig()
 		dlEntry.SetText(strconv.Itoa(dl))
 		ulEntry.SetText(strconv.Itoa(ul))
-		statusLabel.SetText(fmt.Sprintf("Настройки сети применены: скачивание %s, раздача %s", formatKBps(dl), formatKBps(ul)))
+		torrentEntry.SetText(strconv.Itoa(torrentDL))
+		statusLabel.SetText(fmt.Sprintf("Настройки сети применены: скачивание %s, раздача %s, торрент %s", formatKBps(dl), formatKBps(ul), formatKBps(torrentDL)))
 		if a.p2p != nil {
 			a.networkStatusLabel.SetText(a.p2p.NetworkStatus())
 		}
@@ -979,6 +1170,7 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 	// Enter в поле также применяет настройки.
 	dlEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
 	ulEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
+	torrentEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
 	fixedPortEntry.OnSubmitted = func(string) { applyBtn.OnTapped() }
 
 	content := container.NewVBox(
@@ -988,6 +1180,8 @@ func (a *App) buildNetworkSettingsPage() fyne.CanvasObject {
 		dlEntry,
 		widget.NewLabel("Раздача P2P (КБ/с):"),
 		ulEntry,
+		widget.NewLabel("Торрент-скачивание (КБ/с):"),
+		torrentEntry,
 		sectionTitle("P2P-соединения"),
 		mutedLabel("Обмен LAN-адресами включён всегда: участники одной локальной сети скачивают файлы и видео напрямую, минуя сервер."),
 		fixedPortCheck,

@@ -20,9 +20,10 @@ const (
 	audioChannels     = 1
 	audioPeriodFrames = 480
 
-	// Максимальное количество сэмплов, буферизуемых на одного пользователя (0.5 c).
-	// Если буфер переполнен (воспроизведение затормозило), старые сэмплы отбрасываются.
-	maxPendingSamples = audioSampleRate / 2
+	// Максимальное количество сэмплов, буферизуемых на одного пользователя (3.5 c).
+	// Запас больше максимального Jitter Buffer (2.5 c), чтобы порог предбуферизации
+	// помещался целиком; выделяется только при создании потока говорящего.
+	maxPendingSamples = audioSampleRate * 35 / 10
 
 	// Максимальная длительность исходящего пакета (40 мс = 1920 сэмплов).
 	maxOutgoingPacketFrames = audioSampleRate / 1000 * 40
@@ -174,7 +175,7 @@ type AudioEngine struct {
 	volumes  map[string]int  // ник -> громкость в процентах (0..200); отсутствует = 100
 	muted    map[string]bool // ник -> локальный мьют
 	acc      []int64         // аккумулятор для микширования
-	jitterMs atomic.Int32    // буфер дрожания входящих потоков (10..120 мс)
+	jitterMs atomic.Int32    // буфер дрожания входящих потоков (10..2500 мс)
 
 	// Прослушка своего микрофона (sidetone). Поле SelfListen читать и менять
 	// только через SetSelfListen/IsSelfListen (защищено selfListenMu).
@@ -681,11 +682,11 @@ func (e *AudioEngine) PacketDurationMs() int {
 	}
 }
 
-// SetJitterBufferMs задаёт буфер дрожания входящих потоков (10..120 мс).
+// SetJitterBufferMs задаёт буфер дрожания входящих потоков (10..2500 мс).
 // Поток начинает микшироваться только после накопления порога, что сглаживает
 // скачки пинга и убирает заикания.
 func (e *AudioEngine) SetJitterBufferMs(ms int) {
-	e.jitterMs.Store(int32(clampInt(ms, 10, 120)))
+	e.jitterMs.Store(int32(clampInt(ms, minJitterBufferMs, maxJitterBufferMs)))
 }
 
 // JitterBufferMs возвращает текущий буфер дрожания в миллисекундах.
@@ -800,15 +801,10 @@ func (e *AudioEngine) onPlayback(outBytes []byte, frames int) {
 		acc[i] = 0
 	}
 
-	jitterMs := int(e.jitterMs.Load())
-	if jitterMs < 10 {
-		jitterMs = 10
-	} else if jitterMs > 120 {
-		jitterMs = 120
-	}
+	jitterMs := clampInt(int(e.jitterMs.Load()), minJitterBufferMs, maxJitterBufferMs)
 	jitterSamples := jitterMs * audioSampleRate / 1000
-	if maxThreshold := maxPendingSamples / 2; jitterSamples > maxThreshold {
-		jitterSamples = maxThreshold
+	if jitterSamples > maxPendingSamples {
+		jitterSamples = maxPendingSamples
 	}
 
 	any := false
@@ -1178,6 +1174,9 @@ func (e *AudioEngine) onCapture(_, inBytes []byte, framecount uint32) {
 	}
 	e.outMu.Unlock()
 	e.sending.Store(true)
+	// Собственный микрофон реально передаёт голос (VAD открыт или режим Always,
+	// мьют уже проверен выше) — продлеваем индикатор речи своей строки.
+	mc.MarkSelfSpeaking()
 }
 
 // outgoingPacketFrames возвращает длину исходящего пакета в сэмплах

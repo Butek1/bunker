@@ -124,25 +124,34 @@ func parseInviteLink(raw string) (InviteLink, error) {
 // Config хранит все пользовательские настройки Bunker.
 // Файл config.json лежит рядом с исполняемым файлом программы.
 type Config struct {
-	MumbleAddr        string `json:"MumbleAddr"`
-	MediaMTXIP        string `json:"MediaMTXIP"`
-	Nickname          string `json:"Nickname"`
-	SelectedMic       string `json:"SelectedMic"`
-	AutoOnline        bool   `json:"AutoOnline"`
-	StreamFPS         int    `json:"StreamFPS"`
-	StreamBitrate     int    `json:"StreamBitrate"`
-	StreamEncoder     string `json:"StreamEncoder"`
-	StreamPlayer      string `json:"StreamPlayer"`      // "mpv" или "ffplay"
-	StreamResolution  string `json:"StreamResolution"`  // "auto", "1920x1080", "1600x900", "1280x720"
-	StreamSource      string `json:"StreamSource"`      // "desktop", "monitor:<index>" или "window:<заголовок>"
-	StreamAudioDevice string `json:"StreamAudioDevice"` // имя устройства dshow; пусто — без звука
+	MumbleAddr               string `json:"MumbleAddr"`
+	MediaMTXIP               string `json:"MediaMTXIP"`
+	Nickname                 string `json:"Nickname"`
+	SelectedMic              string `json:"SelectedMic"`
+	AutoOnline               bool   `json:"AutoOnline"`
+	StreamFPS                int    `json:"StreamFPS"`
+	StreamBitrate            int    `json:"StreamBitrate"`
+	StreamEncoder            string `json:"StreamEncoder"`
+	StreamPlayer             string `json:"StreamPlayer"`                          // "mpv" или "ffplay"
+	StreamResolution         string `json:"StreamResolution"`                      // "auto", "1920x1080", "1600x900", "1280x720"
+	StreamSource             string `json:"StreamSource"`                          // "desktop", "monitor:<index>" или "window:<заголовок>"
+	StreamAudioDevice        string `json:"StreamAudioDevice"`                     // имя устройства dshow для видеострима; пусто — без звука
+	StreamCaptureWindowAudio bool   `json:"stream_capture_window_audio,omitempty"` // захватывать звук выбранного окна напрямую (WASAPI Process Loopback)
+	AudioStreamDevice        string `json:"AudioStreamDevice"`                     // имя устройства dshow для отдельной аудиотрансляции
 
 	// Геометрия окна mpv при просмотре стримов экрана: "WxH+X+Y".
 	StreamWindowGeometry string `json:"stream_window_geometry,omitempty"`
 
+	// Буфер просмотра стрима (mpv): 0..5 с, по умолчанию 0.5 с.
+	// Значения > 0.5 с включают кеш и предзагрузку для сглаживания провалов связи.
+	StreamBufferSec float64 `json:"stream_buffer_sec,omitempty"`
+
 	// Ограничения скорости P2P/файлов в КБ/с. 0 — без ограничений.
 	DownloadLimitKBps int `json:"download_limit_kbps,omitempty"`
 	UploadLimitKBps   int `json:"upload_limit_kbps,omitempty"`
+	// Отдельное ограничение скачивания встроенного BitTorrent-движка (КБ/с).
+	// 0 — без ограничений.
+	TorrentMaxDownloadKBps int `json:"torrent_max_download_kbps,omitempty"`
 
 	// P2P-раздача: 0 — случайный свободный порт, 1..65535 — фиксированный.
 	// UPnP автоматически пробрасывает этот порт на роутере (TCP).
@@ -162,7 +171,7 @@ type Config struct {
 	SelectedOutputDevice string `json:"SelectedOutputDevice"`
 	MasterOutputVolume   int    `json:"MasterOutputVolume"`         // 0..200 %, по умолчанию 100
 	OutputBufferMs       int    `json:"OutputBufferMs"`             // 10..150 мс, по умолчанию 50
-	JitterBufferMs       int    `json:"jitter_buffer_ms,omitempty"` // 10..120 мс, по умолчанию 50
+	JitterBufferMs       int    `json:"jitter_buffer_ms,omitempty"` // 10..2500 мс, по умолчанию 50
 
 	// Оптимизация голосовой связи для мобильного/нестабильного интернета.
 	AudioBitrateKbps int  `json:"audio_bitrate_kbps,omitempty"` // 16..96 кбит/с, по умолчанию 40
@@ -201,27 +210,39 @@ type Config struct {
 	FileDialogH int `json:"FileDialogH,omitempty"`
 }
 
+const (
+	minJitterBufferMs      = 10
+	maxJitterBufferMs      = 2500
+	defaultJitterBufferMs  = 50
+	minStreamBufferSec     = 0.5
+	maxStreamBufferSec     = 5.0
+	defaultStreamBufferSec = 0.5
+)
+
 // DefaultConfig возвращает настройки по умолчанию.
 func DefaultConfig() *Config {
 	return &Config{
-		MumbleAddr:        "127.0.0.1:64738",
-		MediaMTXIP:        "127.0.0.1",
-		Nickname:          "user1",
-		SelectedMic:       "",
-		AutoOnline:        false,
-		StreamFPS:         30,
-		StreamBitrate:     4500,
-		StreamEncoder:     "x264",
-		StreamPlayer:      StreamPlayerMPV,
-		StreamResolution:  StreamResolutionAuto,
-		StreamSource:      StreamSourceDesktop,
-		StreamAudioDevice: "",
-		VideoWatchMode:    VideoWatchModeStream,
+		MumbleAddr:               "127.0.0.1:64738",
+		MediaMTXIP:               "127.0.0.1",
+		Nickname:                 "user1",
+		SelectedMic:              "",
+		AutoOnline:               false,
+		StreamFPS:                30,
+		StreamBitrate:            4500,
+		StreamEncoder:            "x264",
+		StreamPlayer:             StreamPlayerMPV,
+		StreamResolution:         StreamResolutionAuto,
+		StreamSource:             StreamSourceDesktop,
+		StreamAudioDevice:        "",
+		StreamCaptureWindowAudio: true,
+		AudioStreamDevice:        "",
+		StreamBufferSec:          defaultStreamBufferSec,
+		VideoWatchMode:           VideoWatchModeStream,
 
 		SelectedOutputDevice: "",
 		MasterOutputVolume:   100,
 		OutputBufferMs:       50,
-		JitterBufferMs:       50,
+		JitterBufferMs:       defaultJitterBufferMs,
 		AudioBitrateKbps:     40,
 		AudioPacketMs:        20,
 		ForceTCPAudio:        false,
@@ -365,6 +386,21 @@ func configPath() string {
 	return "config.json"
 }
 
+// MarshalJSON сохраняет значение StreamCaptureWindowAudio даже при false,
+// несмотря на omitempty, чтобы снятая галочка не сбрасывалась в true после
+// перезапуска приложения.
+func (c Config) MarshalJSON() ([]byte, error) {
+	type configAlias Config
+	aux := struct {
+		*configAlias
+		StreamCaptureWindowAudio bool `json:"stream_capture_window_audio"`
+	}{
+		configAlias:              (*configAlias)(&c),
+		StreamCaptureWindowAudio: c.StreamCaptureWindowAudio,
+	}
+	return json.Marshal(aux)
+}
+
 // normalizeConfig исправляет пустые/некорректные значения после загрузки.
 func normalizeConfig(c *Config) {
 	def := DefaultConfig()
@@ -413,13 +449,29 @@ func normalizeConfig(c *Config) {
 		c.StreamSource = def.StreamSource
 	}
 	c.StreamAudioDevice = strings.TrimSpace(c.StreamAudioDevice)
+	c.AudioStreamDevice = strings.TrimSpace(c.AudioStreamDevice)
 	c.StreamWindowGeometry = strings.TrimSpace(c.StreamWindowGeometry)
+	if c.StreamBufferSec == 0 {
+		c.StreamBufferSec = def.StreamBufferSec
+	}
+	if c.StreamBufferSec < 0 {
+		c.StreamBufferSec = 0
+	}
+	if c.StreamBufferSec > maxStreamBufferSec {
+		c.StreamBufferSec = maxStreamBufferSec
+	}
 
 	if c.DownloadLimitKBps < 0 {
 		c.DownloadLimitKBps = 0
 	}
 	if c.UploadLimitKBps < 0 {
 		c.UploadLimitKBps = 0
+	}
+	if c.TorrentMaxDownloadKBps < 0 {
+		c.TorrentMaxDownloadKBps = 0
+	}
+	if c.TorrentMaxDownloadKBps > 10_000_000 {
+		c.TorrentMaxDownloadKBps = 10_000_000
 	}
 	if c.P2PFixedPort < 0 || c.P2PFixedPort > 65535 {
 		c.P2PFixedPort = 0
@@ -503,11 +555,11 @@ func normalizeConfig(c *Config) {
 	if c.JitterBufferMs == 0 {
 		c.JitterBufferMs = def.JitterBufferMs
 	}
-	if c.JitterBufferMs < 10 {
-		c.JitterBufferMs = 10
+	if c.JitterBufferMs < minJitterBufferMs {
+		c.JitterBufferMs = minJitterBufferMs
 	}
-	if c.JitterBufferMs > 120 {
-		c.JitterBufferMs = 120
+	if c.JitterBufferMs > maxJitterBufferMs {
+		c.JitterBufferMs = maxJitterBufferMs
 	}
 
 	if c.AudioBitrateKbps == 0 {

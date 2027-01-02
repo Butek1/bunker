@@ -23,7 +23,7 @@ var (
 	discordBlurple    = color.NRGBA{R: 0x58, G: 0x65, B: 0xF2, A: 0xFF}
 	discordGreen      = color.NRGBA{R: 0x23, G: 0xA5, B: 0x5A, A: 0xFF}
 	discordDND        = color.NRGBA{R: 0xF2, G: 0x3F, B: 0x43, A: 0xFF}
-	discordSpeaking   = color.NRGBA{R: 0x2E, G: 0xCC, B: 0x71, A: 0xFF}
+	discordSpeaking   = color.NRGBA{R: 0x43, G: 0xB5, B: 0x81, A: 0xFF}
 	discordRed        = color.NRGBA{R: 0xDA, G: 0x37, B: 0x3C, A: 0xFF}
 	discordIconBg     = color.NRGBA{R: 0x4E, G: 0x50, B: 0x58, A: 0xFF}
 	discordMutedText  = color.NRGBA{R: 0x94, G: 0x9B, B: 0xA4, A: 0xFF}
@@ -63,7 +63,7 @@ func (t *discordTheme) Color(name fyne.ThemeColorName, v fyne.ThemeVariant) colo
 	case theme.ColorNameForegroundOnError:
 		return color.White
 	case theme.ColorNameSuccess:
-		return discordGreen
+		return discordSpeaking
 	case theme.ColorNameForegroundOnSuccess:
 		return color.White
 	case theme.ColorNameWarning:

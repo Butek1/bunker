@@ -452,7 +452,7 @@ func (a *App) onDownloadOpen(id string) {
 		return
 	}
 	kind := fileKindForName(info.Name)
-	if kind == "video" || kind == "image" {
+	if kind == "video" || kind == "image" || kind == "audio" {
 		a.openDownloadedFile(ChatMessage{
 			Kind:     "file",
 			FileID:   info.ID,

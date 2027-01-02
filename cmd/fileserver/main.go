@@ -48,7 +48,7 @@ import (
 
 const (
 	// ServerVersion — текущая версия сервера Bunker (синхронизируется с AppVersion).
-	ServerVersion = "1.0.8"
+	ServerVersion = "1.0.9"
 
 	chunkSize  = 1 << 20 // 1 МБ
 	seedTTL    = 60 * time.Second
@@ -155,44 +155,69 @@ const (
 	messageDedupeWindow = 15 * time.Second
 )
 
+// wpSource — общий источник видео для комнаты Watch Party.
+// Сервер хранит только метаданные ссылки, локальные пути участников не передаются.
+type wpSource struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // direct, torrent, magnet
+	URL     string `json:"url"`
+	Name    string `json:"name,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	AddedBy string `json:"added_by,omitempty"`
+}
+
 // wpMember — состояние участника совместного просмотра на сервере.
 type wpMember struct {
 	Nick     string `json:"nick"`
 	Progress int    `json:"progress"`
 	Ready    bool   `json:"ready"`
+	Source   string `json:"source,omitempty"` // id источника или "local"
+	State    string `json:"state,omitempty"`  // idle, loading, buffering, ready, playing, error
+	Buffer   int    `json:"buffer,omitempty"` // 0..100 буфер/докачка
 }
 
 // wpState — серверное состояние Watch Party для одного файла.
 type wpState struct {
-	Active    bool
-	Host      string
-	Playing   bool
-	Position  float64
-	Speed     float64
-	UpdatedAt time.Time
-	LastSeen  time.Time
-	Seq       int64
-	Members   map[string]*wpMember
+	Active       bool
+	Host         string
+	Playing      bool
+	Position     float64
+	Speed        float64
+	UpdatedAt    time.Time
+	LastSeen     time.Time
+	Seq          int64
+	Members      map[string]*wpMember
+	Sources      []wpSource
+	FreeControl  bool
+	NextSourceID int
 }
 
 // wpSnapshot — ответ GET/POST /api/wp/{id}.
 type wpSnapshot struct {
-	Active   bool                 `json:"active"`
-	Host     string               `json:"host"`
-	Playing  bool                 `json:"playing"`
-	Position float64              `json:"position"`
-	Speed    float64              `json:"speed"`
-	Seq      int64                `json:"seq"`
-	Members  map[string]*wpMember `json:"members"`
+	Active      bool                 `json:"active"`
+	Host        string               `json:"host"`
+	Playing     bool                 `json:"playing"`
+	Position    float64              `json:"position"`
+	Speed       float64              `json:"speed"`
+	Seq         int64                `json:"seq"`
+	FreeControl bool                 `json:"free_control"`
+	Members     map[string]*wpMember `json:"members"`
+	Sources     []wpSource           `json:"sources,omitempty"`
 }
 
 // wpRequest — тело POST /api/wp/{id}.
 type wpRequest struct {
-	Nick     string  `json:"nick"`
-	Action   string  `json:"action"`
-	Progress int     `json:"progress"`
-	Position float64 `json:"position"`
-	Speed    float64 `json:"speed"`
+	Nick        string    `json:"nick"`
+	Action      string    `json:"action"`
+	Progress    int       `json:"progress"`
+	Position    float64   `json:"position"`
+	Speed       float64   `json:"speed"`
+	Source      string    `json:"source,omitempty"`
+	State       string    `json:"state,omitempty"`
+	Buffer      int       `json:"buffer,omitempty"`
+	SourceInfo  *wpSource `json:"source_info,omitempty"`
+	SourceID    string    `json:"source_id,omitempty"`
+	FreeControl *bool     `json:"free_control,omitempty"`
 }
 
 const (
@@ -213,6 +238,60 @@ func normalizeWatchPartySpeed(v float64) float64 {
 		v = wpSpeedMax
 	}
 	return math.Round(v*100) / 100
+}
+
+// normalizeWatchPartyState приводит состояние участника к допустимому значению.
+func normalizeWatchPartyState(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	switch v {
+	case "idle", "loading", "buffering", "ready", "playing", "paused", "error":
+		return v
+	default:
+		return ""
+	}
+}
+
+func sanitizeWatchPartySource(src wpSource) (wpSource, bool) {
+	src.ID = strings.TrimSpace(src.ID)
+	src.Kind = strings.ToLower(strings.TrimSpace(src.Kind))
+	src.URL = strings.TrimSpace(src.URL)
+	src.Name = strings.TrimSpace(src.Name)
+	src.AddedBy = strings.TrimSpace(src.AddedBy)
+	if len(src.URL) == 0 || len(src.URL) > 4096 {
+		return src, false
+	}
+	lower := strings.ToLower(src.URL)
+	if strings.HasPrefix(lower, "magnet:?") {
+		src.Kind = "magnet"
+	} else if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		looksTorrent := strings.HasSuffix(strings.SplitN(lower, "?", 2)[0], ".torrent")
+		if looksTorrent || src.Kind == "torrent" {
+			src.Kind = "torrent"
+		} else {
+			src.Kind = "direct"
+		}
+	} else {
+		return src, false
+	}
+	if src.Kind != "direct" && src.Kind != "torrent" && src.Kind != "magnet" {
+		return src, false
+	}
+	if rs := []rune(src.Name); len(rs) > 256 {
+		src.Name = string(rs[:256])
+	}
+	if src.Size < 0 {
+		src.Size = 0
+	}
+	if src.Size > 1<<50 {
+		src.Size = 0
+	}
+	if rs := []rune(src.ID); len(rs) > 64 {
+		src.ID = string(rs[:64])
+	}
+	if rs := []rune(src.AddedBy); len(rs) > 64 {
+		src.AddedBy = string(rs[:64])
+	}
+	return src, true
 }
 
 // metaResponse — ответ /api/meta/{id}: метаданные плюс живые P2P-сиды.
@@ -460,6 +539,9 @@ func main() {
 	}
 	s.loadMeta()
 	s.enforceStorageLimit()
+	if removed := s.reconcileFileMessages(); removed > 0 {
+		log.Printf("очищено устаревших карточек файлов: %d", removed)
+	}
 	// Осиротевшие данные каналов, не подтверждённые клиентами после запуска,
 	// ставятся на очистку по тому же таймеру (клиент отменит её, когда пришлёт
 	// актуальный список каналов).
@@ -784,6 +866,138 @@ func (s *fileServer) persistChannelMessagesLocked(channelID uint32) {
 	}
 }
 
+// purgeMessagesLocked удаляет сообщения, удовлетворяющие shouldRemove, во всех
+// известных историях каналов, инвалидирует ETag и сохраняет изменения на диск.
+// Незагруженные каналы обрабатываются прямо на диске, не занимая память.
+// Вызывается под historyMu. Возвращает число удалённых сообщений.
+func (s *fileServer) purgeMessagesLocked(shouldRemove func(ChannelMessage) bool) int {
+	if shouldRemove == nil {
+		return 0
+	}
+	s.ensureHistoryStateLocked()
+	channels := make(map[uint32]struct{}, len(s.messages))
+	for ch := range s.messages {
+		channels[ch] = struct{}{}
+	}
+	messagesDir := ""
+	if dir := s.stateDir(); dir != "" {
+		messagesDir = filepath.Join(dir, "messages")
+		if entries, err := os.ReadDir(messagesDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+					continue
+				}
+				base := strings.TrimSuffix(entry.Name(), ".json")
+				id, err := strconv.ParseUint(base, 10, 32)
+				if err == nil {
+					channels[uint32(id)] = struct{}{}
+				}
+			}
+		}
+	}
+	filter := func(list []ChannelMessage) ([]ChannelMessage, int) {
+		kept := list[:0]
+		removed := 0
+		for _, m := range list {
+			if shouldRemove(m) {
+				removed++
+				continue
+			}
+			kept = append(kept, m)
+		}
+		for i := len(kept); i < len(list); i++ {
+			list[i] = ChannelMessage{}
+		}
+		return kept, removed
+	}
+	removedTotal := 0
+	for ch := range channels {
+		_, inMem := s.messages[ch]
+		if s.messagesLoaded[ch] || inMem {
+			list := s.messages[ch]
+			if len(list) == 0 {
+				continue
+			}
+			kept, removed := filter(list)
+			if removed == 0 {
+				continue
+			}
+			s.messages[ch] = kept
+			s.bumpMessageVersionLocked(ch)
+			s.persistChannelMessagesLocked(ch)
+			removedTotal += removed
+			continue
+		}
+		if messagesDir == "" {
+			continue
+		}
+		path := filepath.Join(messagesDir, strconv.FormatUint(uint64(ch), 10)+".json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var list []ChannelMessage
+		if err := json.Unmarshal(data, &list); err != nil || len(list) == 0 {
+			continue
+		}
+		kept, removed := filter(list)
+		if removed == 0 {
+			continue
+		}
+		if err := writeJSONAtomic(path, kept); err != nil {
+			log.Printf("не удалось сохранить историю канала %d: %v", ch, err)
+			continue
+		}
+		s.bumpMessageVersionLocked(ch)
+		removedTotal += removed
+	}
+	return removedTotal
+}
+
+// purgeMessagesForFiles убирает карточки удалённых файлов из истории чатов.
+func (s *fileServer) purgeMessagesForFiles(ids map[string]bool) int {
+	if len(ids) == 0 {
+		return 0
+	}
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	return s.purgeMessagesLocked(func(m ChannelMessage) bool {
+		return m.FileID != "" && ids[m.FileID]
+	})
+}
+
+// purgeAllFileMessages очищает все карточки файлов (команда clear).
+func (s *fileServer) purgeAllFileMessages() int {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	return s.purgeMessagesLocked(func(m ChannelMessage) bool {
+		return m.Kind == "file" || m.FileID != ""
+	})
+}
+
+// reconcileFileMessages удаляет из истории сообщения о файлах, которых нет на
+// сервере. Нужно после запуска, чтобы старые «осиротевшие» карточки не
+// возвращались в чат после очистки хранилища.
+func (s *fileServer) reconcileFileMessages() int {
+	s.mu.Lock()
+	present := make(map[string]bool, len(s.files))
+	for id := range s.files {
+		if id != "" {
+			present[id] = true
+		}
+	}
+	s.mu.Unlock()
+
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	return s.purgeMessagesLocked(func(m ChannelMessage) bool {
+		if m.Kind != "file" && m.FileID == "" {
+			return false
+		}
+		return m.FileID == "" || !present[m.FileID]
+	})
+}
+
 // recordPresence сохраняет голосовой канал пользователя из заголовка
 // X-Voice-Channel для подтверждения активного присутствия в канале.
 func (s *fileServer) recordPresence(owner string, r *http.Request) {
@@ -1000,7 +1214,7 @@ func (s *fileServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		msg.Kind = strings.ToLower(strings.TrimSpace(msg.Kind))
 		switch msg.Kind {
-		case "text", "file", "video", "image":
+		case "text", "file", "video", "image", "audio":
 		default:
 			msg.Kind = "text"
 		}
@@ -1018,7 +1232,7 @@ func (s *fileServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		msg.FileKind = strings.ToLower(strings.TrimSpace(msg.FileKind))
-		if msg.FileKind == "" && (msg.Kind == "video" || msg.Kind == "image") {
+		if msg.FileKind == "" && (msg.Kind == "video" || msg.Kind == "image" || msg.Kind == "audio") {
 			msg.FileKind = msg.Kind
 		}
 		if msg.FileName != "" {
@@ -1722,6 +1936,27 @@ func (s *fileServer) handleWatchParty(w http.ResponseWriter, r *http.Request) {
 		if req.Progress > 100 {
 			req.Progress = 100
 		}
+		if req.Buffer < 0 {
+			req.Buffer = 0
+		}
+		if req.Buffer > 100 {
+			req.Buffer = 100
+		}
+		req.State = normalizeWatchPartyState(req.State)
+		req.Source = strings.TrimSpace(req.Source)
+		if rs := []rune(req.Source); len(rs) > 64 {
+			req.Source = string(rs[:64])
+		}
+		req.SourceID = strings.TrimSpace(req.SourceID)
+		if req.SourceInfo != nil {
+			clean, ok := sanitizeWatchPartySource(*req.SourceInfo)
+			if !ok {
+				http.Error(w, "bad source", http.StatusBadRequest)
+				return
+			}
+			clean.AddedBy = req.Nick
+			req.SourceInfo = &clean
+		}
 
 		s.wpMu.Lock()
 		st, status, errMsg := s.applyWatchPartyActionLocked(fileID, req)
@@ -1755,16 +1990,50 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		}
 		return st
 	}
+	applyMemberState := func(m *wpMember) {
+		if req.Source != "" {
+			m.Source = req.Source
+		} else if req.State == "idle" {
+			m.Source = ""
+		}
+		if req.State != "" {
+			m.State = req.State
+		}
+		if req.Action == "state" || req.Buffer > 0 || req.State == "idle" {
+			buf := req.Buffer
+			if buf < 0 {
+				buf = 0
+			}
+			if buf > 100 {
+				buf = 100
+			}
+			m.Buffer = buf
+		}
+		m.Ready = m.Progress >= 100 || m.State == "ready" || m.State == "playing" ||
+			m.State == "buffering" || m.State == "local"
+	}
 	ensureMember := func(progress int) *wpMember {
 		m := st.Members[req.Nick]
 		if m == nil {
-			m = &wpMember{Nick: req.Nick}
+			m = &wpMember{Nick: req.Nick, State: "idle"}
 			st.Members[req.Nick] = m
 		}
 		m.Nick = req.Nick
 		m.Progress = progress
 		m.Ready = progress >= 100
+		applyMemberState(m)
 		return m
+	}
+	canControl := func() bool {
+		if st == nil || st.Host == "" || st.Host == req.Nick || st.FreeControl {
+			return true
+		}
+		return false
+	}
+	ensureHostIfEmpty := func() {
+		if st.Host == "" {
+			st.Host = req.Nick
+		}
 	}
 
 	switch req.Action {
@@ -1781,6 +2050,9 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		st.UpdatedAt = now
 		st.LastSeen = now
 		st.Members = make(map[string]*wpMember)
+		st.Sources = nil
+		st.NextSourceID = 0
+		st.FreeControl = false
 		ensureMember(req.Progress)
 		st.Seq++
 	case "join":
@@ -1792,23 +2064,108 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 			st.Position = 0
 			st.Speed = wpSpeedDefault
 			st.UpdatedAt = now
+			if len(st.Members) == 0 {
+				st.Sources = nil
+				st.NextSourceID = 0
+				st.FreeControl = false
+			}
 		}
 		if st.Speed <= 0 {
 			st.Speed = wpSpeedDefault
 		}
-		if st.Host == "" {
-			st.Host = req.Nick
+		ensureHostIfEmpty()
+		ensureMember(req.Progress)
+		st.LastSeen = now
+		st.Seq++
+	case "progress", "state":
+		if st == nil || !st.Active {
+			// Не создаём пустую комнату из запоздалого обновления состояния.
+			return st, http.StatusOK, ""
+		}
+		if st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
 		}
 		ensureMember(req.Progress)
 		st.LastSeen = now
 		st.Seq++
-	case "progress":
-		if st == nil || !st.Active {
-			st = ensureState()
-			st.Seq++
-			return st, http.StatusOK, ""
+	case "source_add":
+		if st == nil || !st.Active || len(st.Members) == 0 {
+			return st, http.StatusConflict, "room not active"
 		}
-		ensureMember(req.Progress)
+		if st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
+		}
+		if req.SourceInfo == nil {
+			return st, http.StatusBadRequest, "source required"
+		}
+		applyMemberState(st.Members[req.Nick])
+		dup := false
+		for _, existing := range st.Sources {
+			if existing.URL == req.SourceInfo.URL {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			if len(st.Sources) >= 32 {
+				return st, http.StatusConflict, "too many sources"
+			}
+			st.NextSourceID++
+			src := *req.SourceInfo
+			// ID всегда генерирует сервер, чтобы клиент не мог подменить
+			// идентификатор существующего источника или зарезервировать "local".
+			src.ID = fmt.Sprintf("src%d", st.NextSourceID)
+			src.AddedBy = req.Nick
+			st.Sources = append(st.Sources, src)
+		}
+		st.LastSeen = now
+		st.Seq++
+	case "source_remove":
+		if st == nil || !st.Active || st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
+		}
+		if !canControl() {
+			for _, src := range st.Sources {
+				if src.ID == req.SourceID && src.AddedBy == req.Nick {
+					canControl = func() bool { return true }
+					break
+				}
+			}
+		}
+		if !canControl() {
+			return st, http.StatusForbidden, "control denied"
+		}
+		kept := st.Sources[:0]
+		for _, src := range st.Sources {
+			if src.ID != req.SourceID {
+				kept = append(kept, src)
+			}
+		}
+		st.Sources = kept
+		// Участники, выбравшие удалённый источник, возвращаются в ожидание.
+		for _, m := range st.Members {
+			if m != nil && m.Source == req.SourceID {
+				m.Source = ""
+				m.State = "idle"
+				m.Ready = m.Progress >= 100
+				m.Buffer = 0
+			}
+		}
+		st.LastSeen = now
+		st.Seq++
+	case "control":
+		if st == nil || !st.Active || st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
+		}
+		if st.Host != "" && st.Host != req.Nick {
+			return st, http.StatusForbidden, "only host can change control"
+		}
+		ensureHostIfEmpty()
+		if req.FreeControl != nil {
+			st.FreeControl = *req.FreeControl
+		} else {
+			st.FreeControl = !st.FreeControl
+		}
 		st.LastSeen = now
 		st.Seq++
 	case "leave":
@@ -1817,10 +2174,11 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		}
 		s.removeWatchPartyMemberLocked(fileID, st, req.Nick, now)
 	case "play":
-		st = ensureState()
-		st.Active = true
-		if st.Host == "" {
-			st.Host = req.Nick
+		if st == nil || !st.Active || st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
+		}
+		if !canControl() {
+			return st, http.StatusForbidden, "control denied"
 		}
 		ensureMember(req.Progress)
 		st.Playing = true
@@ -1829,10 +2187,11 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		st.LastSeen = now
 		st.Seq++
 	case "pause":
-		st = ensureState()
-		st.Active = true
-		if st.Host == "" {
-			st.Host = req.Nick
+		if st == nil || !st.Active || st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
+		}
+		if !canControl() {
+			return st, http.StatusForbidden, "control denied"
 		}
 		ensureMember(req.Progress)
 		st.Playing = false
@@ -1841,10 +2200,8 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		st.LastSeen = now
 		st.Seq++
 	case "seek":
-		st = ensureState()
-		st.Active = true
-		if st.Host == "" {
-			st.Host = req.Nick
+		if st == nil || !st.Active || st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
 		}
 		ensureMember(req.Progress)
 		st.Position = req.Position
@@ -1852,10 +2209,11 @@ func (s *fileServer) applyWatchPartyActionLocked(fileID string, req wpRequest) (
 		st.LastSeen = now
 		st.Seq++
 	case "speed":
-		st = ensureState()
-		st.Active = true
-		if st.Host == "" {
-			st.Host = req.Nick
+		if st == nil || !st.Active || st.Members[req.Nick] == nil {
+			return st, http.StatusForbidden, "not a member"
+		}
+		if !canControl() {
+			return st, http.StatusForbidden, "control denied"
 		}
 		ensureMember(req.Progress)
 		st.Position = req.Position
@@ -1888,6 +2246,9 @@ func (s *fileServer) removeWatchPartyMemberLocked(fileID string, st *wpState, ni
 		st.Position = 0
 		st.Speed = wpSpeedDefault
 		st.UpdatedAt = now
+		st.Sources = nil
+		st.NextSourceID = 0
+		st.FreeControl = false
 	} else if st.Host == nick {
 		names := make([]string, 0, len(st.Members))
 		for name := range st.Members {
@@ -1928,6 +2289,10 @@ func watchPartySnapshotLocked(st *wpState) wpSnapshot {
 	snap.Active = true
 	snap.Host = st.Host
 	snap.Playing = st.Playing
+	snap.FreeControl = st.FreeControl
+	if len(st.Sources) > 0 {
+		snap.Sources = append([]wpSource(nil), st.Sources...)
+	}
 	speed := normalizeWatchPartySpeed(st.Speed)
 	snap.Speed = speed
 	pos := st.Position
@@ -2281,6 +2646,13 @@ func (s *fileServer) cleanup() {
 		s.removeFileArtifacts(meta.ID, meta.DiskName)
 		log.Printf("cleanup: удалён %s (%s)", meta.ID, meta.Name)
 	}
+	if len(expired) > 0 {
+		ids := make(map[string]bool, len(expired))
+		for _, meta := range expired {
+			ids[meta.ID] = true
+		}
+		s.purgeMessagesForFiles(ids)
+	}
 
 	// Освобождаем метаданные удалённых с диска файлов, когда истёк TTL
 	// и никто из P2P-сидов больше не раздаёт файл.
@@ -2377,6 +2749,13 @@ func (s *fileServer) enforceStorageLimit() {
 		s.removeFileArtifacts(entry.id, entry.diskName)
 		log.Printf("storage limit: удалён %s (%s, %.2f МБ)", entry.id, entry.name, float64(entry.size)/(1024*1024))
 	}
+	if len(removed) > 0 {
+		ids := make(map[string]bool, len(removed))
+		for _, entry := range removed {
+			ids[entry.id] = true
+		}
+		s.purgeMessagesForFiles(ids)
+	}
 }
 
 // deleteFileByID удаляет конкретный файл и все связанные с ним данные.
@@ -2400,6 +2779,7 @@ func (s *fileServer) deleteFileByID(id string) bool {
 	s.wpMu.Lock()
 	delete(s.watchParties, id)
 	s.wpMu.Unlock()
+	s.purgeMessagesForFiles(map[string]bool{id: true})
 	log.Printf("удалён файл %s (%s)", meta.ID, meta.Name)
 	return true
 }
@@ -2418,6 +2798,8 @@ func (s *fileServer) clearStorage() int {
 	s.watchParties = make(map[string]*wpState)
 	s.wpMu.Unlock()
 
+	removedMessages := s.purgeAllFileMessages()
+
 	entries, err := os.ReadDir(s.uploadsDir)
 	if err != nil {
 		log.Printf("clear: не удалось прочитать %s: %v", s.uploadsDir, err)
@@ -2431,7 +2813,7 @@ func (s *fileServer) clearStorage() int {
 			log.Printf("clear: не удалось удалить %s: %v", entry.Name(), err)
 		}
 	}
-	log.Printf("clear: удалено файлов: %d", count)
+	log.Printf("clear: удалено файлов: %d, карточек файлов в чате: %d", count, removedMessages)
 	return count
 }
 

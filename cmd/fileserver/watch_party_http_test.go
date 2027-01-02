@@ -443,6 +443,216 @@ func TestWatchPartySingleParticipationOnServer(t *testing.T) {
 	}
 }
 
+func TestWatchPartySourcesStateAndControl(t *testing.T) {
+	api := newWatchPartyTestAPI(t)
+	meta := api.upload("/api/upload?name=movie.mp4&channel=7&sender=user1", []byte("video"))
+	wpPath := "/api/wp/" + meta.ID
+
+	api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "user1", Action: "create", Progress: 100})
+	api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "join", Progress: 50})
+
+	// state/buffer/source участника сохраняются в снимке.
+	snap := api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "butek", Action: "state", Progress: 40,
+		Source: "local", State: "buffering", Buffer: 35,
+	})
+	m := snap.Members["butek"]
+	if m == nil || m.Source != "local" || m.State != "buffering" || m.Buffer != 35 || m.Progress != 40 || !m.Ready {
+		t.Fatalf("некорректное состояние участника после state: %+v", m)
+	}
+
+	// Любой участник может добавить источник; ID всегда генерирует сервер,
+	// а тип нормализуется по URL.
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "butek", Action: "source_add",
+		SourceInfo: &wpSource{ID: "local", Kind: "bad", URL: "https://example.com/movie.mp4", Name: "Movie"},
+	})
+	if len(snap.Sources) != 1 {
+		t.Fatalf("ожидался 1 источник: %+v", snap.Sources)
+	}
+	if src := snap.Sources[0]; src.ID != "src1" || src.Kind != "direct" || src.AddedBy != "butek" || src.Name != "Movie" {
+		t.Fatalf("некорректный источник после source_add: %+v", src)
+	}
+
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "user1", Action: "source_add",
+		SourceInfo: &wpSource{ID: "src1", Kind: "magnet", URL: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Clip"},
+	})
+	if len(snap.Sources) != 2 || snap.Sources[1].ID != "src2" || snap.Sources[1].Kind != "magnet" {
+		t.Fatalf("некорректный magnet-источник: %+v", snap.Sources)
+	}
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "butek", Action: "source_add",
+		SourceInfo: &wpSource{URL: "https://cdn.example.com/video.torrent?token=1", Kind: "whatever"},
+	})
+	if len(snap.Sources) != 3 || snap.Sources[2].ID != "src3" || snap.Sources[2].Kind != "torrent" {
+		t.Fatalf("некорректный .torrent-источник: %+v", snap.Sources)
+	}
+
+	// Дубликат URL не добавляется повторно.
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "user1", Action: "source_add",
+		SourceInfo: &wpSource{URL: "https://example.com/movie.mp4"},
+	})
+	if len(snap.Sources) != 3 {
+		t.Fatalf("дубликат URL не должен добавляться: %+v", snap.Sources)
+	}
+
+	// Некорректная ссылка и действие не-участника отклоняются.
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{
+		Nick: "user1", Action: "source_add",
+		SourceInfo: &wpSource{URL: "ftp://example.com/movie.mp4"},
+	}); status != http.StatusBadRequest {
+		t.Fatalf("некорректный URL источника: ожидался 400, получен %d", status)
+	}
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{
+		Nick: "stranger", Action: "source_add",
+		SourceInfo: &wpSource{URL: "https://example.com/other.mp4"},
+	}); status != http.StatusForbidden {
+		t.Fatalf("источник от не-участника: ожидался 403, получен %d", status)
+	}
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{
+		Nick: "stranger", Action: "control", FreeControl: boolPtr(true),
+	}); status != http.StatusForbidden {
+		t.Fatalf("control от не-участника: ожидался 403, получен %d", status)
+	}
+
+	// Без свободного управления не-хост не может play/speed/control, но seek разрешён.
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "play", Position: 1}); status != http.StatusForbidden {
+		t.Fatalf("play не-хоста: ожидался 403, получен %d", status)
+	}
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "speed", Speed: 2}); status != http.StatusForbidden {
+		t.Fatalf("speed не-хоста: ожидался 403, получен %d", status)
+	}
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "control", FreeControl: boolPtr(true)}); status != http.StatusForbidden {
+		t.Fatalf("control не-хоста: ожидался 403, получен %d", status)
+	}
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "seek", Position: 7})
+	requireApprox(t, "seek position", snap.Position, 7, 1e-6)
+
+	// Не-хост не может удалить чужой источник.
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "source_remove", SourceID: "src2"}); status != http.StatusForbidden {
+		t.Fatalf("удаление чужого источника: ожидался 403, получен %d", status)
+	}
+
+	// Участник выбрал src1; хост удаляет его — ссылка у участника очищается.
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "butek", Action: "state", Progress: 100, Source: "src1", State: "ready", Buffer: 80,
+	})
+	if m := snap.Members["butek"]; m == nil || m.Source != "src1" || m.Buffer != 80 {
+		t.Fatalf("участник не выбрал src1: %+v", m)
+	}
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "user1", Action: "source_remove", SourceID: "src1"})
+	if len(snap.Sources) != 2 || snap.Sources[0].ID != "src2" {
+		t.Fatalf("после удаления src1 остались не те источники: %+v", snap.Sources)
+	}
+	if m := snap.Members["butek"]; m == nil || m.Source != "" || m.State != "idle" || m.Buffer != 0 {
+		t.Fatalf("после удаления выбранного источника участник должен вернуться в idle: %+v", m)
+	}
+
+	// Хост включает свободное управление: play и удаление источников доступны всем.
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "user1", Action: "control", FreeControl: boolPtr(true),
+	})
+	if !snap.FreeControl {
+		t.Fatalf("FreeControl должен включиться: %+v", snap)
+	}
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "play", Position: 3, Progress: 100})
+	if !snap.Playing {
+		t.Fatalf("при свободном управлении play не-хоста должен работать: %+v", snap)
+	}
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "source_remove", SourceID: "src2"})
+	if len(snap.Sources) != 1 || snap.Sources[0].ID != "src3" {
+		t.Fatalf("при свободном управлении не-хост должен удалять источники: %+v", snap.Sources)
+	}
+	// Смена управления остаётся только за хостом.
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{
+		Nick: "butek", Action: "control", FreeControl: boolPtr(false),
+	}); status != http.StatusForbidden {
+		t.Fatalf("control при свободном управлении всё равно только для хоста: ожидался 403, получен %d", status)
+	}
+	api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "user1", Action: "control", FreeControl: boolPtr(false)})
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "pause", Position: 3}); status != http.StatusForbidden {
+		t.Fatalf("pause не-хоста после отключения свободного управления: ожидался 403, получен %d", status)
+	}
+
+	// create сбрасывает источники, свободное управление и нумерацию ID.
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "user1", Action: "create", Progress: 100})
+	if len(snap.Sources) != 0 || snap.FreeControl {
+		t.Fatalf("create должен сбросить источники и управление: %+v", snap)
+	}
+	snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+		Nick: "user1", Action: "source_add",
+		SourceInfo: &wpSource{URL: "https://example.com/one.mp4"},
+	})
+	if len(snap.Sources) != 1 || snap.Sources[0].ID != "src1" {
+		t.Fatalf("после create нумерация источников должна начаться с src1: %+v", snap.Sources)
+	}
+
+	// Лимит источников: не более 32.
+	for i := 1; i < 32; i++ {
+		snap = api.snapshot(http.MethodPost, wpPath, wpRequest{
+			Nick: "user1", Action: "source_add",
+			SourceInfo: &wpSource{URL: fmt.Sprintf("https://example.com/%d.mp4", i)},
+		})
+	}
+	if len(snap.Sources) != 32 {
+		t.Fatalf("ожидалось 32 источника, получено %d", len(snap.Sources))
+	}
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{
+		Nick: "user1", Action: "source_add",
+		SourceInfo: &wpSource{URL: "https://example.com/too-many.mp4"},
+	}); status != http.StatusConflict {
+		t.Fatalf("33-й источник: ожидался 409, получен %d", status)
+	}
+}
+
+func TestWatchPartyServerMembershipGuards(t *testing.T) {
+	api := newWatchPartyTestAPI(t)
+	meta := api.upload("/api/upload?name=guard.mp4&channel=7&sender=user1", []byte("video"))
+	wpPath := "/api/wp/" + meta.ID
+
+	// Запоздалые state/progress не создают пустую комнату.
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "ghost", Action: "state", Progress: 10}); status != http.StatusOK {
+		t.Fatalf("state в неактивную комнату: ожидался 200, получен %d", status)
+	}
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "ghost", Action: "progress", Progress: 10}); status != http.StatusOK {
+		t.Fatalf("progress в неактивную комнату: ожидался 200, получен %d", status)
+	}
+	if _, exists := api.srv.watchParties[meta.ID]; exists {
+		t.Fatal("state/progress не должны создавать запись комнаты")
+	}
+
+	api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "user1", Action: "create", Progress: 100})
+	// Действия не-участника отклоняются и не добавляют его в комнату.
+	actions := []wpRequest{
+		{Nick: "stranger", Action: "state", Source: "local", State: "ready", Progress: 100},
+		{Nick: "stranger", Action: "progress", Progress: 50},
+		{Nick: "stranger", Action: "play", Position: 1, Progress: 100},
+		{Nick: "stranger", Action: "pause", Position: 1, Progress: 100},
+		{Nick: "stranger", Action: "seek", Position: 1, Progress: 100},
+		{Nick: "stranger", Action: "speed", Position: 1, Speed: 2, Progress: 100},
+	}
+	for _, req := range actions {
+		if status, _ := api.request(http.MethodPost, wpPath, req); status != http.StatusForbidden {
+			t.Fatalf("действие %q не-участника: ожидался 403, получен %d", req.Action, status)
+		}
+	}
+	snap := api.snapshot(http.MethodGet, wpPath, nil)
+	if snap.Members["stranger"] != nil || len(snap.Members) != 1 || snap.Playing {
+		t.Fatalf("не-участник не должен влиять на комнату: %+v", snap)
+	}
+
+	// После выхода из комнаты действия бывшего участника тоже отклоняются.
+	api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "join", Progress: 100})
+	api.snapshot(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "leave"})
+	if status, _ := api.request(http.MethodPost, wpPath, wpRequest{Nick: "butek", Action: "seek", Position: 5, Progress: 100}); status != http.StatusForbidden {
+		t.Fatalf("seek после leave: ожидался 403, получен %d", status)
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
 func TestStorageLimitAndClear(t *testing.T) {
 	api := newWatchPartyTestAPI(t)
 	srv := api.srv

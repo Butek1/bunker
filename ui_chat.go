@@ -42,10 +42,15 @@ const (
 	chatFileCardH    float32 = 160
 	chatVideoCardH   float32 = 280
 	chatImageCardH   float32 = 240
+	chatAudioCardH   float32 = 148
 	chatUploadCardH  float32 = 112
 	chatTimeTextSize float32 = 12
 	chatNickTextSize float32 = 14
 	chatNickGap      float32 = 8
+
+	// chatMeasureH — произвольная ненулевая высота измерителя текста:
+	// на перенос по ширине она не влияет (truncation отключён).
+	chatMeasureH float32 = 10
 
 	// Небольшая задержка перед удалением отсутствующих в /api/files файлов:
 	// защищает только что отправленную карточку от гонки со старым снимком списка.
@@ -340,6 +345,8 @@ type chatMessageRow struct {
 	centerPlayBtn *widget.Button
 	centerBox     *fyne.Container
 	wpActionBtn   *delayedTooltipIconBtn
+	wpLocalBtn    *delayedTooltipIconBtn
+	wpSrcBtn      *delayedTooltipIconBtn
 	fileDlBtn     *delayedTooltipIconBtn
 	bottomBtns    *fyne.Container
 
@@ -401,6 +408,18 @@ func newChatMessageRow(app *App) *chatMessageRow {
 			}
 		} else {
 			r.app.onWatchPartyCreate(r.msg)
+		}
+	})
+
+	r.wpLocalBtn = newDelayedTooltipIconBtn(app, "🎬", "Локальный файл (путь не отправляется на сервер)", func() {
+		if r.app != nil {
+			r.app.watchPartyChooseLocalFile(r.msg)
+		}
+	})
+
+	r.wpSrcBtn = newDelayedTooltipIconBtn(app, "🔗", "Источники и управление просмотром", func() {
+		if r.app != nil {
+			r.app.showWatchPartySourcesDialog(r.msg)
 		}
 	})
 
@@ -495,6 +514,7 @@ func (r *chatMessageRow) TappedSecondary(e *fyne.PointEvent) {
 
 func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	r.unbindUpload()
+	msgChanged := r.msg != msg
 	r.msg = msg
 	r.timeText.Text = msg.Time.Format("15:04")
 	r.nickText.Text = truncateRunes(msg.Sender, 32)
@@ -514,10 +534,17 @@ func (r *chatMessageRow) SetMessage(msg ChatMessage) {
 	} else {
 		r.fileCard.Hide()
 		r.text.Show()
-		r.text.SetText(msg.Text)
+		if r.text.Text != msg.Text {
+			r.text.SetText(msg.Text)
+		}
 	}
 	r.timeText.Refresh()
 	r.nickText.Refresh()
+	if msgChanged && r.Size().Width > 0 {
+		// Layout после обновления сообщения гарантирует корректный перенос
+		// и размер карточки даже после переиспользования строки списка.
+		r.layout(r.Size())
+	}
 	r.Refresh()
 }
 
@@ -703,6 +730,8 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 		icon = "🎬"
 	case "image":
 		icon = "🖼"
+	case "audio":
+		icon = "🎵"
 	}
 	r.fileIcon.SetText(icon)
 
@@ -795,7 +824,7 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 	}
 	r.fileDlBtn.SetDisabled(st.Downloading)
 
-	if kind == "video" {
+	if kind == "video" || kind == "audio" {
 		r.centerBox.Show()
 		r.centerPlayBtn.SetText("")
 		r.centerPlayBtn.SetIcon(centerPlayIconRes)
@@ -814,20 +843,25 @@ func (r *chatMessageRow) updateFileCard(msg ChatMessage) {
 			r.wpActionBtn.SetIconAndTip("🍿", "Создать общий просмотр")
 			r.wpActionBtn.SetDisabled(false)
 			r.wpActionBtn.SetActive(false)
+			r.wpLocalBtn.SetActive(false)
+			r.wpSrcBtn.SetActive(false)
 			r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 		} else {
-			r.wpMembers.SetText("Зрители:\n" + formatWatchPartyMembers(wp.Members))
+			r.wpMembers.SetText(formatWatchPartyCardInfo(wp))
 			if !wp.Joined {
 				r.wpActionBtn.SetIconAndTip("➕", "Присоединиться к просмотру")
 				r.wpActionBtn.SetDisabled(false)
 				r.wpActionBtn.SetActive(false)
+				r.wpLocalBtn.SetActive(false)
+				r.wpSrcBtn.SetActive(false)
 				r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
 			} else {
-				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр (включён — нажмите, чтобы выйти)")
 				r.wpActionBtn.SetDisabled(false)
 				r.wpActionBtn.SetActive(true)
 				r.wpActionBtn.SetIconAndTip("🍿", "Общий просмотр включён (нажмите, чтобы выключить)")
-				r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.fileDlBtn}
+				r.wpLocalBtn.SetActive(strings.TrimSpace(wp.SelectedSource) == "local")
+				r.wpSrcBtn.SetActive(strings.TrimSpace(wp.SelectedSource) != "")
+				r.bottomBtns.Objects = []fyne.CanvasObject{r.wpActionBtn, r.wpLocalBtn, r.wpSrcBtn, r.fileDlBtn}
 				if wp.Playing {
 					r.centerPlayBtn.SetText("")
 					r.centerPlayBtn.SetIcon(centerPauseIconRes)
@@ -854,19 +888,23 @@ type chatMessageRowRenderer struct {
 }
 
 func (r *chatMessageRowRenderer) Layout(size fyne.Size) {
-	ts := r.row.timeText.MinSize()
-	ns := r.row.nickText.MinSize()
+	r.row.layout(size)
+}
+
+func (r *chatMessageRow) layout(size fyne.Size) {
+	ts := r.timeText.MinSize()
+	ns := r.nickText.MinSize()
 	firstH := ts.Height
 	if ns.Height > firstH {
 		firstH = ns.Height
 	}
 
-	r.row.timeText.Resize(ts)
-	r.row.timeText.Move(fyne.NewPos(chatRowPadX, chatRowPadTop+(firstH-ts.Height)/2))
+	r.timeText.Resize(ts)
+	r.timeText.Move(fyne.NewPos(chatRowPadX, chatRowPadTop+(firstH-ts.Height)/2))
 
 	nickX := chatRowPadX + ts.Width + chatNickGap
-	r.row.nickText.Resize(ns)
-	r.row.nickText.Move(fyne.NewPos(nickX, chatRowPadTop+(firstH-ns.Height)/2))
+	r.nickText.Resize(ns)
+	r.nickText.Move(fyne.NewPos(nickX, chatRowPadTop+(firstH-ns.Height)/2))
 
 	msgY := chatRowPadTop + firstH + chatRowLineGap
 	msgW := size.Width - 2*chatRowPadX
@@ -877,18 +915,30 @@ func (r *chatMessageRowRenderer) Layout(size fyne.Size) {
 	if msgH < 0 {
 		msgH = 0
 	}
-	if r.row.msg.Kind == "file" {
-		r.row.fileCard.Resize(fyne.NewSize(msgW, msgH))
-		r.row.fileCard.Move(fyne.NewPos(chatRowPadX, msgY))
+	if r.msg.Kind == "file" {
+		r.fileCard.Resize(fyne.NewSize(msgW, msgH))
+		r.fileCard.Move(fyne.NewPos(chatRowPadX, msgY))
 		return
 	}
-	if r.row.msg.Kind == "upload" {
-		r.row.uploadCard.Resize(fyne.NewSize(msgW, msgH))
-		r.row.uploadCard.Move(fyne.NewPos(chatRowPadX, msgY))
+	if r.msg.Kind == "upload" {
+		r.uploadCard.Resize(fyne.NewSize(msgW, msgH))
+		r.uploadCard.Move(fyne.NewPos(chatRowPadX, msgY))
 		return
 	}
-	r.row.text.Resize(fyne.NewSize(msgW, msgH))
-	r.row.text.Move(fyne.NewPos(chatRowPadX, msgY))
+	resizeChatWrapLabel(r.text, fyne.NewSize(msgW, msgH))
+	r.text.Move(fyne.NewPos(chatRowPadX, msgY))
+}
+
+// resizeChatWrapLabel задаёт размер Label с переносом текста. Fyne пропускает
+// Layout при неизменном размере, поэтому после пересоздания истёкшего
+// рендерера внутренний RichText остаётся с нулевой шириной и считает текст
+// однострочным. Кратковременное изменение высоты заставляет выполнить Layout
+// с актуальной шириной.
+func resizeChatWrapLabel(l *widget.Label, size fyne.Size) {
+	if l.Size() == size && size.Width > 0 {
+		l.Resize(fyne.NewSize(size.Width, size.Height+0.01))
+	}
+	l.Resize(size)
 }
 
 func (r *chatMessageRowRenderer) MinSize() fyne.Size {
@@ -1002,8 +1052,7 @@ func (a *App) buildChatPanel() fyne.CanvasObject {
 	header := container.NewBorder(nil, hLine(discordCardBorder), nil, nil, container.NewPadded(a.chatTitle))
 
 	// Измеритель высоты переносимого текста (не добавляется на экран).
-	a.chatMeasurer = widget.NewLabel("")
-	a.chatMeasurer.Wrapping = fyne.TextWrapWord
+	a.chatMeasurer = newChatTextMeasurer()
 
 	// Виртуализированная лента сообщений текущего канала.
 	a.chatList = widget.NewList(
@@ -1314,7 +1363,7 @@ func (a *App) mergeServerMessages(channelID uint32, serverMsgs []ChatMessage) (c
 		if raw.Kind == "" {
 			raw.Kind = "text"
 		}
-		if raw.Kind == "video" || raw.Kind == "image" {
+		if raw.Kind == "video" || raw.Kind == "image" || raw.Kind == "audio" {
 			if raw.FileKind == "" {
 				raw.FileKind = raw.Kind
 			}
@@ -1458,18 +1507,58 @@ func (a *App) onChatWidthChanged(w float32) {
 	}
 }
 
+// newChatTextMeasurer создаёт измеритель высоты переносимого текста.
+// Используется RichText напрямую: Label при истечении кэша рендерера
+// пересоздаёт внутренний RichText с нулевой шириной, из-за чего высота
+// многострочного сообщения ошибочно становится однострочной.
+func newChatTextMeasurer() *widget.RichText {
+	m := widget.NewRichText(&widget.TextSegment{
+		Style: widget.RichTextStyleInline,
+		Text:  "",
+	})
+	m.Wrapping = fyne.TextWrapWord
+	return m
+}
+
 // measureChatTextHeight измеряет высоту переносимого текста сообщения
-// при заданной ширине (через реальный widget.Label с Wrapping = TextWrapWord).
+// при заданной ширине (через widget.RichText с Wrapping = TextWrapWord).
 func (a *App) measureChatTextHeight(text string, width float32) float32 {
-	if a.chatMeasurer == nil {
-		return fyne.MeasureText(text, theme.TextSize(), fyne.TextStyle{}).Height
-	}
 	if width < 40 {
 		width = 40
 	}
-	a.chatMeasurer.SetText(text)
-	a.chatMeasurer.Resize(fyne.NewSize(width, 10))
-	h := a.chatMeasurer.MinSize().Height
+	m := a.chatMeasurer
+	if m == nil || len(m.Segments) == 0 {
+		return measureChatTextFallback(text, width)
+	}
+	seg, ok := m.Segments[0].(*widget.TextSegment)
+	if !ok {
+		return measureChatTextFallback(text, width)
+	}
+	changed := false
+	if seg.Text != text {
+		seg.Text = text
+		changed = true
+	}
+	target := fyne.NewSize(width, chatMeasureH)
+	if m.Size() != target {
+		// Resize пересчитывает переносы с новой шириной и актуальным текстом.
+		m.Resize(target)
+	} else if changed {
+		m.Refresh()
+	}
+	h := m.MinSize().Height
+	if h < 18 {
+		h = 18
+	}
+	return h
+}
+
+// measureChatTextFallback используется, только если измеритель ещё не создан.
+func measureChatTextFallback(text string, width float32) float32 {
+	m := newChatTextMeasurer()
+	m.Segments[0].(*widget.TextSegment).Text = text
+	m.Resize(fyne.NewSize(width, chatMeasureH))
+	h := m.MinSize().Height
 	if h < 18 {
 		h = 18
 	}
@@ -1494,9 +1583,11 @@ func (a *App) chatRowHeight(msg ChatMessage, width float32) float32 {
 		case msg.Kind == "upload":
 			cardH = chatUploadCardH
 		case msg.FileKind == "video":
-			cardH = chatVideoCardH
+			cardH = chatVideoCardH + a.watchPartyCardExtraHeight(msg.FileID)
 		case msg.FileKind == "image":
 			cardH = chatImageCardH
+		case msg.FileKind == "audio":
+			cardH = chatAudioCardH
 		}
 		h := chatRowPadTop + firstH + chatRowLineGap + cardH + chatRowPadBottom
 		if h < chatRowMinHeight {
@@ -2092,7 +2183,8 @@ func (a *App) refreshFileSeeds(id string) {
 				a.refreshChatList(false)
 			}
 			stCard := a.getFileCard(id)
-			if stCard.ThumbRes == nil && !stCard.ThumbTried {
+			thumbKind := fileKindForName(meta.Name)
+			if (thumbKind == "video" || thumbKind == "image") && stCard.ThumbRes == nil && !stCard.ThumbTried {
 				a.updateFileCard(id, func(s *fileCardRuntime) { s.ThumbTried = true })
 				go func(fid string) {
 					for attempt := 0; attempt < 5; attempt++ {
@@ -2486,8 +2578,8 @@ func (a *App) chooseAndUploadFile() {
 	})
 }
 
-// chooseAndShareFileP2P открывает диалог выбора локального видео, которое
-// будет раздаваться напрямую по P2P без загрузки байт на сервер.
+// chooseAndShareFileP2P открывает диалог выбора локального видео или аудио,
+// которое будет раздаваться напрямую по P2P без загрузки байт на сервер.
 func (a *App) chooseAndShareFileP2P() {
 	if a.p2p == nil {
 		a.setStatusNote("Файловый сервер недоступен", true)
@@ -2520,7 +2612,7 @@ func (a *App) showChatAttachMenu() {
 		fyne.NewMenuItem("📎 Отправить файл", func() {
 			a.chooseAndUploadFile()
 		}),
-		fyne.NewMenuItem("🎬 Поделиться видео по P2P (без загрузки)", func() {
+		fyne.NewMenuItem("🎬 Поделиться видео/аудио по P2P (без загрузки)", func() {
 			a.chooseAndShareFileP2P()
 		}),
 	}
@@ -2929,9 +3021,9 @@ func (a *App) onFileCardDownload(msg ChatMessage) {
 	a.startFileDownload(msg, false)
 }
 
-// onFileCardWatch — клик по кнопке «▶ Смотреть» (видео и картинки).
+// onFileCardWatch — клик по кнопке «▶ Смотреть/Слушать» (видео, аудио и картинки).
 func (a *App) onFileCardWatch(msg ChatMessage) {
-	if msg.FileKind != "video" && msg.FileKind != "image" {
+	if msg.FileKind != "video" && msg.FileKind != "image" && msg.FileKind != "audio" {
 		return
 	}
 	done := a.getFileCard(msg.FileID).Done || (a.p2p != nil && a.p2p.IsComplete(msg.FileID))
@@ -2939,20 +3031,28 @@ func (a *App) onFileCardWatch(msg ChatMessage) {
 		a.openDownloadedFile(msg)
 		return
 	}
+	if msg.FileKind == "audio" {
+		if !a.ensureDependencies(false, true, "Прослушивание аудио", func() { a.onFileCardWatch(msg) }) {
+			return
+		}
+		a.startFileDownload(msg, false)
+		a.openStreamingMedia(msg)
+		return
+	}
 	if msg.FileKind == "video" && a.videoWatchMode() == VideoWatchModeStream {
 		if !a.ensureDependencies(false, true, "Просмотр видео", func() { a.onFileCardWatch(msg) }) {
 			return
 		}
 		a.startFileDownload(msg, false)
-		a.openStreamingVideo(msg)
+		a.openStreamingMedia(msg)
 		return
 	}
 	a.startFileDownload(msg, true)
 }
 
-// openStreamingVideo запускает mpv, который читает недокачанный файл через
+// openStreamingMedia запускает mpv, который читает недокачанный файл через
 // локальный HTTP-сервер по мере поступления чанков.
-func (a *App) openStreamingVideo(msg ChatMessage) {
+func (a *App) openStreamingMedia(msg ChatMessage) {
 	if a.p2p == nil {
 		return
 	}
@@ -2960,15 +3060,21 @@ func (a *App) openStreamingVideo(msg ChatMessage) {
 	if st := a.getFileCard(msg.FileID); st.Meta != nil && st.Meta.Name != "" {
 		name = st.Meta.Name
 	}
+	fallback := "video"
+	titlePrefix := "Видео: "
+	if msg.FileKind == "audio" {
+		fallback = "audio"
+		titlePrefix = "Аудио: "
+	}
 	if strings.TrimSpace(name) == "" {
-		name = "video"
+		name = fallback
 	}
 	streamURL, release, err := a.p2p.OpenStream(msg.FileID, name)
 	if err != nil {
 		dialog.ShowError(fmt.Errorf("Не удалось открыть поток: %w", err), a.win)
 		return
 	}
-	a.launchSoloMPV("Видео: "+filepath.Base(name), streamURL, release)
+	a.launchSoloMPV(titlePrefix+filepath.Base(name), streamURL, release)
 }
 
 // launchSoloMPV запускает одиночное окно mpv (локальный файл или поток).
@@ -3156,7 +3262,7 @@ func (a *App) openDownloadsFolder() {
 	}
 }
 
-// openDownloadedFile открывает скачанный файл: видео — через ffplay.exe,
+// openDownloadedFile открывает скачанный файл: видео и аудио — через mpv.exe,
 // картинки — системной программой по умолчанию.
 func (a *App) openDownloadedFile(msg ChatMessage) {
 	if a.p2p == nil {
@@ -3176,6 +3282,13 @@ func (a *App) openDownloadedFile(msg ChatMessage) {
 		return
 	}
 
+	if msg.FileKind == "audio" {
+		if !a.ensureDependencies(false, true, "Прослушивание аудио", func() { a.openDownloadedFile(msg) }) {
+			return
+		}
+		a.launchSoloMPV("Аудио: "+filepath.Base(path), path, nil)
+		return
+	}
 	if msg.FileKind == "video" {
 		if !a.ensureDependencies(false, true, "Просмотр видео", func() { a.openDownloadedFile(msg) }) {
 			return

@@ -176,6 +176,26 @@ func TestMergeServerMessagesDeduplicates(t *testing.T) {
 	}
 }
 
+func TestMergeServerMessagesMapsAudioKind(t *testing.T) {
+	a := &App{
+		cfg:         &Config{Nickname: "Alice"},
+		chatHistory: make(map[uint32][]ChatMessage),
+	}
+	now := time.Now().Local().Truncate(time.Second)
+	serverMsgs := []ChatMessage{
+		{ID: "srv-audio", ChannelID: 1, Sender: "Bob", Kind: "audio",
+			FileID: "a1", FileName: "song.mp3", Time: now},
+	}
+	a.mergeServerMessages(1, serverMsgs)
+	hist := a.chatHistory[1]
+	if len(hist) != 1 {
+		t.Fatalf("ожидалось 1 сообщение, получено %d: %+v", len(hist), hist)
+	}
+	if hist[0].Kind != "file" || hist[0].FileKind != "audio" || hist[0].FileID != "a1" {
+		t.Fatalf("аудиосообщение нормализовано неверно: %+v", hist[0])
+	}
+}
+
 func TestMergeServerMessagesSyncsEditDeleteAndLocal(t *testing.T) {
 	a := &App{
 		cfg:         &Config{Nickname: "Alice"},

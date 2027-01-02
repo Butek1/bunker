@@ -322,6 +322,24 @@ func videoContentType(name string) string {
 		return "video/ogg"
 	case ".3gp":
 		return "video/3gpp"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".wav":
+		return "audio/wav"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg", ".oga", ".opus":
+		return "audio/ogg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".aac":
+		return "audio/aac"
+	case ".wma":
+		return "audio/x-ms-wma"
+	case ".aiff", ".aif":
+		return "audio/aiff"
+	case ".ape":
+		return "audio/x-ape"
 	}
 	if ct := mime.TypeByExtension(ext); ct != "" {
 		return ct
